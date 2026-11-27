@@ -1,6 +1,6 @@
 import type { WebPoint } from '../assisted-contracts.js';
 import { type CartesianPose, RobotArmError } from '../contracts.js';
-import { insideQuad, quadCenter } from './screen-position.js';
+import { quadCenter } from './screen-position.js';
 
 export interface VisualTipObservation {
   /** Tip location in the overhead image, normalized to 0–1000 on both axes. */
@@ -18,9 +18,18 @@ const MAX_TRAVEL_MM = 300;
 /**
  * An eye-level confirmation costs more than a tip-only step, so it waits until
  * another step would barely move. Before the scale is known the search still
- * confirms as soon as the tip is inside the inset (a start that already hovers).
+ * confirms as soon as the tip is in the central zone (a start that already
+ * hovers over the middle).
  */
 const CONFIRM_FROM_MM = 4;
+/**
+ * A hover only counts when the tip is within this fraction of the screen's
+ * shorter half extent from its middle. That is the pose worth recording: a tip
+ * confirmed near an edge is read against a neighbouring screen at the eye
+ * level, which is where the gap above the selected phone gets misjudged, and
+ * it leaves the first touch off the middle of the screen.
+ */
+const CENTER_ZONE_RATIO = 0.25;
 
 function failed(message: string) {
   return new RobotArmError('VISION_UNAVAILABLE', message, 409);
@@ -66,13 +75,25 @@ export async function findVisualReference({
   onStep?(step: VisualReferenceStep): void;
 }) {
   const center = quadCenter(outline);
-  // Prefer the middle of the screen to leave room for the first touch.
-  const inset = outline.map((p) => ({
-    x: center.x + (p.x - center.x) * 0.65,
-    y: center.y + (p.y - center.y) * 0.65,
-  }));
+  /*
+   * The eye-level reading that confirms the hover judges the gap above the
+   * selected phone, so it is only asked for — and only accepted — while the tip
+   * is near the middle of that phone. The zone follows the screen's shorter
+   * half extent, so it scales with how large the screen looks in the frame.
+   */
+  const span = (pick: (point: WebPoint) => number) =>
+    Math.max(...outline.map(pick)) - Math.min(...outline.map(pick));
+  const centerZone =
+    (Math.min(
+      span((point) => point.x),
+      span((point) => point.y),
+    ) /
+      2) *
+    CENTER_ZONE_RATIO;
+  const withinCenter = (tip: WebPoint) =>
+    Math.hypot(center.x - tip.x, center.y - tip.y) <= centerZone;
   const isHover = (view: VisualTipObservation) =>
-    view.hovering && insideQuad(view.tip, inset);
+    view.hovering && withinCenter(view.tip);
   const errorFromCenter = (view: VisualTipObservation) =>
     Math.hypot(center.x - view.tip.x, center.y - view.tip.y);
   const look = observeTip ?? observe;
@@ -117,7 +138,7 @@ export async function findVisualReference({
   };
   const confirm = async () => {
     // Travel steps read only the tip, so the eye-level view has the final say.
-    if (!insideQuad(view.tip, inset)) return false;
+    if (!withinCenter(view.tip)) return false;
     view = await observe();
     return isHover(view);
   };

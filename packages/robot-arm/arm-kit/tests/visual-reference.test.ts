@@ -22,7 +22,7 @@ const tipFor = (value: CartesianPose) => ({
   y: 500 + value.positionMm.y * 2,
 });
 
-it('servos the stylus from an off-centre visible start into the screen inset', async () => {
+it('servos the stylus from an off-centre visible start into the middle of the screen', async () => {
   let current = pose(80, -40);
   const moves: CartesianPose[] = [];
   const result = await findVisualReference({
@@ -43,8 +43,8 @@ it('servos the stylus from an off-centre visible start into the screen inset', a
     },
   });
   expect(moves.length).toBeGreaterThan(0);
-  // The servo stops once the tip is inside the screen inset and confirmed
-  // hovering; it does not need to land on the exact centre.
+  // The servo stops once the tip is in the central zone and the eye-level view
+  // confirms the hover; the hover itself still decides the stop.
   expect(
     Math.hypot(result.positionMm.x, result.positionMm.y),
   ).toBeLessThanOrEqual(5);
@@ -53,7 +53,7 @@ it('servos the stylus from an off-centre visible start into the screen inset', a
   expect(result.positionMm.z).toBe(50);
 });
 
-it('returns the start unchanged when the tip is already inset', async () => {
+it('returns the start unchanged when the tip is already near the middle', async () => {
   const start = pose(5, -5);
   let moves = 0;
   const result = await findVisualReference({
@@ -71,6 +71,31 @@ it('returns the start unchanged when the tip is already inset', async () => {
   });
   expect(result).toEqual(start);
   expect(moves).toBe(0);
+});
+
+it('keeps moving when the hover is reported off the middle of the screen', async () => {
+  /*
+   * The old 65% inset accepted this pose: 160 units off the middle, which is
+   * where the eye-level reading sees the tip against the neighbouring screen.
+   * The search has to servo onto the middle before it may stop.
+   */
+  let current = pose(80, 0);
+  let moves = 0;
+  const result = await findVisualReference({
+    start: current,
+    outline,
+    observe: async () => ({ tip: tipFor(current), hovering: true }),
+    canMove: () => true,
+    move: async (target) => {
+      current = target;
+      moves += 1;
+      return target;
+    },
+  });
+  expect(moves).toBeGreaterThan(0);
+  const tip = tipFor(result);
+  // The shorter half extent is 500, so the central zone ends 125 units out.
+  expect(Math.hypot(tip.x - 500, tip.y - 500)).toBeLessThanOrEqual(125);
 });
 
 it('reports one timing record per measured search step', async () => {
