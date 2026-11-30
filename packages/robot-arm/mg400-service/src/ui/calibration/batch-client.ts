@@ -75,6 +75,7 @@ export class BatchClient {
       command: command.action,
       revision: command.revision,
       referenceModel,
+      ...(command.assertedClearance ? { assertedClearance: true } : {}),
     });
   }
   clearCalibrationBatches() {

@@ -984,6 +984,7 @@ export async function startPlaygroundHost({
             input.action === 'command' ? input.command : input.action,
             input.id,
             input.referenceModel,
+            input.assertedClearance === true,
           ),
         );
       }

@@ -91,6 +91,16 @@ export class CalibrationBatch {
   /** Set once the eye-level model fails, so later screens skip the search. */
   private referenceModelFailed = false;
   private verifiedReferenceStart?: CartesianPose;
+  /**
+   * Set by a retry that carries the operator's own clearance confirmation, and
+   * consumed by the reference search it restarts.
+   */
+  private assertedClearance = false;
+  private consumeAssertedClearance() {
+    const asserted = this.assertedClearance;
+    this.assertedClearance = false;
+    return asserted;
+  }
   constructor(private readonly devices: PlaygroundDevices) {}
   get active() {
     return Boolean(this.task || this.starting || this.stopping || this.busy);
@@ -1489,9 +1499,14 @@ export class CalibrationBatch {
         // operator placed it and the eye-level search starts from there.
         {
           bootstrap,
+          // A retry after an uncertain clearance carries the operator's own
+          // confirmation; it lets the search continue instead of stopping it.
+          ...(this.consumeAssertedClearance()
+            ? { assertedClearance: true }
+            : {}),
           onPhase: (phase) => {
             guidance.phase = phase;
-            if (phase === 'moving' && guidance.observation?.landing) {
+            if (phase === 'moving' || phase === 'lifting') {
               guidance.observation = undefined;
               guidance.overheadTip = undefined;
             }
@@ -1519,17 +1534,20 @@ export class CalibrationBatch {
         this.activeAttempt.bootstrapPlacement = true;
       guidance.phase = 'manual-placement';
       let note =
-        'Automatic reference positioning is unavailable. Place the stylus above the screen and confirm.';
+        'Automatic reference positioning is unavailable. Place the stylus above the screen by hand, then confirm the placement.';
       if (clearanceUnknown)
         note =
-          'The cameras could not confirm travel clearance. Place the stylus above the screen and confirm.';
+          'The cameras could not confirm travel clearance. Move the stylus above the screen, then confirm clearance so the model can continue.';
       else if (landingUnknown)
         note =
-          'The cameras could not confirm the stylus landing. Place it above the center of the selected screen and confirm.';
+          'The model could not locate the screen reference. Place the stylus above the center of the selected screen by hand, then confirm the placement.';
       await this.update(() => {
         const fallback = this.state!.items[this.state!.currentIndex];
         fallback.status = 'awaiting-placement';
         fallback.note = note;
+        fallback.placementFallback = clearanceUnknown
+          ? 'clearance'
+          : 'reference';
         this.state!.status = 'waiting';
       });
       const current = host.service.status();
@@ -2173,6 +2191,7 @@ export class CalibrationBatch {
     action: string,
     id?: string,
     referenceModel?: unknown,
+    assertedClearance?: boolean,
   ) {
     const state = this.read();
     if (!state || (id && state.id !== id))
@@ -2195,6 +2214,9 @@ export class CalibrationBatch {
         409,
       );
     this.busy = true;
+    // Only a retry carries the operator's clearance confirmation; any other
+    // command clears a stale one.
+    this.assertedClearance = action === 'retry' && assertedClearance === true;
     const launchRevision = this.launchRevision;
     try {
       const parkingOnly =
@@ -2355,6 +2377,10 @@ export class CalibrationBatch {
                 409,
               );
             const attempt = this.activeAttempt;
+            // The fallback note describes the pose being replaced.
+            await this.update(() => {
+              row.placementFallback = undefined;
+            });
             host.service.setBatchReference(current, {
               bootstrap:
                 attempt?.bootstrapPlacement === true &&
