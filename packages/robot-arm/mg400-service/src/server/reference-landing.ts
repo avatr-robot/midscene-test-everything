@@ -28,11 +28,21 @@ export interface ReferenceLandingCheck {
   focus?: Partial<
     Record<ReferenceLandingAxisConstraint['view'], ReferenceLandingView>
   >;
+  /**
+   * Physical screen size, when known. It turns the measured camera elevation
+   * into a parallax bound in page units; without it the bound stays nominal.
+   */
+  screenMm?: { widthMm: number; heightMm: number };
 }
 
 export interface ReferenceLandingSession {
   epoch?: number;
   screen?: CachedScreenMapping;
+  /**
+   * The overhead-only page frame, kept apart from the full mapping so a search
+   * keeps its epoch when the eye-level camera cannot resolve four markers.
+   */
+  head?: CachedHeadMapping;
 }
 
 interface Axis {
@@ -46,7 +56,12 @@ type LandingAxes = { overhead?: RefinedAxis; side?: RefinedAxis };
 const PAGE_CENTER = { x: 500, y: 500 };
 const IMAGE_POINT_NOISE = 4;
 const MIN_AXIS_LENGTH = 20;
-const MIN_INTERSECTION_SINE = 0.16;
+/*
+ * An intersection below ~3 degrees carries no usable signal, but rejecting it
+ * outright used to fail a screen that only needed a coarse correction. The
+ * fallback below turns a shallow pair into one weak direction instead.
+ */
+const MIN_INTERSECTION_SINE = 0.05;
 const CENTER_LANDING_JITTER = 65;
 const MAX_LANDING_JITTER = 160;
 const MAX_EXTRAPOLATION = 3000;
@@ -54,6 +69,21 @@ const MAX_MARKER_IMAGE_ERROR = 15;
 const MAX_MARKER_PAGE_ERROR = 42;
 const MAX_CACHED_MARKER_DRIFT = 3;
 const MIN_CACHED_SIDE_SPAN = 60;
+/*
+ * Precision of the fused fallback, in page units. The tip is not parallax
+ * compensated: one view cannot tell a hovering tip from its ground point, so it
+ * enters the fusion with this bound instead of its pixel noise. That keeps a
+ * healthy line pair in charge while still letting the tip decide the direction
+ * the lines leave free.
+ */
+const DEGRADED_TIP_SIGMA = 120;
+/** A fallback with no usable evidence still has to stay inside the page model. */
+const DEGRADED_MAX_RADIUS = 3000;
+const DEGRADED_REGULARIZATION = 1e-6;
+/** Below this elevation a single view's hover offset is too large to ignore. */
+const OVERHEAD_MIN_ELEVATION_DEG = 56;
+/** The operator is asked to park the tip just above the glass. */
+const NOMINAL_HOVER_MM = 5;
 
 export function referenceLandingPrompt(
   check: ReferenceLandingCheck,
@@ -372,6 +402,36 @@ interface CachedScreenMapping {
   sideCorners: ReadonlyMap<number, WebPoint[]>;
 }
 
+interface CachedHeadMapping {
+  markers: readonly ReferenceLandingMarker[];
+}
+
+/**
+ * The page frame is fixed by the overhead markers alone. The eye-level camera
+ * only adds precision, so this check tolerates a frame of marker jitter: a
+ * couple of re-detected pixels must not read as a moved screen, because every
+ * epoch change throws the motion history away.
+ */
+const HEAD_MAPPING_DRIFT = 12;
+
+function checkCachedHead(
+  cached: CachedHeadMapping,
+  markers: readonly ReferenceLandingMarker[],
+) {
+  const overhead: WebPoint[] = [];
+  for (const marker of markers) {
+    const previous = cached.markers.find(({ id }) => id === marker.id);
+    if (!previous) continue;
+    if (
+      pointDistance(previous.page, marker.page) > 0.01 ||
+      pointDistance(previous.overhead, marker.overhead) > HEAD_MAPPING_DRIFT
+    )
+      return 'moved';
+    overhead.push(marker.overhead);
+  }
+  return hasMarkerArea(overhead) ? 'verified' : 'insufficient';
+}
+
 export function referenceLandingMarkerIds(
   check: ReferenceLandingCheck,
   session?: ReferenceLandingSession,
@@ -657,6 +717,181 @@ function markerNoiseShift(
   return worst;
 }
 
+type LandingRejectReason = NonNullable<
+  NonNullable<ReferenceLandingDebug['diagnostics']>['rejectedBy']
+>;
+
+/** How far the overhead camera's view departs from a true top-down view. */
+export interface CameraPlacementFacts {
+  /** Largest over smallest page-axis scale. 1 is a perfect overhead view. */
+  anisotropy: number;
+  /** Optical-axis elevation above the screen plane, in degrees. */
+  elevationDeg: number;
+}
+
+/**
+ * A single camera only measures the screen plane well enough for tip-based
+ * positioning when it looks down on it: the tilt scales the two page axes
+ * differently, and an uncompensated hover then reads as an offset of
+ * `h / tan(elevation)`. A marker square tells us how many page units one
+ * millimetre spans on each axis, so the ratio of the two image scales is the
+ * foreshortening of the depth axis.
+ */
+export function measureCameraPlacement(
+  markers: readonly ReferenceLandingMarker[],
+  frame: { width: number; height: number },
+): CameraPlacementFacts | undefined {
+  if (markers.length < 4 || frame.width <= 0 || frame.height <= 0) return;
+  const square = markers.find(({ pageCorners }) => pageCorners?.length === 4);
+  if (!square?.pageCorners) return;
+  const spanX =
+    Math.max(...square.pageCorners.map(({ x }) => x)) -
+    Math.min(...square.pageCorners.map(({ x }) => x));
+  const spanY =
+    Math.max(...square.pageCorners.map(({ y }) => y)) -
+    Math.min(...square.pageCorners.map(({ y }) => y));
+  if (!(spanX > 0) || !(spanY > 0)) return;
+  const projection = fitProjection(
+    markers.map(({ overhead }) => overhead),
+    markers.map(({ page }) => page),
+  );
+  if (!projection) return;
+  const center = applyHomography(projection.toImage, PAGE_CENTER);
+  const alongX = applyHomography(projection.toImage, {
+    x: PAGE_CENTER.x + 1,
+    y: PAGE_CENTER.y,
+  });
+  const alongY = applyHomography(projection.toImage, {
+    x: PAGE_CENTER.x,
+    y: PAGE_CENTER.y + 1,
+  });
+  // Normalized image units have to become pixels before the axes compare.
+  const perX = (pointDistance(center, alongX) * frame.width) / 1000;
+  const perY = (pointDistance(center, alongY) * frame.height) / 1000;
+  if (!(perX > 0) || !(perY > 0)) return;
+  const anisotropy = Math.max(
+    (perX / perY) * (spanX / spanY),
+    (perY / perX) * (spanY / spanX),
+  );
+  if (!Number.isFinite(anisotropy) || anisotropy < 1) return;
+  return {
+    anisotropy,
+    elevationDeg: (Math.asin(1 / anisotropy) * 180) / Math.PI,
+  };
+}
+
+/**
+ * An uncompensated hover reads as a ground-plane offset of `h / tan(elevation)`.
+ * Expressed in page units this is the weight the tip deserves: a camera looking
+ * straight down gets a small bound, a shallow one gets almost none.
+ */
+export function parallaxBiasUnits(
+  elevationDeg: number,
+  screenMm: { widthMm: number; heightMm: number },
+): number | undefined {
+  const slope = Math.tan((elevationDeg * Math.PI) / 180);
+  const mmPerUnit = Math.min(screenMm.widthMm, screenMm.heightMm) / 1000;
+  if (!(slope > 0) || !(mmPerUnit > 0) || !Number.isFinite(slope)) return;
+  return NOMINAL_HOVER_MM / slope / mmPerUnit;
+}
+
+/** A page-space point fused from whatever survived a failed intersection. */
+export interface FusedLandingPoint {
+  point: WebPoint;
+  /** Page units squared. */
+  sigma: { xx: number; yy: number; xy: number };
+  /** Radius the caller should treat as the measurement error, bias included. */
+  radius: number;
+  /** Measured parallax bound in page units; 0 when the caller had none. */
+  biasBound: number;
+  evidence: 'tip' | 'tip+axis' | 'axes';
+}
+
+/**
+ * Weighted least squares over screen lines, the stylus tip and the motion
+ * prior. A line contributes one direction, so two shallow lines can only
+ * constrain the pair along their common normal; the tip and the prior fill the
+ * rest and the covariance says how much is actually known.
+ */
+export function fuseLandingPoint({
+  tip,
+  lines,
+  prior,
+  tipSigma,
+}: {
+  tip?: WebPoint;
+  lines: readonly ReferenceLandingAxisConstraint[];
+  prior?: { point: WebPoint; sigma: number };
+  /** Parallax bound in page units; falls back to the nominal constant. */
+  tipSigma?: number;
+}): FusedLandingPoint | undefined {
+  let hxx = 0;
+  let hxy = 0;
+  let hyy = 0;
+  let bx = 0;
+  let by = 0;
+  const addPoint = (point: WebPoint, sigma: number) => {
+    // A weight of one page unit squared is the floor: a zero noise would
+    // otherwise make the solve singular.
+    const weight = 1 / Math.max(1, sigma * sigma);
+    hxx += weight;
+    hyy += weight;
+    bx += point.x * weight;
+    by += point.y * weight;
+  };
+  for (const { normal, offset, noise } of lines) {
+    const weight = 1 / Math.max(1, noise * noise);
+    hxx += normal.x * normal.x * weight;
+    hxy += normal.x * normal.y * weight;
+    hyy += normal.y * normal.y * weight;
+    bx += normal.x * offset * weight;
+    by += normal.y * offset * weight;
+  }
+  const usedTip = Boolean(tip);
+  /*
+   * The weight says how much the tip is worth in the solve; the bound says how
+   * far its uncompensated parallax can move it. A fallback weight is not a
+   * measurement, so it may not be reported as a bound - a bound larger than the
+   * centring zone would make every fused point impossible to accept.
+   */
+  const measuredTipSigma =
+    tipSigma !== undefined && Number.isFinite(tipSigma) && tipSigma > 0
+      ? tipSigma
+      : undefined;
+  const weight = measuredTipSigma ?? DEGRADED_TIP_SIGMA;
+  if (tip) addPoint(tip, weight);
+  if (prior && Number.isFinite(prior.sigma) && prior.sigma > 0)
+    addPoint(prior.point, prior.sigma);
+  if (!tip && lines.length === 0) return;
+
+  const lambda = DEGRADED_REGULARIZATION;
+  const a = hxx + lambda;
+  const c = hyy + lambda;
+  const det = a * c - hxy * hxy;
+  if (!Number.isFinite(det) || det <= 0) return;
+  const point = {
+    x: (c * bx - hxy * by) / det,
+    y: (a * by - hxy * bx) / det,
+  };
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+  const sigma = { xx: c / det, yy: a / det, xy: -hxy / det };
+  const mean = (sigma.xx + sigma.yy) / 2;
+  const spread = Math.hypot((sigma.xx - sigma.yy) / 2, sigma.xy);
+  const tipBound = usedTip ? weight : 0;
+  const biasBound = usedTip ? (measuredTipSigma ?? 0) : 0;
+  const radius = Math.min(
+    DEGRADED_MAX_RADIUS,
+    2 * Math.sqrt(Math.max(0, mean + spread)) + tipBound,
+  );
+  return {
+    point,
+    sigma,
+    radius,
+    biasBound,
+    evidence: usedTip ? (lines.length > 0 ? 'tip+axis' : 'tip') : 'axes',
+  };
+}
+
 export function readReferenceLanding(
   check: ReferenceLandingCheck,
   result: Record<string, unknown>,
@@ -664,6 +899,7 @@ export function readReferenceLanding(
   region?: SideScreenRegion,
   refined: LandingAxes = {},
   session?: ReferenceLandingSession,
+  frame?: { width: number; height: number },
 ): ReferenceLandingDebug {
   const { view: overhead, debug: overheadAxisDebug } = landingAxis(
     imagePoint(result.overheadTip),
@@ -689,6 +925,19 @@ export function readReferenceLanding(
     overheadAxis: overheadAxisDebug,
     sideAxis: sideAxisDebug,
   };
+  let placement: CameraPlacementFacts | undefined;
+  if (frame) {
+    try {
+      placement = measureCameraPlacement(check.markers, frame);
+    } catch {
+      // A degenerate marker set only costs the placement diagnostic.
+    }
+    if (placement) diagnostics.placement = placement;
+  }
+  const biasBound =
+    placement && check.screenMm
+      ? parallaxBiasUnits(placement.elevationDeg, check.screenMm)
+      : undefined;
   const views: ReferenceLandingDebug = {
     overhead,
     side,
@@ -744,7 +993,23 @@ export function readReferenceLanding(
           overheadMarkers: check.markers,
           sideCorners: detected.corners ?? new Map(),
         };
+        session.head = { markers: check.markers };
         views.mappingEpoch = session.epoch;
+      } else if (overheadFit) {
+        /*
+         * Without four eye-level markers there is no side homography, but the
+         * page frame is still defined. Keeping the epoch here is what lets the
+         * search learn how the landing moves and retry nearby; without it the
+         * motion model, the prediction and the landing probe are all silently
+         * disabled and a degraded reading has no way back.
+         */
+        const headState =
+          session.head && checkCachedHead(session.head, check.markers);
+        if (headState !== 'verified') {
+          session.head = { markers: check.markers };
+          session.epoch = (session.epoch ?? 0) + 1;
+        }
+        views.mappingEpoch = session.epoch ??= 1;
       }
     }
     const overheadProjection = overheadFit?.projection;
@@ -757,9 +1022,15 @@ export function readReferenceLanding(
       diagnostics.sideProjection = sideFit.mode;
       side.center = applyHomography(sideFit.projection.toImage, PAGE_CENTER);
     }
-    if (!overheadFit || !overheadProjection || !sideFit)
+    /*
+     * The eye-level camera only has to see the stylus, so its markers are
+     * optional. Without a side mapping the fusion still has the overhead line
+     * and the tip pixel, and a search that would otherwise fail on a missing
+     * marker set can keep going.
+     */
+    if (!overheadFit || !overheadProjection)
       return { ...views, issue: 'missing-markers' };
-    const sideProjection = sideFit.projection;
+    const sideProjection = sideFit?.projection;
     const confidence = result.confidence;
     const usableAxis = (
       view: ReferenceLandingAxisConstraint['view'],
@@ -782,7 +1053,8 @@ export function readReferenceLanding(
     const sideAxis = usableAxis('side', side, sideAxisDebug);
     const overheadLine =
       overheadAxis && pageLine(overheadProjection.toPage, overheadAxis);
-    const sideLine = sideAxis && pageLine(sideProjection.toPage, sideAxis);
+    const sideLine =
+      sideAxis && sideProjection && pageLine(sideProjection.toPage, sideAxis);
     if (views.recoveryClear && views.mappingEpoch !== undefined) {
       const nominal =
         overheadLine && sideLine && intersectLines(overheadLine, sideLine);
@@ -804,6 +1076,7 @@ export function readReferenceLanding(
         ['side', sideProjection, sideAxis, sideLine, sideAxisDebug],
       ] as const) {
         if (
+          !projection ||
           !axis ||
           !line ||
           !isForward(axis, applyHomography(projection.toImage, near))
@@ -821,6 +1094,82 @@ export function readReferenceLanding(
       }
       views.axes = axes;
     }
+    const accept = (point: WebPoint, predictionRadius?: number) => {
+      overhead.landing = applyHomography(overheadProjection.toImage, point);
+      if (sideProjection)
+        side.landing = applyHomography(sideProjection.toImage, point);
+      return { ...views, point, predictionRadius };
+    };
+    const tip = imagePoint(result.overheadTip);
+    const tipPage = tip && applyHomography(overheadProjection.toPage, tip);
+    const survivingConstraints = (near: WebPoint) => {
+      if (views.axes?.length) return views.axes;
+      const list: ReferenceLandingAxisConstraint[] = [];
+      for (const [view, projection, axis, line, debug] of [
+        [
+          'overhead',
+          overheadProjection,
+          overheadAxis,
+          overheadLine,
+          overheadAxisDebug,
+        ],
+        ['side', sideProjection, sideAxis, sideLine, sideAxisDebug],
+      ] as const) {
+        if (!projection || !axis || !line) continue;
+        const constraint = axisConstraint(
+          view,
+          projection,
+          axis,
+          line,
+          debug?.noise ?? IMAGE_POINT_NOISE,
+          near,
+        );
+        if (constraint) list.push(constraint);
+      }
+      return list;
+    };
+    /*
+     * The two-line intersection is the precise measurement, and the only one
+     * that fails outright when both cameras happen to see the same shallow
+     * angle. Whatever survived - a tip pixel, one usable line, the motion
+     * prior - still yields a point with an honest covariance, so the search
+     * keeps moving and the caller decides what the number is worth.
+     */
+    const degraded = (
+      reason: LandingRejectReason | 'missing-axis',
+    ): ReferenceLandingDebug | undefined => {
+      const near = tipPage ?? check.prediction?.point ?? PAGE_CENTER;
+      const lines = survivingConstraints(near);
+      const prediction = check.prediction;
+      const prior =
+        prediction &&
+        prediction.mappingEpoch === views.mappingEpoch &&
+        Number.isFinite(prediction.radius) &&
+        prediction.radius > 0
+          ? { point: prediction.point, sigma: prediction.radius }
+          : undefined;
+      const fused = fuseLandingPoint({
+        tip: tipPage,
+        lines,
+        prior,
+        tipSigma: biasBound,
+      });
+      if (!fused) return;
+      if (reason !== 'missing-axis') diagnostics.rejectedBy = reason;
+      if (!views.axes && lines.length) views.axes = lines;
+      const warnings = [...(views.warnings ?? []), reason];
+      if (placement && placement.elevationDeg < OVERHEAD_MIN_ELEVATION_DEG)
+        warnings.push('oblique-overhead');
+      return {
+        ...accept(fused.point),
+        degraded: true,
+        evidence: fused.evidence,
+        sigma: fused.sigma,
+        biasBound: fused.biasBound,
+        measurementRadius: fused.radius,
+        warnings,
+      };
+    };
     if (
       result.targetVisible !== true ||
       result.obstructionVisible === true ||
@@ -832,17 +1181,15 @@ export function readReferenceLanding(
       result.confidence > 1
     )
       return { ...views, issue: 'unclear-view' };
-    if (!overheadAxis || !sideAxis) return { ...views, issue: 'missing-axis' };
-    if (!overheadLine || !sideLine) return reject('axis-mapping');
-    const accept = (point: WebPoint, predictionRadius?: number) => {
-      overhead.landing = applyHomography(overheadProjection.toImage, point);
-      side.landing = applyHomography(sideProjection.toImage, point);
-      return { ...views, point, predictionRadius };
-    };
+    if (!overheadAxis || !sideAxis)
+      return degraded('missing-axis') ?? { ...views, issue: 'missing-axis' };
+    if (!overheadLine || !sideLine)
+      return degraded('axis-mapping') ?? reject('axis-mapping');
     const acceptPrediction = () => {
       const { prediction } = check;
       if (
         prediction &&
+        sideProjection &&
         prediction.mappingEpoch === views.mappingEpoch &&
         views.axes?.length === 2 &&
         Number.isFinite(prediction.radius) &&
@@ -866,8 +1213,11 @@ export function readReferenceLanding(
     };
     const checkPrediction = (reason: Parameters<typeof reject>[0]) => {
       diagnostics.rejectedBy = reason;
-      return acceptPrediction() ?? reject(reason);
+      return acceptPrediction() ?? degraded(reason) ?? reject(reason);
     };
+    // Reaching the stability checks needs both fits; a missing one is the same
+    // problem as a missing page line.
+    if (!overheadFit || !sideFit) return checkPrediction('axis-mapping');
     const sine = Math.abs(
       overheadLine.direction.x * sideLine.direction.y -
         overheadLine.direction.y * sideLine.direction.x,
@@ -876,14 +1226,14 @@ export function readReferenceLanding(
     const point = intersectLines(overheadLine, sideLine, MIN_INTERSECTION_SINE);
     if (!point) return checkPrediction('intersection-angle');
     diagnostics.candidate = point;
-    if (!isNearPage(point)) return reject('outside-supported-area');
+    if (!isNearPage(point)) return checkPrediction('outside-supported-area');
     const overheadLanding = applyHomography(overheadProjection.toImage, point);
     const sideLanding = applyHomography(sideProjection.toImage, point);
     if (
       !isForward(overheadAxis, overheadLanding) ||
       !isForward(sideAxis, sideLanding)
     )
-      return reject('behind-tip');
+      return checkPrediction('behind-tip');
 
     const overheadVariations = disturbedAxes(
       overheadAxis,

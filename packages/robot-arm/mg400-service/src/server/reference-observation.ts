@@ -16,6 +16,7 @@ import type {
   WebPoint,
 } from '@midscene/robotics-shared/assisted-contracts';
 import type { CameraCorrection } from '@midscene/robotics-shared/contracts';
+import { jpegSize } from '@midscene/robotics-vision/camera/jpeg-size';
 import { classifyModelFailure } from './model-failure.js';
 import {
   type ReferenceLandingCheck,
@@ -372,6 +373,7 @@ export async function verifyReferenceObservation(
       sideRegion,
       refined,
       landingSession,
+      jpegSize(overhead.jpeg),
     );
     const visibleGapAboveTarget = landingCheck.confirmHover
       ? result.visibleGapAboveTarget === true

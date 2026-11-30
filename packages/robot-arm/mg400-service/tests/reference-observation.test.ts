@@ -1,6 +1,48 @@
 import { expect, it } from '@rstest/core';
-import { readReferenceLanding } from '../src/server/reference-landing';
+import {
+  fuseLandingPoint,
+  measureCameraPlacement,
+  parallaxBiasUnits,
+  readReferenceLanding,
+} from '../src/server/reference-landing';
 import { verifyReferenceObservation } from '../src/server/reference-observation';
+
+/** The five markers and the view this rig reported at 11:09:10. */
+const recordedMarkers = [
+  {
+    id: 10,
+    page: { x: 160.06, y: 120.02 },
+    overhead: { x: 468.74, y: 862.15 },
+  },
+  {
+    id: 11,
+    page: { x: 840.31, y: 120.02 },
+    overhead: { x: 470.77, y: 639.15 },
+  },
+  {
+    id: 12,
+    page: { x: 840.31, y: 880.12 },
+    overhead: { x: 780.06, y: 621.89 },
+  },
+  { id: 14, page: { x: 300.1, y: 500.07 }, overhead: { x: 636.18, y: 804.26 } },
+  {
+    id: 15,
+    page: { x: 700.26, y: 500.07 },
+    overhead: { x: 627.21, y: 672.86 },
+  },
+].map((marker) => {
+  const left = marker.page.x - 72;
+  const top = marker.page.y - 34;
+  return {
+    ...marker,
+    pageCorners: [
+      { x: left, y: top },
+      { x: left + 144, y: top },
+      { x: left + 144, y: top + 68 },
+      { x: left, y: top + 68 },
+    ],
+  };
+});
 
 const model = {
   provider: 'OpenRouter',
@@ -130,8 +172,230 @@ it('uses both stylus axes to find the landing even when the overhead tip appears
     },
     sideMarkers,
   );
-  expect(parallel.issue).toBe('unstable-intersection');
-  expect(parallel.point).toBeUndefined();
+  // A parallel pair pins one direction only. The tip still supplies the other,
+  // so the search keeps a point instead of failing the screen outright.
+  expect(parallel.issue).toBeUndefined();
+  expect(parallel.degraded).toBe(true);
+  expect(parallel.warnings).toContain('intersection-angle');
+  expect(parallel.point?.x).toBeGreaterThan(485);
+  expect(parallel.point?.x).toBeLessThan(515);
+  expect(parallel.point?.y).toBeGreaterThan(480);
+  expect(parallel.point?.y).toBeLessThan(510);
+  // The free direction is as wide as the tip prior, so this can steer but must
+  // never pass the centring check.
+  expect(parallel.measurementRadius).toBeGreaterThan(75);
+});
+
+it('keeps a landing when the eye-level camera decodes no markers', () => {
+  const markers = [
+    { x: 100, y: 100 },
+    { x: 900, y: 100 },
+    { x: 900, y: 900 },
+    { x: 100, y: 900 },
+  ].map((page, id) => ({
+    id,
+    page,
+    pageCorners: [
+      [-25, -25],
+      [25, -25],
+      [25, 25],
+      [-25, 25],
+    ].map(([dx, dy]) => ({ x: page.x + dx, y: page.y + dy })),
+    overhead: { x: 100 + page.x * 0.5, y: 100 + page.y * 0.5 },
+  }));
+  const landing = readReferenceLanding(
+    { detail: false, confirmHover: false, markers },
+    {
+      ...reading,
+      overheadTip: { x: 350, y: 350 },
+      overheadShaft: { x: 200, y: 350 },
+      sideTip: { x: 600, y: 700 },
+      sideShaft: { x: 600, y: 500 },
+    },
+    { points: new Map(), corners: new Map(), ambiguous: new Set<number>() },
+  );
+  // The eye-level camera is only needed for the gap: its markers are optional.
+  expect(landing.issue).toBeUndefined();
+  expect(landing.degraded).toBe(true);
+  expect(landing.point?.x).toBeGreaterThan(485);
+  expect(landing.point?.x).toBeLessThan(515);
+  expect(landing.point?.y).toBeCloseTo(500, 0);
+  expect(landing.measurementRadius).toBeGreaterThan(75);
+});
+
+it('keeps one page epoch when the eye-level camera resolves no markers', () => {
+  const session = {};
+  const noSideMarkers = {
+    points: new Map(),
+    corners: new Map(),
+    ambiguous: new Set<number>(),
+  };
+  const check = {
+    detail: false,
+    confirmHover: false,
+    markers: recordedMarkers,
+  };
+  const evidence = {
+    ...reading,
+    overheadTip: { x: 520, y: 340 },
+    overheadShaft: { x: 380, y: 340 },
+    sideTip: { x: 600, y: 700 },
+    sideShaft: { x: 600, y: 500 },
+  };
+  const first = readReferenceLanding(
+    check,
+    evidence,
+    noSideMarkers,
+    undefined,
+    undefined,
+    session,
+  );
+  const second = readReferenceLanding(
+    check,
+    evidence,
+    noSideMarkers,
+    undefined,
+    undefined,
+    session,
+  );
+  // The overhead markers alone fix the page frame, so the motion model and the
+  // landing probe stay available even without a side homography.
+  expect(first.mappingEpoch).toBeDefined();
+  expect(second.mappingEpoch).toBe(first.mappingEpoch);
+
+  const moved = recordedMarkers.map((marker) => ({
+    ...marker,
+    overhead: { x: marker.overhead.x + 60, y: marker.overhead.y },
+  }));
+  const third = readReferenceLanding(
+    { ...check, markers: moved },
+    evidence,
+    noSideMarkers,
+    undefined,
+    undefined,
+    session,
+  );
+  expect(third.mappingEpoch).toBeGreaterThan(first.mappingEpoch!);
+});
+
+it('measures how far the overhead camera is from a top-down view', () => {
+  const placement = measureCameraPlacement(recordedMarkers, {
+    width: 1920,
+    height: 1080,
+  });
+  // The recorded rig viewed the screen at about 20 degrees, not overhead.
+  expect(placement?.anisotropy).toBeCloseTo(2.87, 1);
+  expect(placement?.elevationDeg).toBeCloseTo(20.4, 0);
+  // A true top-down view images a square marker as a square, so the two page
+  // axes must share one scale once the marker's own aspect is accounted for.
+  const topDown = recordedMarkers.map((marker) => ({
+    ...marker,
+    overhead: {
+      x: 500 + (marker.page.x - 500) * (68 / 144),
+      y: 500 + (marker.page.y - 500),
+    },
+  }));
+  const square = measureCameraPlacement(topDown, {
+    width: 1000,
+    height: 1000,
+  });
+  expect(square?.anisotropy).toBeCloseTo(1, 1);
+  expect(square?.elevationDeg).toBeCloseTo(90, 0);
+});
+
+it('flags the oblique overhead camera when the landing degrades', () => {
+  const landing = readReferenceLanding(
+    { detail: false, confirmHover: false, markers: recordedMarkers },
+    {
+      targetVisible: true,
+      tipVisible: true,
+      viewClear: true,
+      confidence: 0.9,
+      overheadTip: { x: 471, y: 385 },
+      overheadShaft: { x: 454, y: 93 },
+      sideTip: { x: 745, y: 216 },
+      sideShaft: { x: 751, y: 60 },
+    },
+    // No side markers: the side line cannot be placed on the page at all.
+    { points: new Map(), corners: new Map(), ambiguous: new Set<number>() },
+    undefined,
+    {},
+    undefined,
+    { width: 1920, height: 1080 },
+  );
+  expect(landing.degraded).toBe(true);
+  expect(landing.point).toBeDefined();
+  expect(landing.warnings).toContain('oblique-overhead');
+  expect(landing.diagnostics?.placement?.elevationDeg).toBeLessThan(56);
+});
+
+it('bounds the hover parallax from the measured elevation', () => {
+  const screen = { widthMm: 69, heightMm: 147 };
+  // This rig: 5 mm of hover at 20 degrees reads as ~13 mm of ground offset.
+  expect(parallaxBiasUnits(20.4, screen)).toBeCloseTo(195, 0);
+  // A camera that really looks down keeps the same hover nearly free.
+  expect(parallaxBiasUnits(70, screen)).toBeLessThan(40);
+  expect(parallaxBiasUnits(90, screen)).toBeCloseTo(0, 5);
+});
+
+it('uses the physical screen size to weight the tip pixel', () => {
+  const landing = readReferenceLanding(
+    {
+      detail: false,
+      confirmHover: false,
+      markers: recordedMarkers,
+      screenMm: { widthMm: 69, heightMm: 147 },
+    },
+    {
+      targetVisible: true,
+      tipVisible: true,
+      viewClear: true,
+      confidence: 0.9,
+      overheadTip: { x: 471, y: 385 },
+      overheadShaft: { x: 454, y: 93 },
+      sideTip: { x: 745, y: 216 },
+      sideShaft: { x: 751, y: 60 },
+    },
+    { points: new Map(), corners: new Map(), ambiguous: new Set<number>() },
+    undefined,
+    {},
+    undefined,
+    { width: 1920, height: 1080 },
+  );
+  expect(landing.degraded).toBe(true);
+  // The bound is measured, not the nominal 120 page units.
+  expect(landing.biasBound).toBeCloseTo(196, 0);
+  expect(landing.measurementRadius).toBeGreaterThan(landing.biasBound ?? 0);
+});
+
+it('fuses the shallow pair this rig produced instead of giving up', () => {
+  // Recorded at 11:09:10: two page lines 8.14 degrees apart and the tip pixel.
+  const fused = fuseLandingPoint({
+    tip: { x: 1829.1, y: 114.1 },
+    lines: [
+      {
+        view: 'overhead',
+        normal: { x: -0.0433, y: -0.9991 },
+        offset: -193.8,
+        noise: 15.8,
+      },
+      {
+        view: 'side',
+        normal: { x: -0.0985, y: 0.9951 },
+        offset: -39.06,
+        noise: 11.7,
+      },
+    ],
+  });
+  expect(fused).toBeDefined();
+  // Between the intersection (1638,123) and the tip pixel (1829,114).
+  expect(fused?.point.x).toBeGreaterThan(1600);
+  expect(fused?.point.x).toBeLessThan(1850);
+  expect(Math.abs((fused?.point.y ?? 0) - 127)).toBeLessThan(10);
+  expect(fused?.evidence).toBe('tip+axis');
+  // A shallow pair only pins the common normal, so one axis stays wide.
+  expect(fused?.sigma.xx).toBeGreaterThan((fused?.sigma.yy ?? 0) * 4);
+  expect(fused?.radius).toBeGreaterThan(200);
 });
 
 it.each([
