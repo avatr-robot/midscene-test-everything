@@ -23,6 +23,19 @@ import type {
 export { markerSvg } from './aruco-markers.js';
 type Markers = CalibrationPageLayout['markers'];
 
+export function calibrationMarkerBlackCorners(
+  marker: Pick<Markers[number], 'x' | 'y' | 'size'>,
+) {
+  // The SVG leaves a one-cell quiet zone around its 8 × 8 black square.
+  const radius = marker.size * 0.4;
+  return [
+    { x: marker.x - radius, y: marker.y - radius },
+    { x: marker.x + radius, y: marker.y - radius },
+    { x: marker.x + radius, y: marker.y + radius },
+    { x: marker.x - radius, y: marker.y + radius },
+  ];
+}
+
 export function hasMappingMarkerCoverage(fit: number, check: number) {
   return (
     Number.isInteger(fit) &&
@@ -84,14 +97,7 @@ function fitCalibrationMarkerMapping(
         'NO_SCREEN_DETECTED',
         `Calibration marker ${m.code} could not be decoded uniquely (${matches.length} matches).`,
       );
-    // The generated SVG has a one-cell quiet zone around its 8 × 8 black square.
-    const r = m.size * 0.4;
-    const page = [
-      [-r, -r],
-      [r, -r],
-      [r, r],
-      [-r, r],
-    ].map(([dx, dy]) => ({ x: m.x + dx, y: m.y + dy }));
+    const page = calibrationMarkerBlackCorners(m);
     return [{ m, page, image: matches[0].corners }];
   });
   const fit = pairs.filter((p) => p.m.purpose === 'fit');
