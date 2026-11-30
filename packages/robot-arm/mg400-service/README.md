@@ -41,6 +41,27 @@ RealSense SDK. Exposure, gain, white balance, brightness and contrast are
 available when reported by the connected RGB sensor; focus remains available
 only on color sensors that expose a focus control.
 
+## Camera snapshots
+
+The camera toolbar's **Photo** action stores the raw frame, corrected frame, and metadata under
+`.midscene/arm-kit/cameras/snapshots`. Folder names use local time, for example
+`2026-11-30_10-10-38-007__ab7d562e`.
+
+At startup, existing folders are migrated to this format and expired snapshots are checked. By
+default, each camera/screen pair keeps at most 500 records for 15 days, and all snapshots share a
+2 GB limit. The latest record for every camera/screen pair is always retained. Cleanup runs at
+startup and then every 24 hours.
+
+The policy can be changed with these environment variables; set a value to `0` to disable that
+limit:
+
+```sh
+MIDSCENE_CAMERA_SNAPSHOT_RETENTION_DAYS=15
+MIDSCENE_CAMERA_SNAPSHOT_MAX_RECORDS_PER_PAIR=500
+MIDSCENE_CAMERA_SNAPSHOT_MAX_TOTAL_BYTES=2147483648
+MIDSCENE_CAMERA_SNAPSHOT_CLEANUP_INTERVAL_HOURS=24
+```
+
 ## Calibrate a touchscreen
 
 Secure the stylus, screen, and overhead camera with the full touch area in view. The target screen must be able to open the calibration page over the local network. Open **Calibration** in the management UI.

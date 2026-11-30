@@ -180,6 +180,13 @@ export async function startPlaygroundHost({
   };
   const cameraManager = new CameraSessionManager();
   const cameraSnapshots = new CameraSnapshots(cameraManager.dataDirectory);
+  await cameraSnapshots.start().catch((error) => {
+    console.warn(
+      `[camera-snapshots] initialization failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  });
   const pendingPerspectives = new PreviewPerspectives(cameraManager);
   const previewScreens = new Map<string, string>();
   let adapterName: string | undefined;
@@ -2245,6 +2252,7 @@ export async function startPlaygroundHost({
         for (const preview of markerPreviews.values()) preview.close();
         markerPreviews.clear();
         twinStream.close();
+        cameraSnapshots.close();
         await cameraManager.close();
         await drained;
       })();
