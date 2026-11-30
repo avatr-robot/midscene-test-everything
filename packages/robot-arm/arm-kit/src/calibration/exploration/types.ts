@@ -1,3 +1,8 @@
+import type {
+  CalibrationRecoveryDecision,
+  CalibrationRecoveryEvidence,
+  CalibrationRecoveryOutcome,
+} from '@midscene/robotics-shared/calibration-recovery';
 /** Narrow host boundary for the pinned upstream sampling algorithm. */
 import type {
   CartesianPose,
@@ -135,6 +140,14 @@ export interface AutoExplorationOptions {
   /** Optional timing sink; events carry the elapsed wall time of one stage. */
   onTiming?(event: string, elapsedMs: number): void;
   onSlideRecovery?(recovery: SlideRecovery): void;
+}
+
+/** Optional recovery strategy planner owned by the host application. */
+export interface CalibrationRecoveryAdvisor {
+  decide(
+    evidence: CalibrationRecoveryEvidence,
+  ): Promise<CalibrationRecoveryDecision | undefined>;
+  observe?(outcome: CalibrationRecoveryOutcome): void | Promise<void>;
 }
 export interface AutoExplorationHost {
   currentPose(): Promise<CartesianPose>;

@@ -19,6 +19,12 @@ Import `RobotArmAdapter`, `RobotDriver`, and `RobotKinematics` from `@midscene/a
 
 The [DOBOT MG400 adapter](../adapter-mg400/src/mg400.ts) shows pose conversion, telemetry, and completion checks. The [fake adapter](./src/testkit/fake-adapter.ts) shows how to exercise the same contract with simulated hardware.
 
+## Automatic calibration recovery
+
+Automatic screen collection may attach a `CalibrationRecoveryAdvisor`. On a recoverable sampling failure, the workflow sends a bounded evidence pack containing the failure, target progress, recent measurements, recovery history, and remaining budgets. The advisor may choose only `reobserve`, `retry-point`, `retry-height`, `retry-screen`, `switch-standard`, or `abort`.
+
+The workflow validates the choice against the failure class, rejects the same strategy after two consecutive attempts, and limits each screen to six recovery decisions. If the advisor is absent, fails, or returns invalid data, the existing fixed recovery policy remains authoritative. A touch-safety-limit failure always ends automatic recovery instead of pressing deeper.
+
 ## Connect the adapter
 
 Create one `ArmController` per physical arm and share it across the devices that arm controls.
