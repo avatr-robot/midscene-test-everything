@@ -1,4 +1,5 @@
 import {
+  REFERENCE_LANDING_APPROXIMATE_RADIUS,
   REFERENCE_LANDING_CENTER_RADIUS,
   type ReferenceLandingAxisConstraint,
   type ReferenceLandingPrediction,
@@ -27,10 +28,27 @@ export interface VisualLandingObservation
   mappingEpoch?: number;
   predictionRadius?: number;
   measurementRadius?: number;
+  /** Page-space covariance of a fused estimate, in page units squared. */
+  sigma?: { xx: number; yy: number; xy: number };
+  /** Uncompensated hover parallax folded into the estimate, in page units. */
+  biasBound?: number;
+  evidence?: 'tip' | 'tip+axis' | 'axes';
   axes?: readonly ReferenceLandingAxisConstraint[];
   images?: LandingImages;
   recoveryClear?: boolean;
   retryNearby?: boolean;
+  /** Carried into the failure so the operator sees why it stopped. */
+  diagnostics?: LandingDiagnostics;
+}
+
+/** The measured reasons behind one landing read, kept for the error details. */
+export interface LandingDiagnostics {
+  angleDeg?: number;
+  rejectedBy?: string;
+  sigma?: { xx: number; yy: number; xy: number };
+  biasBound?: number;
+  evidence?: string;
+  warnings?: readonly string[];
 }
 
 type LandingImages = Partial<
@@ -38,6 +56,13 @@ type LandingImages = Partial<
 >;
 type LandingEstimate = VisualTipObservation &
   VisualLandingObservation & { provisional?: boolean };
+
+/**
+ * How much the recorded reference pose is worth. `precise` is a verified
+ * landing point; `approximate` is a range the search could not tighten before
+ * it ran out of evidence, kept because the sampling seed does not need it.
+ */
+export type ReferenceQuality = 'precise' | 'approximate';
 
 const AXIS_PROBE_MM = 12;
 // Long legs at travel height only need to land near the screen; refine close in.
@@ -48,7 +73,7 @@ const MAX_STEPS = 30;
 const MAX_TRAVEL_MM = 300;
 const LANDING_COARSE_STEP_MM = 25;
 const LANDING_REPEAT_TOLERANCE = 35;
-const LANDING_PROBE_MM = 6;
+const LANDING_PROBE_MM = 12;
 const LANDING_CENTER_CORRECTION_MM = 6;
 const NEAR_FRAME_EDGE = 55;
 
@@ -89,12 +114,16 @@ const CONFIRM_FROM_MM = 4;
  */
 const CENTER_ZONE_RATIO = 0.25;
 
-function failed(message: string, landing: boolean) {
+function failed(message: string, landing: boolean, detail?: unknown) {
+  const details = {
+    ...(landing ? { referenceLanding: 'unconfirmed' as const } : {}),
+    ...(detail ? { referenceLandingDetail: detail } : {}),
+  };
   return new RobotArmError(
     'VISION_UNAVAILABLE',
     message,
     409,
-    landing ? { referenceLanding: 'unconfirmed' } : undefined,
+    Object.keys(details).length > 0 ? details : undefined,
   );
 }
 
@@ -155,9 +184,11 @@ export async function findVisualReference(
     move(pose: CartesianPose, from: CartesianPose): Promise<CartesianPose>;
     /** Called once per iteration so a slow search can be read off one run. */
     onStep?(step: VisualReferenceStep): void;
+    /** Reported once, with the pose the search settled on. */
+    onReferenceQuality?(quality: ReferenceQuality): void;
   },
 ) {
-  const { start, canMove, move, onStep } = options;
+  const { start, canMove, move, onStep, onReferenceQuality } = options;
   const landing = 'observeLanding' in options;
   const { center, centerZone } = landing
     ? {
@@ -167,14 +198,57 @@ export async function findVisualReference(
     : overheadCenter(options.outline);
   const errorFromCenter = (view: VisualTipObservation) =>
     Math.hypot(center.x - view.tip.x, center.y - view.tip.y);
-  const rangeError = (view: LandingEstimate) =>
-    errorFromCenter(view) +
-    (view.predictionRadius ?? view.measurementRadius ?? 0);
+  const rangeError = (view: LandingEstimate) => {
+    /*
+     * A fused point reports its covariance and its parallax bound separately:
+     * the first shrinks with more evidence, the second does not, so the
+     * centring check has to budget for both.
+     */
+    const measured = view.sigma
+      ? 2 * Math.sqrt(Math.max(view.sigma.xx, view.sigma.yy)) +
+        (view.biasBound ?? 0)
+      : (view.measurementRadius ?? 0);
+    return errorFromCenter(view) + (view.predictionRadius ?? measured);
+  };
   const centerVerified = (view: LandingEstimate) =>
     rangeError(view) <= centerZone;
+  /*
+   * The point estimate answers "where", the spread answers "how sure". Only
+   * the first one has to be small: folding both into one range made a shallow
+   * overhead camera unsatisfiable, because its parallax bound alone exceeds
+   * the precise zone. An approximate pose is still a usable seed - the contact
+   * search measures the geometry again from its own touches. Keeping the point
+   * within the radius also keeps it inside the middle 70% of the page, so the
+   * first probe cannot start on an edge.
+   */
+  const gradeLanding = (
+    view: LandingEstimate,
+  ): ReferenceQuality | undefined => {
+    if (centerVerified(view)) return 'precise';
+    const spread = view.sigma
+      ? 2 * Math.sqrt(Math.max(view.sigma.xx, view.sigma.yy))
+      : (view.measurementRadius ?? 0);
+    if (
+      errorFromCenter(view) <= REFERENCE_LANDING_APPROXIMATE_RADIUS &&
+      spread <= REFERENCE_LANDING_APPROXIMATE_RADIUS
+    )
+      return 'approximate';
+  };
+  /*
+   * A motion prediction is only useful while its range is small compared with
+   * the distance still to travel. A fixed cap would discard the prediction of
+   * a search that started a whole screen away, which is exactly when the range
+   * is largest and the estimate is needed most.
+   */
+  const predictionLimit = (point: WebPoint) =>
+    Math.max(120, 0.4 * Math.hypot(point.x - center.x, point.y - center.y));
   const isHover = (view: LandingEstimate) =>
     view.hovering && centerVerified(view);
   let pose = start;
+  const success = (quality: ReferenceQuality) => {
+    onReferenceQuality?.(quality);
+    return pose;
+  };
   const history: ReferenceLandingSample[] = [];
   let prior: ReturnType<typeof estimateLandingMotion>;
   let latestImages: LandingImages | undefined;
@@ -201,7 +275,7 @@ export async function findVisualReference(
       !axesSupportLanding(reading.axes, prediction) ||
       (reading.axes.length < 2 &&
         frameMargin(reading.images) < NEAR_FRAME_EDGE) ||
-      prediction.radius > 120
+      prediction.radius > predictionLimit(prediction.point)
     )
       return;
     const view = {
@@ -237,11 +311,13 @@ export async function findVisualReference(
     reading?.tip ? { ...reading, tip: reading.tip } : undefined;
   const remember = (reading?: VisualLandingObservation) => {
     if (!reading) return;
-    const { axes, mappingEpoch, capturedAt, images } = reading;
+    const { axes, mappingEpoch, capturedAt, images, tip, sigma } = reading;
     if (images) latestImages = images;
+    // A fused point is enough to learn how the landing moves with the robot;
+    // the page lines are extra evidence, not a precondition.
+    if (!tip && !axes?.length) return;
     if (
       mappingEpoch === undefined ||
-      !axes?.length ||
       capturedAt === undefined ||
       !sameLandingPlane(start, pose) ||
       capturedAt <= (history.at(-1)?.capturedAt ?? Number.NEGATIVE_INFINITY)
@@ -258,12 +334,21 @@ export async function findVisualReference(
       )
     )
       return;
-    history.push({ pose, axes, mappingEpoch, capturedAt });
+    history.push({
+      pose,
+      point: tip,
+      sigma,
+      radius: reading.measurementRadius,
+      axes,
+      mappingEpoch,
+      capturedAt,
+    });
   };
-  const landingUnavailable = () =>
+  const landingUnavailable = (reading?: VisualLandingObservation) =>
     failed(
       'The cameras could not estimate where the stylus would land on the selected screen.',
       true,
+      reading?.diagnostics,
     );
   const checkMapping = (reading?: VisualLandingObservation) => {
     const epoch = history.at(-1)?.mappingEpoch;
@@ -320,7 +405,7 @@ export async function findVisualReference(
     }
     return factor;
   };
-  let lastApproach: { from: CartesianPose; epoch: number } | undefined;
+  let lastApproach: { from: CartesianPose; epoch?: number } | undefined;
   const destination = (x: number, y: number): CartesianPose => ({
     ...start,
     positionMm: {
@@ -333,12 +418,12 @@ export async function findVisualReference(
     target: CartesianPose,
     kind: VisualReferenceStep['kind'],
   ) => {
-    if (landing && kind !== 'landing-probe') {
-      lastApproach =
-        view.mappingEpoch !== undefined && !view.provisional
-          ? { from: pose, epoch: view.mappingEpoch }
-          : undefined;
-    }
+    if (landing && kind !== 'landing-probe')
+      // The probe only needs the segment just travelled, not a mapping epoch:
+      // without one there is still a pose to retreat along.
+      lastApproach = view.provisional
+        ? undefined
+        : { from: pose, epoch: view.mappingEpoch };
     travel += Math.hypot(
       target.positionMm.x - pose.positionMm.x,
       target.positionMm.y - pose.positionMm.y,
@@ -360,8 +445,10 @@ export async function findVisualReference(
     if (landing) remember(reading);
     if (estimate) {
       view = estimate;
+      // Counted here, not in the callback: an optional call skips its arguments.
+      stepIndex += 1;
       onStep?.({
-        index: ++stepIndex,
+        index: stepIndex,
         kind,
         moveMs: Math.round(moveMs),
         observeMs: Math.round(performance.now() - observeStarted),
@@ -383,7 +470,7 @@ export async function findVisualReference(
     if (
       probeUsed ||
       !sameLandingPlane(start, pose) ||
-      reading?.mappingEpoch === undefined ||
+      !reading ||
       reading.recoveryClear !== true
     )
       return false;
@@ -391,8 +478,10 @@ export async function findVisualReference(
     const lostAtEdge = nearEdge && (reading.axes?.length ?? 0) < 2;
     const motion =
       estimateLandingMotion(history, pose, reading.capturedAt) ?? prior;
+    const epoch = reading.mappingEpoch;
+    // A prediction is only usable against the mapping it was learned on.
     const direction =
-      motion?.prediction.mappingEpoch === reading.mappingEpoch
+      motion && epoch !== undefined && motion.prediction.mappingEpoch === epoch
         ? motion.weakDirection
         : undefined;
     const length = direction && Math.hypot(direction.x, direction.y);
@@ -429,7 +518,9 @@ export async function findVisualReference(
     }
     if (
       !approach ||
-      reading.mappingEpoch !== approach.epoch ||
+      (approach.epoch !== undefined &&
+        reading.mappingEpoch !== undefined &&
+        reading.mappingEpoch !== approach.epoch) ||
       (!lostAtEdge && !reading.retryNearby)
     )
       return false;
@@ -453,7 +544,7 @@ export async function findVisualReference(
   ) => {
     const { reading, estimate } = await moveAndObserve(target, kind);
     if (!estimate && !(await takeLandingProbe(reading)))
-      throw landingUnavailable();
+      throw landingUnavailable(reading);
   };
   const confirm = async () => {
     if (!centerVerified(view)) return false;
@@ -505,7 +596,7 @@ export async function findVisualReference(
     }
     return false;
   };
-  if (await confirm()) return pose;
+  if (await confirm()) return success('precise');
 
   const measureAxis = async (axis: 'x' | 'y') => {
     const before = { pose, tip: view.tip, images: view.images };
@@ -568,9 +659,9 @@ export async function findVisualReference(
     return { x: dx / shiftMm, y: dy / shiftMm };
   };
   const alongX = await measureAxis('x');
-  if (await confirm()) return pose;
+  if (await confirm()) return success('precise');
   const alongY = await measureAxis('y');
-  if (await confirm()) return pose;
+  if (await confirm()) return success('precise');
   const determinant = alongX.x * alongY.y - alongX.y * alongY.x;
   const scale = Math.hypot(alongX.x, alongX.y) * Math.hypot(alongY.x, alongY.y);
   if (Math.abs(determinant) < scale * 0.3)
@@ -583,6 +674,11 @@ export async function findVisualReference(
   let withoutProgress = 0;
   const coarseStep = landing ? LANDING_COARSE_STEP_MM : COARSE_STEP_MM;
   for (let step = 0; step < MAX_STEPS; step++) {
+    /*
+     * A range that is still shrinking is not "unknown": spending the probe and
+     * giving up would abandon a search that is a couple of steps from arriving.
+     */
+    const progressing = landing && withoutProgress === 0 && stepIndex > 2;
     const u = center.x - view.tip.x;
     const v = center.y - view.tip.y;
     const motion = landing
@@ -591,7 +687,7 @@ export async function findVisualReference(
     const fittedStep =
       motion &&
       view.mappingEpoch === motion.prediction.mappingEpoch &&
-      motion.prediction.radius <= 120 &&
+      motion.prediction.radius <= predictionLimit(motion.prediction.point) &&
       Math.hypot(
         motion.prediction.point.x - view.tip.x,
         motion.prediction.point.y - view.tip.y,
@@ -639,29 +735,35 @@ export async function findVisualReference(
         ) {
           centerCorrectionUsed = true;
           await advance(target, 'center-correction');
-          if (await confirm()) return pose;
+          if (await confirm()) return success('precise');
           continue;
         }
       }
       if (await takeLandingProbe({ ...view, retryNearby: true })) {
-        if (await confirm()) return pose;
+        if (await confirm()) return success('precise');
         continue;
       }
+      if (landing && gradeLanding(view) === 'approximate')
+        return success('approximate');
       throw failed(
         'The estimated landing range still extends outside the center of the selected screen.',
         true,
+        view.diagnostics,
       );
     }
     const uncertain =
       (view.provisional && !fittedStep) ||
       (landing &&
         errorFromCenter(view) <= (view.measurementRadius ?? 0) &&
-        !centerVerified(view));
+        !centerVerified(view) &&
+        !progressing);
     if (uncertain) {
       if (await takeLandingProbe({ ...view, retryNearby: true })) {
-        if (await confirm()) return pose;
+        if (await confirm()) return success('precise');
         continue;
       }
+      if (landing && gradeLanding(view) === 'approximate')
+        return success('approximate');
       throw landingUnavailable();
     }
     const x = fittedStep
@@ -671,11 +773,14 @@ export async function findVisualReference(
       ? fittedStep.y
       : (v * alongX.x - u * alongX.y) / determinant;
     const length = Math.hypot(x, y);
-    if (!Number.isFinite(length) || length < 1)
+    if (!Number.isFinite(length) || length < 1) {
+      if (landing && gradeLanding(view) === 'approximate')
+        return success('approximate');
       throw failed(
         'The cameras could not confirm a hover over the selected screen.',
         landing,
       );
+    }
     const usualFactor =
       length > COARSE_FROM_MM
         ? Math.min(0.9, coarseStep / length)
@@ -695,9 +800,11 @@ export async function findVisualReference(
       : 1;
     if (landing && length * factor * moveScale < 1) {
       if (await takeLandingProbe({ ...view, retryNearby: true })) {
-        if (await confirm()) return pose;
+        if (await confirm()) return success('precise');
         continue;
       }
+      if (landing && gradeLanding(view) === 'approximate')
+        return success('approximate');
       throw landingUnavailable();
     }
     await advance(
@@ -713,17 +820,22 @@ export async function findVisualReference(
       (landing || length * (1 - factor) <= CONFIRM_FROM_MM) &&
       (await confirm())
     )
-      return pose;
+      return success('precise');
     const remaining = errorFromCenter(view);
     if (remaining < best - 3) {
       best = remaining;
       withoutProgress = 0;
-    } else if (++withoutProgress >= 3)
+    } else if (++withoutProgress >= 3) {
+      if (landing && gradeLanding(view) === 'approximate')
+        return success('approximate');
       throw failed(
         'The stylus did not move closer to the selected screen.',
         landing,
       );
+    }
   }
+  if (landing && gradeLanding(view) === 'approximate')
+    return success('approximate');
   throw failed(
     'The cameras could not confirm a hover over the selected screen.',
     landing,

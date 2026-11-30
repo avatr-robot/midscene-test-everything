@@ -1,5 +1,6 @@
 import { expect, it } from '@rstest/core';
 import {
+  type ReferenceQuality,
   type VisualReferenceStep,
   findVisualReference,
 } from '../src/calibration/visual-reference.js';
@@ -269,6 +270,90 @@ it('uses the page landing point to correct XY at a fixed Z and confirms from a f
   expect(moves.length).toBeGreaterThan(3);
   expect(moves.every((value) => value.positionMm.z === 50)).toBe(true);
   expect(Math.hypot(result.positionMm.x, result.positionMm.y)).toBeLessThan(40);
+});
+
+it('records a centred landing with an open parallax bound as approximate', async () => {
+  let current = pose(40, 0);
+  let capturedAt = 0;
+  const qualities: ReferenceQuality[] = [];
+  const diagnostics = {
+    angleDeg: 8.14,
+    rejectedBy: 'intersection-angle',
+    sigma: { xx: 40, yy: 5, xy: 0 },
+    biasBound: 195,
+  };
+  const result = await findVisualReference({
+    start: current,
+    observeLanding: async (check) => ({
+      tip: tipFor(current),
+      capturedAt: ++capturedAt,
+      hovering: check.confirmHover,
+      sigma: diagnostics.sigma,
+      biasBound: diagnostics.biasBound,
+      diagnostics,
+    }),
+    canMove: () => true,
+    move: async (target) => {
+      current = target;
+      return current;
+    },
+    onReferenceQuality: (quality) => qualities.push(quality),
+  });
+  // 2 sigma (80) plus the parallax bound (195) can never fit the 75 zone, so the
+  // pose is kept as a sampling seed and labelled instead of being thrown away.
+  expect(qualities).toEqual(['approximate']);
+  expect(Math.hypot(result.positionMm.x, result.positionMm.y)).toBeLessThan(12);
+});
+
+it('keeps servoing while a coarse landing range is still shrinking', async () => {
+  /*
+   * The old stop rule threw as soon as the error fell inside the reported
+   * radius (142 of 221 on the last field run), which abandoned a search that
+   * was still converging. A shrinking range is evidence, not the absence of it.
+   */
+  let current = pose(120, 0);
+  let capturedAt = 0;
+  const qualities: ReferenceQuality[] = [];
+  const sigma = { xx: 2500, yy: 55, xy: 0 };
+  const result = await findVisualReference({
+    start: current,
+    observeLanding: async (check) => ({
+      tip: tipFor(current),
+      capturedAt: ++capturedAt,
+      hovering: check.confirmHover,
+      sigma,
+      biasBound: 120,
+      measurementRadius: 220,
+      diagnostics: { rejectedBy: 'axis-perturbation', sigma, biasBound: 120 },
+    }),
+    canMove: () => true,
+    move: async (target) => {
+      current = target;
+      return current;
+    },
+    onReferenceQuality: (quality) => qualities.push(quality),
+  });
+  expect(qualities).toEqual(['approximate']);
+  expect(Math.hypot(result.positionMm.x, result.positionMm.y)).toBeLessThan(40);
+});
+
+it('reports a precise reference when the landing point is verified', async () => {
+  const current = pose(0, 0);
+  let capturedAt = 0;
+  const qualities: ReferenceQuality[] = [];
+  const result = await findVisualReference({
+    start: current,
+    observeLanding: async (check) => ({
+      tip: tipFor(current),
+      capturedAt: ++capturedAt,
+      hovering: check.confirmHover,
+    }),
+    canMove: () => true,
+    move: async (target) => target,
+    onReferenceQuality: (quality) => qualities.push(quality),
+  });
+  expect(qualities).toEqual(['precise']);
+  expect(result).toEqual(current);
 });
 
 it('stays at the same pose if the hover evidence only reuses the same frames', async () => {

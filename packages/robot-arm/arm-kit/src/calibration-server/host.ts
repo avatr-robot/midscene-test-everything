@@ -375,6 +375,14 @@ export class CalibrationHost {
         }
         const landingObservation: ReferenceObservation['landingCheck'] =
           landingCheck && { ...landingCheck, markers: [] };
+        if (landingObservation) {
+          const reference = source();
+          if (reference && 'widthMm' in reference)
+            landingObservation.screenMm = {
+              widthMm: reference.widthMm,
+              heightMm: reference.heightMm,
+            };
+        }
         if (landingObservation && markerReading) {
           // Marker detection returns page coordinates mapped into the corrected
           // view. Move the verified points back to the raw frame the model sees.

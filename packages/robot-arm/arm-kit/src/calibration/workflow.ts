@@ -74,6 +74,7 @@ import {
 } from './taught-position.js';
 import { assertSafeObservation } from './verification/safe-position.js';
 import {
+  type ReferenceQuality,
   type VisualReferenceStep,
   findVisualReference,
 } from './visual-reference.js';
@@ -105,6 +106,11 @@ const REFERENCE_ORIENTATION_TOLERANCE_RAD = (0.5 * Math.PI) / 180;
  */
 const BOOTSTRAP_LIFT_STEP_MM = 10;
 const BOOTSTRAP_MAX_LIFT_MM = 60;
+/**
+ * An "unknown" height answer gets a tighter budget than a measured "too-low":
+ * one or two steps usually turn a marginal gap into a visible one.
+ */
+const UNCERTAIN_LIFT_MAX_MM = 20;
 /** Throwaway vertical round trip that absorbs a swallowed first command. */
 const BOOTSTRAP_WAKE_MM = 1;
 /** Waits between warm-up attempts: the adapter reconnects in 0.5–5 s. */
@@ -185,6 +191,8 @@ export interface ReferenceLandingCheck {
   focus?: Partial<
     Record<ReferenceLandingAxisConstraint['view'], ReferenceLandingView>
   >;
+  /** Physical screen size, used to bound the uncompensated hover parallax. */
+  screenMm?: { widthMm: number; heightMm: number };
 }
 
 export interface ReferenceInspection {
@@ -200,6 +208,12 @@ export interface ReferenceInspection {
 export interface ReferencePositioningOptions {
   bootstrap?: boolean;
   onPhase?: (phase: CalibrationReferencePhase) => void;
+  /**
+   * The operator vouched for travel clearance before this search. It replaces
+   * an uncertain eye-level answer so the search can continue, and never
+   * overrides a positive "too-low" one.
+   */
+  assertedClearance?: boolean;
 }
 
 /** Coordinates an explicit calibration task; setup and phone requests have independent lifetimes. */
@@ -3054,6 +3068,8 @@ export class CalibrationWorkflow {
       markerWaitMs: number;
       timing: ReadonlyMap<string, { count: number; ms: number }>;
       steps: readonly VisualReferenceStep[];
+      /** How much the recorded reference pose is worth, when one was recorded. */
+      quality?: ReferenceQuality;
       /** Set when the search threw; a slow failure and a slow success differ. */
       failure?: { code: string; message: string };
     },
@@ -3074,6 +3090,7 @@ export class CalibrationWorkflow {
         ...(reading.failure
           ? { failure: `${reading.failure.code}: ${reading.failure.message}` }
           : {}),
+        ...(reading.quality ? { quality: reading.quality } : {}),
         totalMs: Math.round(reading.totalMs),
         markerWaitMs: Math.round(reading.markerWaitMs),
         timing: Object.fromEntries(
@@ -3448,6 +3465,7 @@ export class CalibrationWorkflow {
   ) {
     const { onPhase } = options;
     const bootstrap = options.bootstrap === true;
+    const assertedClearance = options.assertedClearance === true;
     const s = this.require(id);
     if (
       s.stage !== 'ready' ||
@@ -3562,6 +3580,7 @@ export class CalibrationWorkflow {
     const referenceSteps: VisualReferenceStep[] = [];
     let markerWaitMs = 0;
     let referenceFailure: { code: string; message: string } | undefined;
+    let referenceQuality: ReferenceQuality | undefined;
     const timeReference = (event: string, ms: number) => {
       const entry = referenceTiming.get(event) ?? { count: 0, ms: 0 };
       entry.count += 1;
@@ -3798,6 +3817,8 @@ export class CalibrationWorkflow {
           };
           let liftedMm = 0;
           let clearanceCheck: ReferenceClearanceCheck = { detail: false };
+          // The assertion is a property of this search, not of the session.
+          let asserted = assertedClearance;
           for (;;) {
             onPhase?.(
               clearanceCheck.detail ? 'rechecking-height' : 'checking-height',
@@ -3816,25 +3837,49 @@ export class CalibrationWorkflow {
                 liftedMm,
                 detail: clearanceCheck.detail,
                 travelClearance,
+                asserted,
               })}`,
             );
             if (travelClearance === 'clear') break;
-            if (travelClearance !== 'too-low') {
-              if (clearanceCheck.detail)
-                throw new RobotArmError(
-                  'VISION_UNAVAILABLE',
-                  'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.',
-                  409,
-                  { travelClearance: 'unknown' },
-                );
+            /*
+             * The operator can assert what the eye-level model cannot resolve:
+             * a tip above every screen but too close to the glass for a
+             * confident answer. The assertion replaces an uncertain reading,
+             * never a positive "too-low" one.
+             */
+            if (travelClearance === 'unknown' && asserted) {
+              debug(
+                `Reference travel clearance asserted by the operator ${JSON.stringify(
+                  {
+                    attemptId: s.id,
+                    capturedAt: view.timing?.capturedAt,
+                    tipZMm,
+                    liftedMm,
+                  },
+                )}`,
+              );
+              asserted = false;
+              break;
+            }
+            const uncertain = travelClearance !== 'too-low';
+            if (uncertain && !clearanceCheck.detail) {
               clearanceCheck = { detail: true, sideTip: view.sideTip };
               continue;
             }
-            if (liftedMm >= BOOTSTRAP_MAX_LIFT_MM)
+            const liftLimit = uncertain
+              ? UNCERTAIN_LIFT_MAX_MM
+              : BOOTSTRAP_MAX_LIFT_MM;
+            if (liftedMm >= liftLimit)
               throw new RobotArmError(
                 'VISION_UNAVAILABLE',
-                'The eye-level model could not confirm the tip above the screens. Move the tip above the screens and retry.',
+                uncertain
+                  ? `The cameras could not confirm travel clearance after lifting ${liftedMm} mm. Move the stylus above the screen and retry.`
+                  : 'The eye-level model could not confirm the tip above the screens. Move the tip above the screens and retry.',
                 409,
+                {
+                  travelClearance: uncertain ? 'unknown' : 'too-low',
+                  liftedMm,
+                },
               );
             const lifted = {
               ...searchStart,
@@ -3879,6 +3924,9 @@ export class CalibrationWorkflow {
         if ('outline' in saved) {
           expected = await findVisualReference({
             start: searchStart,
+            onReferenceQuality: (quality) => {
+              referenceQuality = quality;
+            },
             ...(bootstrap
               ? {
                   observeLanding: async (check: ReferenceLandingCheck) => {
@@ -3928,6 +3976,19 @@ export class CalibrationWorkflow {
                       mappingEpoch: landing?.mappingEpoch,
                       predictionRadius: landing?.predictionRadius,
                       measurementRadius: landing?.measurementRadius,
+                      sigma: landing?.sigma,
+                      biasBound: landing?.biasBound,
+                      evidence: landing?.evidence,
+                      diagnostics: landing
+                        ? {
+                            angleDeg: landing.diagnostics?.angleDeg,
+                            rejectedBy: landing.diagnostics?.rejectedBy,
+                            sigma: landing.sigma,
+                            biasBound: landing.biasBound,
+                            evidence: landing.evidence,
+                            warnings: landing.warnings,
+                          }
+                        : undefined,
                       axes: landing?.axes,
                       recoveryClear: landing?.recoveryClear,
                       images: {
@@ -4094,6 +4155,7 @@ export class CalibrationWorkflow {
         markerWaitMs,
         timing: referenceTiming,
         steps: referenceSteps,
+        quality: referenceQuality,
         failure: referenceFailure,
       });
       this.endAction();
