@@ -79,19 +79,11 @@ export const CAMERA_VIEWPOINT_OPTIONS: {
 ];
 export interface CameraProfileUpdate extends CameraCaptureSettings {
   name: string;
-  label: CameraLabel | null;
+  label?: CameraLabel;
   verticalFlip: boolean;
   horizontalFlip: boolean;
   depthControls?: Record<string, number>;
 }
-export const CAMERA_LABEL_OPTIONS: { value: CameraLabel; label: string }[] = [
-  { value: 'front', label: 'Front' },
-  { value: 'back', label: 'Back' },
-  { value: 'left', label: 'Left' },
-  { value: 'right', label: 'Right' },
-  { value: 'top', label: 'Top' },
-  { value: 'bottom', label: 'Bottom' },
-];
 export type FlipMode = 'none' | 'vertical' | 'horizontal' | 'both';
 export const FLIP_OPTIONS: { value: FlipMode; label: string }[] = [
   { value: 'none', label: 'None' },
@@ -121,6 +113,21 @@ export function cameraViewpointCandidates<
       (camera.stream?.state === 'running' ||
         camera.stream?.state === 'starting'),
   );
+}
+
+/** A lone color camera is the overhead camera unless explicitly assigned. */
+export function cameraViewpointOrDefault(
+  camera: CameraEntry | undefined,
+  cameras: readonly CameraEntry[],
+) {
+  const explicit = cameraViewpointOf(camera?.label);
+  if (explicit) return explicit;
+  const colorCameras = cameras.filter(
+    (candidate) => candidate.kind !== 'depth' && isCameraRailVisible(candidate),
+  );
+  return colorCameras.length === 1 && colorCameras[0]?.id === camera?.id
+    ? 'top'
+    : undefined;
 }
 
 /**
@@ -348,14 +355,22 @@ export function cameraRailEntries(
   selected: CameraEntry | undefined,
   depthFusionEnabled: boolean,
 ) {
-  const visible = cameras.filter(isCameraRailVisible);
-  if (
-    !depthFusionEnabled ||
-    selected?.kind !== 'depth' ||
-    !selected.pairedDeviceId
-  )
-    return visible;
-  return visible.filter((camera) => camera.id !== selected.pairedDeviceId);
+  const visible = cameras
+    .filter(isCameraRailVisible)
+    .filter(
+      (camera) =>
+        !depthFusionEnabled ||
+        selected?.kind !== 'depth' ||
+        !selected.pairedDeviceId ||
+        camera.id !== selected.pairedDeviceId,
+    );
+  // The overhead camera owns screen calibration, so keep it as the first
+  // chooser regardless of host enumeration order.
+  return visible.sort(
+    (left, right) =>
+      Number(cameraViewpointOf(right.label) === 'top') -
+      Number(cameraViewpointOf(left.label) === 'top'),
+  );
 }
 type CameraStatus = 'idle' | 'loading' | 'ready' | 'unavailable' | 'error';
 // Camera records are discovered by the Node host, never manually created in UI.

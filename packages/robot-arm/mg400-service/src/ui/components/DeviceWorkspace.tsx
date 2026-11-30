@@ -59,8 +59,9 @@ import {
   cameraStateLabel,
   cameraViewpointAssignments,
   cameraViewpointCandidates,
-  cameraViewpointOf,
+  cameraViewpointOrDefault,
   inferCameraViewpoints,
+  isCameraRailVisible,
   selectCameraScreen,
   updateCameraCaptureSettings,
   useCameras,
@@ -204,7 +205,14 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
     () => cameraViewpointCandidates(cameras),
     [cameras],
   );
-  const selectedViewpoint = cameraViewpointOf(selected?.label);
+  const visibleColorCameras = useMemo(
+    () =>
+      cameras.filter(
+        (camera) => camera.kind !== 'depth' && isCameraRailVisible(camera),
+      ),
+    [cameras],
+  );
+  const selectedViewpoint = cameraViewpointOrDefault(selected, cameras);
   const pairedColorCamera = depthCamera
     ? cameras.find((camera) => camera.id === selected?.pairedDeviceId)
     : undefined;
@@ -926,6 +934,24 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                               : 'Overhead',
                       }))}
                     />
+                  )}
+                  {!depthCamera && visibleColorCameras.length === 1 && (
+                    <Tag
+                      className="camera-viewpoint-value"
+                      color={selectedViewpoint ? 'blue' : undefined}
+                    >
+                      {selectedViewpoint === 'front'
+                        ? language === 'zh'
+                          ? '平视'
+                          : 'Eye level'
+                        : selectedViewpoint === 'top'
+                          ? language === 'zh'
+                            ? '俯视'
+                            : 'Overhead'
+                          : language === 'zh'
+                            ? '标记位置'
+                            : 'Set viewpoint'}
+                    </Tag>
                   )}
                   {!depthCamera && viewpointCameras.length > 1 && (
                     <Tooltip

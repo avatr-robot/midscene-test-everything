@@ -1,10 +1,34 @@
 import { Tag } from 'antd';
-import { VideoOff } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { LoaderCircle, VideoOff } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { cameraPreviewUrl } from '../camera-preview';
 import { type CameraEntry, cameraStateLabel } from '../cameras';
 import { useT } from '../i18n';
 import { LiveCameraImage } from './LiveCameraImage';
+
+const PREVIEW_RETRY_MS = 3_000;
+
+function RailPreview({ camera }: { camera: CameraEntry }) {
+  const [attempt, setAttempt] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    if (loaded) return;
+    const timer = window.setTimeout(
+      () => setAttempt((value) => value + 1),
+      PREVIEW_RETRY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [attempt, loaded]);
+  return (
+    <LiveCameraImage
+      key={attempt}
+      src={`${cameraPreviewUrl(camera.id, 'raw', 'rail')}&railAttempt=${attempt}`}
+      alt={camera.name}
+      onError={() => setLoaded(false)}
+      onLoad={() => setLoaded(true)}
+    />
+  );
+}
 
 function StageThumbnail({ image }: { image: HTMLImageElement }) {
   const thumbnail = useRef<HTMLCanvasElement>(null);
@@ -67,16 +91,14 @@ export function CameraRail({
                 selectedImage ? (
                   <StageThumbnail image={selectedImage} />
                 ) : (
-                  <LiveCameraImage
-                    src={cameraPreviewUrl(camera.id, 'raw', 'rail')}
-                    alt={camera.name}
+                  <LoaderCircle
+                    aria-hidden
+                    className="camera-rail-loading"
+                    size={18}
                   />
                 )
               ) : (
-                <LiveCameraImage
-                  src={cameraPreviewUrl(camera.id, 'raw', 'rail')}
-                  alt={camera.name}
-                />
+                <RailPreview camera={camera} />
               )
             ) : (
               <VideoOff size={18} />
