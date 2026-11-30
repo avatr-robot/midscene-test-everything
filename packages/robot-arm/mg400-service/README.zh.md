@@ -33,6 +33,24 @@ RealSense 的 RGB 和深度端点会自动出现在相机栏。选中深度相�
 可校正曝光、增益、白平衡、亮度和对比度；只有彩色传感器实际暴露对焦 option 时才提供
 对焦校正。
 
+## 相机快照
+
+相机工具栏中的 **拍照** 会把原始画面、校正画面和元数据保存在 `.midscene/arm-kit/cameras/snapshots`。
+目录使用本地时间命名，例如 `2026-11-30_10-10-38-007__ab7d562e`。
+
+服务启动时会把旧目录迁移为这种格式，并检查过期快照。默认每台相机与每块屏幕保留最多
+500 条、最长 15 天，同时所有快照合计不超过 2 GB；每个相机/屏幕组合的最新记录始终保留。
+清理在服务启动时执行一次，之后每 24 小时执行一次。
+
+可通过环境变量调整策略，设为 `0` 可关闭对应限制：
+
+```sh
+MIDSCENE_CAMERA_SNAPSHOT_RETENTION_DAYS=15
+MIDSCENE_CAMERA_SNAPSHOT_MAX_RECORDS_PER_PAIR=500
+MIDSCENE_CAMERA_SNAPSHOT_MAX_TOTAL_BYTES=2147483648
+MIDSCENE_CAMERA_SNAPSHOT_CLEANUP_INTERVAL_HOURS=24
+```
+
 ## 标定触摸屏
 
 固定触控笔、屏幕和俯视摄像头，让完整触控区域入镜。确认目标屏幕能通过局域网打开标定页，再在管理台打开 **标定**。

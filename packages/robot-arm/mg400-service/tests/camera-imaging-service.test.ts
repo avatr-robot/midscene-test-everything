@@ -42,3 +42,40 @@ it('publishes camera imaging setup failures before calibration starts', async ()
   expect(failScreensImaging).toHaveBeenCalledWith(token, ['left'], failure);
   expect(calibrateScreens).not.toHaveBeenCalled();
 });
+
+it('rechecks the real screen after confirming the imaging pattern was removed', async () => {
+  const calls: string[] = [];
+  const camera = {
+    refreshContentExposure: async (screenId: string) => {
+      calls.push(`refresh:${screenId}`);
+      return { state: 'ready', screenId };
+    },
+  };
+  const devices = Object.create(
+    PlaygroundDevices.prototype,
+  ) as PlaygroundDevices;
+  Object.assign(devices, {
+    entries: new Map([
+      [
+        'screen',
+        {
+          cameraId: 'cam',
+          device: { id: 'screen' },
+          camera,
+          host: {
+            service: {
+              hideImagingPattern: async () => {
+                calls.push('hide-pattern');
+                return true;
+              },
+            },
+          },
+        },
+      ],
+    ]),
+  });
+
+  await devices.setCameraImagingPattern('cam', undefined, ['screen']);
+
+  expect(calls).toEqual(['hide-pattern', 'refresh:screen']);
+});

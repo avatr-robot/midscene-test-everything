@@ -484,6 +484,9 @@ export class CameraSession implements CalibrationVision {
   async prepareCaptureExposure(): Promise<void> {
     await this.imaging?.beforeCapture(this.imagingScopeId);
   }
+  async refreshContentExposure(screenId?: string) {
+    return this.imaging?.refreshContentExposure(screenId);
+  }
   async withReducedVisibilityExposure<T>(
     capture: (exposure: { previous: number; reduced: number }) => Promise<T>,
   ): Promise<T | undefined> {
@@ -752,6 +755,7 @@ export class CameraSession implements CalibrationVision {
   async focusScreen(
     screenId: string,
     correction: CameraCorrection,
+    options: { lock?: boolean } = {},
   ): Promise<CameraImagingStatus> {
     if (!this.imaging)
       throw new RobotArmError(
@@ -759,7 +763,7 @@ export class CameraSession implements CalibrationVision {
         'Camera imaging controller is unavailable',
         409,
       );
-    return this.imaging.focusScreens([{ screenId, correction }]);
+    return this.imaging.focusScreens([{ screenId, correction }], options);
   }
 
   async calibrateScreens(

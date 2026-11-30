@@ -272,17 +272,26 @@ export class PlaygroundDevices {
     screenIds?: readonly string[],
   ) {
     const requested = screenIds?.length ? new Set(screenIds) : undefined;
-    const hosts = [...this.entries.values()]
-      .filter(
-        (entry) =>
-          entry.cameraId === cameraId &&
-          entry.host &&
-          (!requested || requested.has(entry.device.id)),
-      )
-      .map((entry) => entry.host!);
+    const hostEntries = [...this.entries.values()].filter(
+      (entry) =>
+        entry.cameraId === cameraId &&
+        entry.host &&
+        (!requested || requested.has(entry.device.id)),
+    );
+    const hosts = hostEntries.map((entry) => entry.host!);
     if (!request) {
-      for (const host of hosts) host.service.clearImagingPattern();
-      return;
+      const hidden = await Promise.all(
+        hosts.map((host) => host.service.hideImagingPattern()),
+      );
+      const cleared = hidden.every(Boolean);
+      if (cleared) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        for (const entry of hostEntries)
+          await entry.camera
+            .refreshContentExposure(entry.device.id)
+            .catch(() => undefined);
+      }
+      return cleared;
     }
     const connected = hosts.filter(
       (host) => host.service.phoneStatus().state === 'connected',
@@ -328,6 +337,7 @@ export class PlaygroundDevices {
         'The phone did not display the camera imaging pattern. Reload the calibration page and retry.',
         409,
       );
+    return true;
   }
   async calibrateCameraImaging(
     cameraId: string,
@@ -358,17 +368,25 @@ export class PlaygroundDevices {
         409,
       );
     const calibrationToken = entry.camera.beginScreensImaging(targetIds);
+    let result: Awaited<ReturnType<typeof entry.camera.calibrateScreens>>;
+    let patternCleared = false;
     try {
       await this.setCameraImagingPattern(cameraId, request, targetIds);
-      return await entry.camera.calibrateScreens(targetIds, calibrationToken);
+      result = await entry.camera.calibrateScreens(targetIds, calibrationToken);
     } catch (error) {
       entry.camera.failScreensImaging(calibrationToken, targetIds, error);
       throw error;
     } finally {
-      await this.setCameraImagingPattern(cameraId, undefined, targetIds).catch(
-        () => undefined,
-      );
+      patternCleared = await this.setCameraImagingPattern(
+        cameraId,
+        undefined,
+        targetIds,
+      ).catch(() => false);
     }
+    if (result.state === 'ready' && patternCleared) {
+      return entry.camera.imagingStatus() ?? result;
+    }
+    return result;
   }
 
   async activateCameraImaging(cameraId: string, screenId: string) {
@@ -408,8 +426,9 @@ export class PlaygroundDevices {
         deviceId: id,
         sharedTool: true,
         markerCodes: this.markerCodes(id),
-        onImagingPattern: (request) =>
-          this.setCameraImagingPattern(entry.cameraId, request, [id]),
+        onImagingPattern: async (request) => {
+          await this.setCameraImagingPattern(entry.cameraId, request, [id]);
+        },
         basePath: `/api/devices/${encodeURIComponent(id)}/calibration`,
         phoneLinks: () => this.phoneLinks(token),
       });

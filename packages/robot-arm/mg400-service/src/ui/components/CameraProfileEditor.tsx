@@ -10,10 +10,8 @@ import {
 } from 'antd';
 import { useEffect, useState } from 'react';
 import {
-  CAMERA_LABEL_OPTIONS,
   type CameraCaptureSettings,
   type CameraEntry,
-  type CameraLabel,
   type CameraProfileUpdate,
   FLIP_OPTIONS,
   FPS_RANGE,
@@ -32,7 +30,6 @@ import { DepthSdkControls } from './DepthSdkControls';
 
 interface FormValues {
   name: string;
-  label: CameraLabel | '';
   width: number;
   height: number;
   fps: number;
@@ -83,7 +80,6 @@ export function CameraProfileEditor({
     );
     setValues({
       name: camera.name,
-      label: camera.label ?? '',
       width: settings.width,
       height: settings.height,
       fps: settings.fps,
@@ -120,7 +116,7 @@ export function CameraProfileEditor({
         if (!values) return;
         onSave({
           name: values.name.trim(),
-          label: values.label === '' ? null : values.label,
+          ...(camera?.label ? { label: camera.label } : {}),
           width: values.width,
           height: values.height,
           fps: values.fps,
@@ -177,21 +173,6 @@ export function CameraProfileEditor({
               maxLength={120}
               onChange={(event) => update({ name: event.target.value })}
               value={values.name}
-            />
-          </Form.Item>
-          <Form.Item label={t('Label')}>
-            <Select
-              popupClassName="robot-select-menu"
-              aria-label={t('Camera Label')}
-              onChange={(label) => update({ label })}
-              options={[
-                { value: '', label: t('No Label') },
-                ...CAMERA_LABEL_OPTIONS.map((option) => ({
-                  ...option,
-                  label: t(option.value === 'back' ? 'Rear' : option.label),
-                })),
-              ]}
-              value={values.label}
             />
           </Form.Item>
           <Form.Item

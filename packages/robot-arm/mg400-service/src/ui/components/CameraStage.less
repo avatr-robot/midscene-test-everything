@@ -202,6 +202,16 @@
   object-fit: cover;
 }
 
+.camera-rail-loading {
+  animation: camera-rail-loading 1s linear infinite;
+}
+
+@keyframes camera-rail-loading {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .camera-rail-index,
 .camera-rail-role {
   position: absolute;

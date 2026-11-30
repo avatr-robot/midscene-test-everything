@@ -96,7 +96,10 @@ test('running thumbnails show the stage image for the selected camera', () => {
   assert.ok(!selected.includes('/api/cameras/preview'));
   assert.ok(selected.includes('运行中'));
   const selectedWithoutStageImage = render(camera, camera.id);
-  assert.ok(selectedWithoutStageImage.includes('/api/cameras/preview'));
+  // The stage is already opening this stream. Opening a second rail request
+  // can evict another thumbnail before either request renders its first frame.
+  assert.ok(!selectedWithoutStageImage.includes('/api/cameras/preview'));
+  assert.ok(selectedWithoutStageImage.includes('camera-rail-loading'));
   const stopped = render({ ...camera, stream: undefined });
   assert.ok(!stopped.includes('<img'));
   assert.ok(!stopped.includes('<canvas'));
@@ -145,6 +148,26 @@ test('hides a stopped built-in camera from the rail', () => {
     camera,
     external,
   ]);
+});
+
+test('puts the overhead camera first after manual or automatic assignment', () => {
+  const eyeLevel = {
+    ...camera,
+    id: 'eye-level',
+    label: 'front' as const,
+  };
+  const overhead = {
+    ...camera,
+    id: 'overhead',
+    label: 'top' as const,
+  };
+
+  assert.deepEqual(
+    cameraRailEntries([eyeLevel, overhead], eyeLevel, false).map(
+      (entry) => entry.id,
+    ),
+    ['overhead', 'eye-level'],
+  );
 });
 
 test('selects a running external camera when the stored choice is hidden', async () => {

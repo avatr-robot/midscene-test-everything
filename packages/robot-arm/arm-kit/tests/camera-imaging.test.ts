@@ -314,6 +314,71 @@ describe('camera imaging', () => {
     }
   });
 
+  it('does not persist a preliminary eye-level focus before planning', async () => {
+    const controls = new FakeCameraControl();
+    const directory = await mkdtemp(
+      path.join(tmpdir(), 'midscene-eye-level-preview-focus-'),
+    );
+    const camera = {
+      id: 'eye-level-preview',
+      name: 'Eye-level preview camera',
+      backend: 'dshow' as const,
+    };
+    const stream = {
+      getInfo: () => ({ state: 'running', width: 400, height: 800, fps: 30 }),
+      getFrame: async () => ({ jpeg: await calibrationPattern() }),
+    };
+    const imaging = new CameraImagingController(
+      camera,
+      stream as never,
+      directory,
+      controls,
+    );
+    let reopened: CameraImagingController | undefined;
+    try {
+      const result = await imaging.focusScreens(
+        [
+          {
+            screenId: 'current-screen',
+            correction: {
+              points: {
+                topLeft: { x: 8, y: 16 },
+                topRight: { x: 192, y: 16 },
+                bottomRight: { x: 192, y: 384 },
+                bottomLeft: { x: 8, y: 384 },
+              },
+              sourceWidth: 200,
+              sourceHeight: 400,
+              rotation: 0,
+            },
+          },
+        ],
+        { lock: false },
+      );
+      expect(result.message).toContain('adjusted');
+      await imaging.close();
+
+      controls.values.focus = {
+        ...controls.values.focus,
+        value: 50,
+        mode: 'auto',
+      };
+      reopened = new CameraImagingController(
+        camera,
+        stream as never,
+        directory,
+        controls,
+      );
+      await reopened.load();
+      await reopened.reopenAfterRestart();
+      expect(controls.values.focus.mode).toBe('auto');
+    } finally {
+      await imaging.close();
+      await reopened?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('reports background imaging initialization and failures without stale ready state', async () => {
     const controls = new FakeCameraControl();
     const imaging = new CameraImagingController(
@@ -2479,6 +2544,105 @@ describe('camera imaging', () => {
       expect(readings).toBeGreaterThanOrEqual(3);
       expect(control.values.exposure.value).toBe(-5);
       expect(control.values.gain.value).toBe(1);
+    } finally {
+      await imaging.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it('persists exposure recovered from the real screen content', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
+    const control = new FakeCameraControl();
+    control.values.exposure = {
+      ...control.values.exposure,
+      value: -8,
+      mode: 'manual',
+    };
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      { getInfo: () => ({ state: 'running', fps: 30 }) } as never,
+      directory,
+      control,
+    );
+    const dark = {
+      mean: 48,
+      stddev: 12,
+      brightRatio: 0.25,
+      darkRatio: 0.7,
+      p95: 59,
+      p99: 62,
+      overExposedRatio: 0,
+      underExposedRatio: 0.8,
+      hiTileRatio: 0,
+      hiComponentCount: 0,
+      hiComponentLargestShare: 0,
+    };
+    const target = {
+      ...dark,
+      mean: 110,
+      brightRatio: 0.9,
+      darkRatio: 0.1,
+      p95: 160,
+      p99: 190,
+      underExposedRatio: 0,
+    };
+    const controller = imaging as unknown as {
+      activeScreenId: string;
+      applied: boolean;
+      stored: {
+        version: 7;
+        cameraId: string;
+        screens: Array<{
+          screenId: string;
+          fingerprint: string;
+          exposure: { value: number };
+          exposureReference: {
+            mode: 'grayscale-ramp';
+            confidence: number;
+            contaminationRatio: number;
+            validToneLevels: number;
+          };
+          calibratedAt: string;
+        }>;
+        calibratedAt: string;
+      };
+      currentExposureReading(): Promise<{
+        selected: typeof dark;
+        updatedAt: number;
+      }>;
+    };
+    controller.activeScreenId = 'screen';
+    controller.applied = true;
+    controller.stored = {
+      version: 7,
+      cameraId: 'camera',
+      screens: [
+        {
+          screenId: 'screen',
+          fingerprint: 'fingerprint',
+          exposure: { value: -8 },
+          exposureReference: {
+            mode: 'grayscale-ramp',
+            confidence: 1,
+            contaminationRatio: 0,
+            validToneLevels: 7,
+          },
+          calibratedAt: new Date().toISOString(),
+        },
+      ],
+      calibratedAt: new Date().toISOString(),
+    };
+    controller.currentExposureReading = async () => ({
+      selected: control.values.exposure.value === -8 ? dark : target,
+      updatedAt: Date.now(),
+    });
+    try {
+      await imaging.refreshContentExposure('screen');
+      expect(control.values.exposure.value).toBe(-7);
+      const stored = JSON.parse(
+        await readFile(cameraImagingFile(directory, 'camera'), 'utf8'),
+      ) as { screens: Array<{ exposure: { value: number } }> };
+      expect(stored.screens[0]?.exposure.value).toBe(-7);
     } finally {
       await imaging.close();
       await rm(directory, { recursive: true, force: true });
