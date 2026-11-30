@@ -11,7 +11,9 @@ import {
   Checkbox,
   Modal,
   Popconfirm,
+  Popover,
   Space,
+  Switch,
   Table,
   Tag,
   Typography,
@@ -24,6 +26,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { loadVlmModelSettings } from '../../../components/robot-arm/vlm-model-settings';
 import type { BatchClient as RobotArmApi } from '../../batch-client';
 import { calibrationErrorText, t } from '../../i18n';
@@ -123,36 +126,53 @@ function ParkingVisibilityFailure({
     </>
   );
 }
-function calibrationStatus(calibrated: boolean, cameraMappingChanged = false) {
+type CalibrationTone = 'wait' | 'idle' | 'ok' | 'warn' | 'error';
+
+function calibrationStatus(
+  calibrated: boolean,
+  cameraMappingChanged = false,
+): {
+  tone: CalibrationTone;
+  label: string;
+} {
   if (cameraMappingChanged)
     return {
-      color: 'orange',
+      tone: 'warn',
       label: t('Camera mapping changed · Recalibration required'),
     };
   return calibrated
-    ? { color: 'green', label: t('Calibrated') }
-    : { color: undefined, label: t('Not calibrated') };
+    ? { tone: 'ok', label: t('Calibrated') }
+    : { tone: 'idle', label: t('Not calibrated') };
 }
 /** Compact per-screen state for the detected-screen cards. */
 function screenStatus(screen: WorkstationScreenState): {
-  color?: string;
+  tone: CalibrationTone;
   label: string;
 } {
   switch (screen.status) {
     case 'unavailable':
-      return { color: 'red', label: t('Unavailable') };
+      return { tone: 'error', label: t('Unavailable') };
     case 'mapping-required':
-      return { color: 'orange', label: t('Page mapping required') };
+      return { tone: 'warn', label: t('Page mapping required') };
     case 'acceptance-required':
-      return { color: 'orange', label: t('Acceptance required') };
+      return { tone: 'warn', label: t('Acceptance required') };
     case 'unconfigured':
-      return { label: t('Not configured') };
+      return { tone: 'idle', label: t('Not configured') };
     default:
       return calibrationStatus(
         screen.status === 'ready' && Boolean(screen.calibrationProfileId),
         screen.status === 'camera-mapping-changed',
       );
   }
+}
+
+function itemTone(status: string): CalibrationTone {
+  if (status === 'completed') return 'ok';
+  if (['failed', 'stopped'].includes(status)) return 'error';
+  if (['pending', 'skipped'].includes(status)) return 'idle';
+  if (['awaiting-acceptance', 'awaiting-boundary-review'].includes(status))
+    return 'warn';
+  return 'wait';
 }
 
 export interface CalibrationBatchPanelHandle {
@@ -176,6 +196,12 @@ export const CalibrationBatchPanel = forwardRef<
     firstScreenId?: string;
     /** Screens of the selected camera, already fetched by the workspace. */
     screens: readonly WorkstationScreenState[];
+    selectableScreenIds?: readonly string[];
+    screenSelectionDisabled: boolean;
+    onSelectScreen(screenId: string): void;
+    showBatchResults: boolean;
+    stopTarget?: HTMLElement | null;
+    actionTarget?: HTMLElement | null;
     drawLogo: boolean;
     disabled: boolean;
     onChanged?: () => void | Promise<void>;
@@ -183,6 +209,9 @@ export const CalibrationBatchPanel = forwardRef<
     /** Reference positioning progress for the live previews. */
     onReferenceGuidance?: (guidance?: CalibrationReferenceGuidance) => void;
     debugDrawing?: ReactNode;
+    calibrationOptions?: ReactNode;
+    /** Live robot Drag Mode state for the positioning switch. */
+    dragMode?: boolean;
   }
 >(function CalibrationBatchPanel(
   {
@@ -190,24 +219,34 @@ export const CalibrationBatchPanel = forwardRef<
     cameraId,
     firstScreenId,
     screens,
+    selectableScreenIds,
+    screenSelectionDisabled,
+    onSelectScreen,
+    showBatchResults,
+    stopTarget,
+    actionTarget,
     drawLogo,
     disabled,
     onChanged,
     onActiveChange,
     onReferenceGuidance,
     debugDrawing,
+    calibrationOptions,
+    dragMode,
   },
   ref,
 ) {
   const [batch, setBatch] = useState<CalibrationBatchState | null>();
-  const [startedHere, setStartedHere] = useState(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string>();
   const debug =
     batch?.cameraId === cameraId ? batch?.sharedParkingDebug : undefined;
   const debugging = debug?.status === 'running' || debug?.status === 'stopping';
   const [plan, setPlan] = useState<CalibrationBatchPlan>();
-  const [previewPlan, setPreviewPlan] = useState<CalibrationBatchPlan>();
+  const [previewPlan, setPreviewPlan] = useState<{
+    firstScreenId?: string;
+    plan: CalibrationBatchPlan;
+  }>();
   const [deletedCalibrations, setDeletedCalibrations] = useState<string[]>([]);
   const [horizontalConfirmed, setHorizontalConfirmed] = useState(false);
   const [manualAcceptance, setManualAcceptance] = useState(false);
@@ -278,7 +317,7 @@ export const CalibrationBatchPanel = forwardRef<
     const load = () => {
       void api.calibrationBatchPlan(cameraId, firstScreenId).then(
         (next) => {
-          if (!disposed) setPreviewPlan(next);
+          if (!disposed) setPreviewPlan({ firstScreenId, plan: next });
         },
         () => undefined,
       );
@@ -349,9 +388,11 @@ export const CalibrationBatchPanel = forwardRef<
         ...(manualAcceptance ? { acceptance: 'manual' as const } : {}),
       });
       setPlan(undefined);
-      setStartedHere(true);
     });
-  const command = (action: CalibrationBatchCommand['action']) => {
+  const command = (
+    action: CalibrationBatchCommand['action'],
+    options: { assertedClearance?: boolean } = {},
+  ) => {
     if (!batch) return;
     void perform(() => {
       if (action === 'enter-drag') speakCalibration('beforeDrag', 2);
@@ -369,7 +410,11 @@ export const CalibrationBatchPanel = forwardRef<
         speakCalibration('batchNext', 2);
       return api.calibrationBatchCommand(
         batch.id,
-        { action, revision: batch.revision },
+        {
+          action,
+          revision: batch.revision,
+          ...(options.assertedClearance ? { assertedClearance: true } : {}),
+        },
         batch.automaticReference && (action === 'retry' || action === 'skip')
           ? loadVlmModelSettings()
           : undefined,
@@ -385,13 +430,74 @@ export const CalibrationBatchPanel = forwardRef<
       ),
   );
   const isActive = active(batch);
-  const showQueue = Boolean(
-    batch &&
-      (isActive || startedHere || ['failed', 'stopped'].includes(batch.status)),
+  const compactQueue = isActive && Boolean(actionTarget);
+  const parkingInProgress = parkingOnly && batch?.status === 'running';
+  const runningNote = parkingInProgress
+    ? t('Checking phone pages and finding the shared Safe Position')
+    : compactQueue &&
+        batch?.referenceGuidance?.screenId === row?.deviceId &&
+        row?.note === 'Finding the screen reference position'
+      ? undefined
+      : row?.note && t(row.note);
+  const stopButton = isActive && (
+    <Button danger className="calib-danger" onClick={() => command('stop')}>
+      {t('Stop batch')}
+    </Button>
   );
+  const showQueue = Boolean(batch && (busyBatch || showBatchResults));
+  const plannedScreens =
+    previewPlan?.plan.cameraId === cameraId &&
+    previewPlan?.firstScreenId === firstScreenId
+      ? previewPlan?.plan.screens
+      : undefined;
+  const plannedPositions = new Map<string, number>(
+    plannedScreens?.map((screen, index) => [screen.screenId, index]),
+  );
+  const plannedPosition = (id: string) =>
+    plannedPositions.get(id) ?? plannedPositions.size;
+  const orderedScreens = [...screens].sort(
+    (a, b) => plannedPosition(a.screenId) - plannedPosition(b.screenId),
+  );
+  const batchItems = batch?.items ?? [];
+  const recordedItems = batchItems.filter(
+    (item) => item.runIds.length > 0 || Boolean(item.qualityWarnings?.length),
+  );
+  const qualityWarningCount = recordedItems.reduce(
+    (count, item) => count + (item.qualityWarnings?.length ?? 0),
+    0,
+  );
+  const runHistory = (item: CalibrationBatchState['items'][number]) => (
+    <>
+      <div>{t('Attempts: {0}', [String(item.attempts)])}</div>
+      {item.note && !item.status.startsWith('awaiting-') && (
+        <div>{t(item.note)}</div>
+      )}
+      {item.runIds.map((id) => (
+        <div key={id}>
+          <code>{id}</code>
+        </div>
+      ))}
+    </>
+  );
+  const savedCount = batchItems.filter(
+    (item) => item.status === 'completed',
+  ).length;
+  const failedCount = batchItems.filter(
+    (item) => item.status === 'failed',
+  ).length;
+  const skippedCount = batchItems.filter(
+    (item) => item.status === 'skipped',
+  ).length;
+  const unfinishedCount =
+    batchItems.length - savedCount - failedCount - skippedCount;
+  const sharedParkingPending =
+    parkingOnly &&
+    !isActive &&
+    batch?.status !== 'completed' &&
+    !batch?.sharedSafePositionVerified;
   const screenList = (
     <div className="robot-calibration-screen-list">
-      {screens.map((screen) => {
+      {orderedScreens.map((screen) => {
         const calibrationProfileId = screen.calibrationProfileId;
         const deleted =
           Boolean(calibrationProfileId) &&
@@ -405,12 +511,44 @@ export const CalibrationBatchPanel = forwardRef<
             }
           : screen;
         const status = screenStatus(effective);
+        const position = plannedPositions.get(screen.screenId);
+        const startsHere =
+          position !== undefined && plannedScreens?.[position]?.startsHere;
+        const selected = screen.screenId === firstScreenId;
+        const heading = (
+          <>
+            {plannedPositions.size > 1 && position !== undefined && (
+              <span className="robot-batch-index">{position + 1}</span>
+            )}
+            <Typography.Text strong>{screen.name}</Typography.Text>
+            <span className={`calib-tag calib-tag--${status.tone}`}>
+              {status.label}
+            </span>
+          </>
+        );
         return (
-          <div className="robot-calibration-screen" key={screen.screenId}>
-            <div className="robot-calibration-screen-heading">
-              <Typography.Text strong>{screen.name}</Typography.Text>
-              <Tag color={status.color}>{status.label}</Tag>
-            </div>
+          <div
+            className={`robot-calibration-screen${selected ? ' is-current' : ''}`}
+            key={screen.screenId}
+          >
+            {selectableScreenIds?.includes(screen.screenId) ? (
+              <button
+                type="button"
+                className="robot-calibration-screen-heading robot-calibration-screen-select"
+                aria-pressed={selected}
+                disabled={screenSelectionDisabled || busyBatch || working}
+                onClick={() => onSelectScreen(screen.screenId)}
+              >
+                {heading}
+              </button>
+            ) : (
+              <div className="robot-calibration-screen-heading">{heading}</div>
+            )}
+            {startsHere && plannedPositions.size > 1 && (
+              <Typography.Text type="secondary">
+                {t('Starts here')}
+              </Typography.Text>
+            )}
             {effective.expectedCenterMm && (
               <details>
                 <summary>{t('Start Position')}</summary>
@@ -461,20 +599,20 @@ export const CalibrationBatchPanel = forwardRef<
   );
   return (
     <section
-      className="robot-calibration-batch"
+      className={`robot-calibration-batch${compactQueue ? ' is-compact-queue' : ''}`}
       aria-label={t('Multi-screen calibration')}
     >
+      {stopTarget && stopButton && createPortal(stopButton, stopTarget)}
       <div className="robot-calibration-batch-summary">
         <Typography.Text>
           {t('{0} screens detected', [String(screens.length)])}
         </Typography.Text>
-        {batch && !isActive && (
+        {showQueue && !isActive && (
           <Button
             disabled={working || debugging}
             onClick={() =>
               void perform(async () => {
                 await api.clearCalibrationBatches();
-                setStartedHere(false);
               })
             }
             size="small"
@@ -484,96 +622,171 @@ export const CalibrationBatchPanel = forwardRef<
           </Button>
         )}
       </div>
-      {!showQueue && previewPlan && previewPlan.screens.length > 1 && (
-        <Typography.Text type="secondary">
-          {t('Calibration order: {0}', [
-            previewPlan.screens.map((screen) => screen.name).join(' → '),
-          ])}
-        </Typography.Text>
-      )}
-      {showQueue ? (
-        <details>
-          <summary>{t('Screen Details')}</summary>
-          {screenList}
-        </details>
-      ) : (
-        screenList
-      )}
       {batch && showQueue && (
         <div className="robot-calibration-batch-queue">
-          <Typography.Text strong>
-            {t('Calibration batch')} ·{' '}
-            {t(batch.samplingMode === 'slide' ? 'Fast' : 'Regular')} ·{' '}
-            {t(
-              parkingOnly && batch.status === 'failed'
-                ? 'Screen calibration results saved'
-                : (itemLabels[batch.status] ?? batch.status),
-            )}
-          </Typography.Text>
-          <ol>
+          <div className="robot-batch-head">
+            <strong>
+              {t(isActive ? 'Calibration batch' : 'Batch results')}
+            </strong>
+            <span className={`calib-tag calib-tag--${itemTone(batch.status)}`}>
+              {t(batch.samplingMode === 'slide' ? 'Fast' : 'Regular')} ·{' '}
+              {t(
+                parkingOnly && batch.status === 'failed'
+                  ? 'Screen calibration results saved'
+                  : (itemLabels[batch.status] ?? batch.status),
+              )}
+            </span>
+          </div>
+          {isActive && row && !parkingOnly && !stopTarget && (
+            <Typography.Text aria-live="polite">
+              {t('Screen {0} of {1}', [
+                batch.currentIndex + 1,
+                batch.items.length,
+              ])}
+            </Typography.Text>
+          )}
+          {!isActive && (
+            <output className="robot-batch-result-summary">
+              <span
+                className={`calib-tag calib-tag--${savedCount > 0 ? 'ok' : 'idle'}`}
+              >
+                {t('{0} screens saved', [savedCount])}
+              </span>
+              {failedCount > 0 && (
+                <span className="calib-tag calib-tag--error">
+                  {t('{0} screens failed', [failedCount])}
+                </span>
+              )}
+              {skippedCount > 0 && (
+                <span className="calib-tag calib-tag--idle">
+                  {t('{0} screens skipped', [skippedCount])}
+                </span>
+              )}
+              {unfinishedCount > 0 && (
+                <span className="calib-tag calib-tag--idle">
+                  {t('{0} screens unfinished', [unfinishedCount])}
+                </span>
+              )}
+            </output>
+          )}
+          <ul className="robot-batch-list">
             {batch.items.map((item, index) => (
-              <li key={item.screenId}>
-                <Typography.Text strong={index === batch.currentIndex}>
-                  {item.name}
-                </Typography.Text>{' '}
-                <Tag>{t(itemLabels[item.status] ?? item.status)}</Tag>
-                {index === batch.currentIndex &&
-                  item.status === 'exploring' &&
-                  item.progress?.message && (
-                    <div>
-                      {recoveryLabels[item.progress.phase] &&
-                        `${t(recoveryLabels[item.progress.phase])} `}
-                      {calibrationErrorText(item.progress.message)}
+              <li
+                className={`robot-batch-row${index === batch.currentIndex ? ' is-current' : ''}`}
+                key={item.screenId}
+              >
+                <span className="robot-batch-index" aria-hidden="true">
+                  {index + 1}
+                </span>
+                <div className="robot-batch-main">
+                  <div className="robot-batch-name">{item.name}</div>
+                  {index === batch.currentIndex &&
+                    item.status === 'exploring' &&
+                    item.progress?.message && (
+                      <div className="robot-batch-note">
+                        {recoveryLabels[item.progress.phase] &&
+                          `${t(recoveryLabels[item.progress.phase])} `}
+                        {calibrationErrorText(item.progress.message)}
+                      </div>
+                    )}
+                  {!compactQueue &&
+                    index === batch.currentIndex &&
+                    (item.status.startsWith('awaiting-') ||
+                      item.status === 'preparing') &&
+                    item.note && (
+                      <div className="robot-batch-note">{t(item.note)}</div>
+                    )}
+                  {item.error && (
+                    <div className="robot-batch-error">
+                      {calibrationErrorText(item.error)}
                     </div>
                   )}
-                {index === batch.currentIndex &&
-                  (item.status.startsWith('awaiting-') ||
-                    item.status === 'preparing') &&
-                  item.note && <div>{t(item.note)}</div>}
-                {item.error && (
-                  <Typography.Paragraph type="danger">
-                    {calibrationErrorText(item.error)}
-                  </Typography.Paragraph>
-                )}
-                {item.status === 'completed' && (
-                  <CalibrationQualityWarnings
-                    key={`${batch.id}:${item.runIds.at(-1) ?? ''}`}
-                    warnings={item.qualityWarnings}
-                    advisory
-                    dismissible
-                  />
-                )}
-                {item.runIds.length > 0 && (
-                  <details>
-                    <summary>{t('Run history')}</summary>
-                    <div>{t('Attempts: {0}', [String(item.attempts)])}</div>
-                    {item.note && !item.status.startsWith('awaiting-') && (
-                      <div>{t(item.note)}</div>
+                  {!compactQueue &&
+                    item.status === 'completed' &&
+                    item.qualityWarnings &&
+                    item.qualityWarnings.length > 0 && (
+                      <Popover
+                        trigger="click"
+                        placement="right"
+                        content={
+                          <div className="robot-batch-quality-popover">
+                            <CalibrationQualityWarnings
+                              warnings={item.qualityWarnings}
+                              advisory
+                            />
+                          </div>
+                        }
+                      >
+                        <button type="button" className="robot-batch-quality">
+                          {t('Quality warning')} · {item.qualityWarnings.length}
+                        </button>
+                      </Popover>
                     )}
-                    {item.runIds.map((id) => (
-                      <div key={id}>
-                        <code>{id}</code>
-                      </div>
-                    ))}
-                  </details>
-                )}
+                  {!compactQueue && item.runIds.length > 0 && (
+                    <details className="robot-batch-history">
+                      <summary>{t('Run history')}</summary>
+                      {runHistory(item)}
+                    </details>
+                  )}
+                </div>
+                <span
+                  className={`calib-tag calib-tag--${itemTone(item.status)}`}
+                >
+                  {t(
+                    item.status === 'completed'
+                      ? 'Calibration saved'
+                      : (itemLabels[item.status] ?? item.status),
+                  )}
+                </span>
               </li>
             ))}
-          </ol>
-          {parkingOnly && batch.status === 'running' && (
-            <output>
-              {t('Checking phone pages and finding the shared Safe Position')}
-            </output>
+          </ul>
+          {compactQueue && recordedItems.length > 0 && (
+            <Popover
+              trigger="click"
+              content={
+                <div className="robot-batch-run-records">
+                  {recordedItems.map((item) => (
+                    <section
+                      key={item.screenId}
+                      className="robot-batch-history"
+                    >
+                      <strong>{item.name}</strong>
+                      {item.runIds.length > 0 && runHistory(item)}
+                      {Boolean(item.qualityWarnings?.length) && (
+                        <CalibrationQualityWarnings
+                          warnings={item.qualityWarnings}
+                          advisory
+                        />
+                      )}
+                    </section>
+                  ))}
+                </div>
+              }
+            >
+              <Button
+                type="link"
+                size="small"
+                className="robot-batch-record-trigger"
+              >
+                {t('Run history')}
+                {qualityWarningCount > 0 && (
+                  <span className="robot-batch-record-warning">
+                    {t('Quality warning')} · {qualityWarningCount}
+                  </span>
+                )}
+              </Button>
+            </Popover>
+          )}
+          {parkingInProgress && !compactQueue && <output>{runningNote}</output>}
+          {sharedParkingPending && (
+            <Typography.Text type="warning" strong>
+              {t('Shared Safe Position pending')}
+            </Typography.Text>
           )}
           {batch.error &&
             !batch.items.some((item) => item.error === batch.error) && (
               <Typography.Paragraph type={parkingOnly ? 'warning' : 'danger'}>
-                {parkingOnly && (
-                  <>
-                    <strong>{t('Shared Safe Position pending')}</strong>
-                    <br />
-                  </>
-                )}
                 {calibrationErrorText(batch.error)}
               </Typography.Paragraph>
             )}
@@ -583,52 +796,75 @@ export const CalibrationBatchPanel = forwardRef<
               items={batch.items}
             />
           )}
-          <Space wrap>
-            {isActive && (
-              <Button danger onClick={() => command('stop')}>
-                {t('Stop batch')}
-              </Button>
+          <BatchActions target={isActive ? actionTarget : null}>
+            {!stopTarget && stopButton}
+            {compactQueue && runningNote && (
+              <Typography.Paragraph className="robot-batch-action-note">
+                {runningNote}
+              </Typography.Paragraph>
             )}
             {batch.status === 'waiting' &&
               row &&
-              [
-                'awaiting-mapping',
-                'awaiting-placement',
-                'awaiting-boundary-review',
-              ].includes(row.status) && (
+              ['awaiting-mapping', 'awaiting-boundary-review'].includes(
+                row.status,
+              ) && (
                 <Button
                   type="primary"
+                  className="calib-primary"
                   disabled={working}
                   onClick={() => command('continue')}
                 >
                   {t(
                     row.status === 'awaiting-boundary-review'
                       ? 'Continue to boundary verification'
-                      : row.status === 'awaiting-placement'
-                        ? 'Confirm Placement'
-                        : 'Continue this screen',
+                      : 'Continue this screen',
                   )}
                 </Button>
               )}
+            {/*
+             * Two different fallbacks. A clearance failure is recovered by
+             * restarting the search with the operator's own confirmation; a
+             * reference failure is recovered by the operator placing the pen
+             * and recording that pose.
+             */}
+            {batch.status === 'waiting' &&
+              row?.status === 'awaiting-placement' &&
+              (row.placementFallback === 'clearance' ? (
+                <Button
+                  type="primary"
+                  className="calib-primary"
+                  disabled={working}
+                  onClick={() => command('retry', { assertedClearance: true })}
+                >
+                  {t('Confirm clearance and let the model continue')}
+                </Button>
+              ) : (
+                <Button
+                  type="primary"
+                  className="calib-primary"
+                  disabled={working}
+                  onClick={() => command('continue')}
+                >
+                  {t('Confirm Placement')}
+                </Button>
+              ))}
             {batch.status === 'waiting' &&
               row &&
               ['awaiting-placement', 'awaiting-acceptance'].includes(
                 row.status,
               ) && (
-                <>
-                  <Button
+                <div className="robot-drag-switch">
+                  <span>{t('Drag Mode')}</span>
+                  <Switch
+                    size="small"
+                    aria-label={t('Drag Mode')}
+                    checked={Boolean(dragMode)}
                     disabled={working}
-                    onClick={() => command('enter-drag')}
-                  >
-                    {t('Enter Drag Mode')}
-                  </Button>
-                  <Button
-                    disabled={working}
-                    onClick={() => command('exit-drag')}
-                  >
-                    {t('Exit Drag Mode')}
-                  </Button>
-                </>
+                    onChange={(checked) =>
+                      command(checked ? 'enter-drag' : 'exit-drag')
+                    }
+                  />
+                </div>
               )}
             {batch.status === 'waiting' &&
               row?.status === 'awaiting-acceptance' && (
@@ -656,6 +892,7 @@ export const CalibrationBatchPanel = forwardRef<
                   )}
                   <Button
                     type="primary"
+                    className="calib-primary"
                     disabled={
                       working ||
                       row.progress?.phase === 'awaiting-safe-position'
@@ -671,6 +908,10 @@ export const CalibrationBatchPanel = forwardRef<
               batch.status !== 'completed' && (
                 <>
                   <Button
+                    type={!isActive && !parkingOnly ? 'primary' : 'default'}
+                    className={
+                      !isActive && !parkingOnly ? 'calib-primary' : undefined
+                    }
                     disabled={working || disabled}
                     onClick={() => command('retry')}
                   >
@@ -703,8 +944,16 @@ export const CalibrationBatchPanel = forwardRef<
                   )}
                 </>
               )}
-          </Space>
+          </BatchActions>
         </div>
+      )}
+      {compactQueue ? null : showQueue ? (
+        <details>
+          <summary>{t('Screen Details')}</summary>
+          {screenList}
+        </details>
+      ) : (
+        screenList
       )}
       {error &&
         !(
@@ -716,8 +965,9 @@ export const CalibrationBatchPanel = forwardRef<
             {calibrationErrorText(error)}
           </Typography.Paragraph>
         )}
-      <details>
-        <summary>{t('Advanced debugging')}</summary>
+      <details hidden={compactQueue}>
+        <summary>{t('More options')}</summary>
+        {calibrationOptions}
         {debugDrawing}
         {(
           [
@@ -873,7 +1123,7 @@ export const CalibrationBatchPanel = forwardRef<
         }
         onCancel={() => setPlan(undefined)}
         open={Boolean(plan)}
-        title={t('Calibrate multiple screens')}
+        title={t('Review batch plan')}
       >
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           {error && (
@@ -883,19 +1133,44 @@ export const CalibrationBatchPanel = forwardRef<
               message={calibrationErrorText(error)}
             />
           )}
-          <Typography.Text>{t('Calibration Order')}</Typography.Text>
+          <Typography.Text strong>
+            {t('Batch plan · {0} screens', [plan?.screens.length ?? 0])}
+          </Typography.Text>
+          {plan?.screens.some(({ screenId }) =>
+            screens.some(
+              (screen) =>
+                screen.screenId === screenId &&
+                screen.status === 'mapping-required',
+            ),
+          ) && (
+            <Alert
+              type="warning"
+              showIcon
+              message={t(
+                'Open all calibration pages and keep them fullscreen before starting.',
+              )}
+            />
+          )}
           <ol>
             {plan?.screens.map((screen) => {
-              const status = calibrationStatus(
-                screen.calibrated,
-                screen.cameraMappingChanged,
+              const liveScreen = screens.find(
+                ({ screenId }) => screenId === screen.screenId,
               );
+              const status =
+                liveScreen?.status === 'mapping-required'
+                  ? screenStatus(liveScreen)
+                  : calibrationStatus(
+                      screen.calibrated,
+                      screen.cameraMappingChanged,
+                    );
               return (
                 <li key={screen.screenId}>
                   <Typography.Text strong={screen.startsHere}>
                     {screen.name}
                   </Typography.Text>{' '}
-                  <Tag color={status.color}>{status.label}</Tag>
+                  <span className={`calib-tag calib-tag--${status.tone}`}>
+                    {status.label}
+                  </span>
                   {screen.startsHere && (
                     <Tag color="blue">{t('Starts here')}</Tag>
                   )}
@@ -932,3 +1207,14 @@ export const CalibrationBatchPanel = forwardRef<
     </section>
   );
 });
+
+function BatchActions({
+  target,
+  children,
+}: {
+  target?: HTMLElement | null;
+  children: ReactNode;
+}) {
+  const actions = <div className="robot-batch-actions">{children}</div>;
+  return target ? createPortal(actions, target) : actions;
+}

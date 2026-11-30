@@ -24,7 +24,6 @@ import {
   App,
   Button,
   ConfigProvider,
-  Dropdown,
   Modal,
   Popconfirm,
   Select,
@@ -66,10 +65,9 @@ import { CameraMappingStep } from './components/robot-arm/CameraMappingStep';
 import { ExplorationProgress } from './components/robot-arm/ExplorationProgress';
 import { PhoneConnectDialog } from './components/robot-arm/PhoneConnectDialog';
 import {
-  EyeLevelReferenceReading,
-  OverheadReferenceReading,
-  ReferenceLandingMarkers,
-  ReferenceMarkers,
+  ReferenceGuidanceProgress,
+  ReferenceMotionReading,
+  ReferencePreviewMarkers,
 } from './components/robot-arm/ReferenceModelReading';
 import { ScreenOutlines } from './components/robot-arm/ScreenOutlines';
 import { SetupIllustration } from './components/robot-arm/SetupIllustration';
@@ -213,6 +211,11 @@ function GuidedContent({
   const [imagingSwitchError, setImagingSwitchError] = useState<string>();
   const [closing, setClosing] = useState(false);
   const [footer, setFooter] = useState<HTMLDivElement | null>(null);
+  const [batchStopTarget, setBatchStopTarget] = useState<HTMLDivElement | null>(
+    null,
+  );
+  const [batchActionTarget, setBatchActionTarget] =
+    useState<HTMLDivElement | null>(null);
   const [phonesOpen, setPhonesOpen] = useState(false);
   const [claimedBeforePairing, setClaimedBeforePairing] =
     useState<ReadonlySet<string>>();
@@ -902,31 +905,55 @@ function GuidedContent({
   const guidance =
     step === 3 &&
     referenceGuidance?.screenId === activeId &&
+    batch?.status !== 'stopping' &&
     (batchRunning || referenceGuidance.phase === 'failed')
       ? referenceGuidance
       : undefined;
-  const locatingReference =
-    guidance &&
-    !['ready', 'manual-placement', 'failed'].includes(guidance.phase);
+  const motionPhase =
+    guidance?.phase === 'moving' || guidance?.phase === 'lifting'
+      ? guidance.phase
+      : undefined;
+  const showReferenceTargets =
+    guidance && guidance.phase !== 'ready' && guidance.phase !== 'failed';
+  const liveObservation =
+    showReferenceTargets &&
+    !motionPhase &&
+    guidance?.phase !== 'manual-placement'
+      ? guidance?.observation
+      : undefined;
   const overheadCorrection =
     activeConfig?.correction ?? activeScreen?.correction;
   const sideCorrection = sideOutlines.find(
     ({ id }) => id === activeId,
   )?.correction;
-  const landing = guidance?.observation?.landing;
-  const locatingLanding =
-    guidance?.phase === 'locating-landing' ||
-    guidance?.phase === 'rechecking-landing';
-  const landingMode =
-    locatingLanding || Boolean(landing || guidance?.eyeLevel?.landing);
-  const hasLandingPoint = Boolean(landing?.point && !landing.issue);
-  const showLandingMarkers =
-    !!landing &&
-    guidance?.phase !== 'moving' &&
-    guidance?.phase !== 'ready' &&
-    guidance?.phase !== 'manual-placement';
-  const showOverheadTipMarkers =
-    Boolean(locatingReference && overheadCorrection) && !landingMode;
+  const landing = liveObservation?.landing;
+  const showLandingPoint = Boolean(landing?.point && !landing.issue);
+  const overheadReference = {
+    ...landing?.overhead,
+    tip: landing?.overhead?.tip ?? liveObservation?.overheadTip,
+    landing: showLandingPoint ? landing?.overhead?.landing : undefined,
+  };
+  const sideReference = {
+    ...landing?.side,
+    tip: landing?.side?.tip ?? liveObservation?.sideTip,
+    landing: showLandingPoint ? landing?.side?.landing : undefined,
+  };
+  const referenceViews = [
+    overheadCorrection && overheadReference,
+    sideCorrection && sideCamera && sideReference,
+  ];
+  const hasReferenceCenter = Boolean(
+    overheadCorrection ||
+      (sideCorrection && sideCamera && sideReference.center),
+  );
+  const hasReferenceTip = referenceViews.some((view) => view?.tip);
+  const hasReferenceAxis = referenceViews.some(
+    (view) => view?.tip && view.shaft,
+  );
+  const hasReferenceLanding = referenceViews.some((view) => view?.landing);
+  const showReferenceLegend =
+    showReferenceTargets &&
+    (hasReferenceCenter || hasReferenceTip || hasReferenceLanding);
   const progressClient = useMemo(
     () =>
       createCalibrationClient({
@@ -941,6 +968,13 @@ function GuidedContent({
     'batch',
   );
   const previewSession = batchRunning ? progress.session : controller.session;
+  const referenceProgress =
+    guidance &&
+    (guidance.phase !== 'ready' ||
+      !previewSession ||
+      ['ready', 'locating-reference'].includes(previewSession.stage))
+      ? guidance
+      : undefined;
   const hideReferenceMarker =
     step === 3 &&
     previewSession?.stage === 'collecting' &&
@@ -1530,14 +1564,69 @@ function GuidedContent({
     (next < 2 || Boolean(config?.correction && controller.setup.mapping)) &&
     (next < 2 || (!outlineBlocked && !associatingScreens));
   const screenOptions = step === 1 ? knownScreens : savedScreens;
-  const showScreenPicker = shouldShowScreenPicker({
+  const canChooseScreen = shouldShowScreenPicker({
     step,
     markerOpen,
     batchActive,
     screenCount: screenOptions.length,
     soleScreen,
   });
+  const selectFromScreenList =
+    step === 3 &&
+    Boolean(camera) &&
+    canChooseScreen &&
+    screenOptions.every(({ id }) =>
+      states.some(
+        (state) => state.cameraId === cameraId && state.screenId === id,
+      ),
+    );
+  const screenSelectionDisabled = Boolean(
+    switching ||
+      batchActive ||
+      closing ||
+      singleBusy ||
+      logoDrawingBusy ||
+      controller.busy ||
+      loadedConfig?.armState?.state.moving ||
+      loadedConfig?.armState?.state.dragMode,
+  );
+  const chooseScreen = (id: string) => {
+    if (id === requestedId || screenSelectionDisabled) return;
+    requestScreen(id);
+    identifyScreen(cameraId, id);
+  };
   const multipleScreens = savedScreens.length > 1;
+  const canFinish =
+    savedScreens.length > 0 &&
+    savedScreens.every((screen) =>
+      states.some(
+        (state) =>
+          state.screenId === screen.id &&
+          state.cameraId === cameraId &&
+          state.status === 'ready',
+      ),
+    );
+  const finishIsPrimary =
+    multipleScreens &&
+    canFinish &&
+    batch?.cameraId === cameraId &&
+    batch.status === 'completed';
+  const batchNeedsAttention =
+    batch?.cameraId === cameraId &&
+    (batch.status === 'failed' || batch.status === 'stopped');
+  const logoOption = config &&
+    !batchActive &&
+    (!singleBusy || controller.session?.stage === 'ready') && (
+      <Space>
+        <span>{t('Draw logo after calibration')}</span>
+        <Switch
+          aria-label={t('Draw logo after calibration')}
+          checked={drawLogo}
+          disabled={closing || switching || controller.busy || logoDrawingBusy}
+          onChange={setDrawLogo}
+        />
+      </Space>
+    );
   const selectedLogoDrawing =
     logoDrawing?.screenId === selectedId ? logoDrawing : null;
   const debugDrawing = (
@@ -1617,7 +1706,7 @@ function GuidedContent({
   );
   const batchAction = multipleScreens && (
     <Button
-      type="primary"
+      type={finishIsPrimary || batchNeedsAttention ? 'default' : 'primary'}
       disabled={
         closing ||
         !config?.ready ||
@@ -1629,7 +1718,7 @@ function GuidedContent({
       }
       onClick={() => batchPanel.current?.open()}
     >
-      {t('Calibrate multiple screens')}
+      {t('Review batch plan')}
     </Button>
   );
   const singleActionDisabled =
@@ -1659,26 +1748,15 @@ function GuidedContent({
             : asideOutlines
         }
       />
-      {showOverheadTipMarkers && overheadCorrection && (
-        <ReferenceMarkers
+      {showReferenceTargets && overheadCorrection && (
+        <ReferencePreviewMarkers
           correction={overheadCorrection}
-          point={guidance?.overheadTip ?? undefined}
+          view={overheadReference}
+          limitedPrecision={landing?.degraded}
         />
       )}
-      {showLandingMarkers && overheadCorrection && landing?.overhead && (
-        <ReferenceLandingMarkers
-          frame={overheadCorrection}
-          view={landing.overhead}
-          hasLandingPoint={hasLandingPoint}
-        />
-      )}
-      {guidance && (
-        <OverheadReferenceReading
-          guidance={guidance}
-          showMarkers={showOverheadTipMarkers}
-          showLandingMarkers={Boolean(showLandingMarkers && overheadCorrection)}
-          landingMode={landingMode}
-        />
+      {motionPhase === 'moving' && (
+        <ReferenceMotionReading phase={motionPhase} />
       )}
     </div>
   );
@@ -1690,24 +1768,39 @@ function GuidedContent({
         alt={sideCamera.name}
       />
       <ScreenOutlines outlines={sideOutlines} labelMode="center" />
-      {showLandingMarkers && sideCorrection && landing?.side && (
-        <ReferenceLandingMarkers
-          frame={sideCorrection}
-          view={landing.side}
-          hasLandingPoint={hasLandingPoint}
+      {showReferenceTargets && sideCorrection && (
+        <ReferencePreviewMarkers
+          correction={sideCorrection}
+          view={sideReference}
+          limitedPrecision={landing?.degraded}
+          showCenter={Boolean(sideReference.center)}
         />
       )}
-      {guidance && (locatingReference || guidance.eyeLevel) && (
-        <EyeLevelReferenceReading reading={guidance.eyeLevel} />
+      {motionPhase === 'lifting' && (
+        <ReferenceMotionReading phase={motionPhase} />
       )}
     </div>
+  );
+  const runningLayout =
+    step === 3 && Boolean(camera) && (batchRunning || singleBusy);
+  const cancelSingleButton = step === 3 && !batchActive && singleBusy && (
+    <Button
+      type={runningLayout ? 'default' : 'primary'}
+      danger
+      className="robot-cancel-calibration"
+      loading={lease?.phase === 'cancelling'}
+      onClick={() =>
+        void cancelSingle().catch((cause) => setError(String(cause)))
+      }
+    >
+      {t('Cancel Calibration')}
+    </Button>
   );
 
   return (
     <main className="calibration-page is-embedded guided-calibration">
       <header className="calibration-shell-header">
         <div className="guided-toolbar">
-          <h2>{t('Calibration')}</h2>
           <nav
             aria-label={t('Calibration')}
             {...(switching ? { inert: '' } : {})}
@@ -1745,458 +1838,469 @@ function GuidedContent({
         </div>
       </header>
       <div
-        className={`calibration-shell-body${step === 3 ? ' guided-screen-body' : ''}`}
+        className={`calibration-shell-body${step === 3 ? ' guided-screen-body' : ''}${runningLayout ? ' is-calibration-running' : ''}`}
       >
         <div
-          className={`guided-calibration-layout${step === 3 ? ' is-screen-calibration' : ''}`}
+          className={`guided-calibration-layout${step === 3 ? ' is-screen-calibration' : ''}${runningLayout ? (batchRunning ? ' is-running-batch' : ' is-running-single') : ''}`}
         >
+          {runningLayout && (
+            <section
+              className="guided-running-task"
+              aria-label={t('Screen Calibration')}
+            >
+              <div className="guided-running-identity" aria-live="polite">
+                <strong>
+                  {(batchRunning ? current?.name : selected?.name) ??
+                    t('Screen Calibration')}
+                </strong>
+                {batchRunning && batch && current && (
+                  <span>
+                    {t('Screen {0} of {1}', [
+                      batch.currentIndex + 1,
+                      batch.items.length,
+                    ])}
+                  </span>
+                )}
+              </div>
+              {batchRunning ? (
+                <div ref={setBatchStopTarget} />
+              ) : (
+                cancelSingleButton
+              )}
+            </section>
+          )}
           <div
             className="guided-calibration-flow"
             ref={flow}
             style={
-              !config && camera
+              !runningLayout && !config && camera
                 ? { minHeight: previousHeight.current.flow }
                 : undefined
             }
           >
-            <PerspectiveObservationCard
-              observation={perspective}
-              screenName={activeScreen?.name}
-              onRecalibrate={
-                batchActive || singleBusy || switching
-                  ? undefined
-                  : () => {
-                      setStep(1);
-                      setFirstScreenCalibrationForConnection(false);
-                      setMarkerAdd(false);
-                      setMarkerOpen(true);
-                    }
-              }
-            />
-            {step === 3 && singleFailure?.error && (
-              <Alert
-                type="error"
-                showIcon
-                message={calibrationErrorText(singleFailure.error)}
-                closable
-                onClose={() => {
-                  reportedSingleFailure.current = singleFailure.attemptId;
-                  setSingleFailure(undefined);
-                }}
-              />
+            {step === 3 && !runningLayout && (
+              <header className="guided-flow-head">
+                <h2>{t('Screen Calibration')}</h2>
+              </header>
             )}
-            {error && (
-              <Alert
-                type="error"
-                showIcon
-                message={error}
-                closable
-                onClose={() => setError(undefined)}
-              />
-            )}
-            {loadError && <Alert type="error" showIcon message={loadError} />}
-            {imagingSwitchError && (
-              <Alert
-                type="warning"
-                showIcon
-                message={
-                  language === 'zh'
-                    ? '相机参数未能切换到当前屏幕'
-                    : 'Camera parameters did not switch to this screen'
+            <div className="guided-flow-scroll">
+              <PerspectiveObservationCard
+                observation={perspective}
+                screenName={activeScreen?.name}
+                onRecalibrate={
+                  batchActive || singleBusy || switching
+                    ? undefined
+                    : () => {
+                        setStep(1);
+                        setFirstScreenCalibrationForConnection(false);
+                        setMarkerAdd(false);
+                        setMarkerOpen(true);
+                      }
                 }
-                description={imagingSwitchError}
               />
-            )}
-            {screenListError && (
-              <Alert type="warning" showIcon message={t(screenListError)} />
-            )}
-            {showScreenPicker && (
-              <Select
-                aria-label={t('Calibration Screen')}
-                value={
-                  batchRunning && current
-                    ? current.deviceId
-                    : screenOptions.some((screen) => screen.id === requestedId)
+              {step === 3 && singleFailure?.error && (
+                <Alert
+                  type="error"
+                  showIcon
+                  message={calibrationErrorText(singleFailure.error)}
+                  closable
+                  onClose={() => {
+                    reportedSingleFailure.current = singleFailure.attemptId;
+                    setSingleFailure(undefined);
+                  }}
+                />
+              )}
+              {error && (
+                <Alert
+                  type="error"
+                  showIcon
+                  message={error}
+                  closable
+                  onClose={() => setError(undefined)}
+                />
+              )}
+              {loadError && <Alert type="error" showIcon message={loadError} />}
+              {imagingSwitchError && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={
+                    language === 'zh'
+                      ? '相机参数未能切换到当前屏幕'
+                      : 'Camera parameters did not switch to this screen'
+                  }
+                  description={imagingSwitchError}
+                />
+              )}
+              {screenListError && (
+                <Alert type="warning" showIcon message={t(screenListError)} />
+              )}
+              {canChooseScreen && !selectFromScreenList && (
+                <Select
+                  aria-label={t('Calibration Screen')}
+                  value={
+                    screenOptions.some((screen) => screen.id === requestedId)
                       ? requestedId
                       : undefined
-                }
-                options={screenOptions.map(({ id, name }) => ({
-                  value: id,
-                  label: name,
-                }))}
-                placeholder={t('Select a screen for calibration')}
-                loading={switching || (!config && !loadError)}
-                disabled={
-                  batchRunning ||
-                  closing ||
-                  singleBusy ||
-                  logoDrawingBusy ||
-                  controller.busy ||
-                  loadedConfig?.armState?.state.moving ||
-                  loadedConfig?.armState?.state.dragMode
-                }
-                style={{ minWidth: 180 }}
-                onChange={(id) => {
-                  requestScreen(id);
-                  identifyScreen(cameraId, id);
-                }}
-              />
-            )}
-            {step === 3 &&
-              config &&
-              !batchActive &&
-              (!singleBusy || controller.session?.stage === 'ready') && (
-                <Space>
-                  <span>{t('Draw logo after calibration')}</span>
-                  <Switch
-                    aria-label={t('Draw logo after calibration')}
-                    checked={drawLogo}
-                    disabled={
-                      closing || switching || controller.busy || logoDrawingBusy
-                    }
-                    onChange={setDrawLogo}
-                  />
-                </Space>
-              )}
-            {step === 3 && camera && (!soleScreen || batchActive) && (
-              <div {...(switching ? { inert: '' } : {})}>
-                <CalibrationBatchPanel
-                  ref={batchPanel}
-                  api={batchClient}
-                  cameraId={cameraId}
-                  firstScreenId={selectedId}
-                  screens={states}
-                  drawLogo={drawLogo}
-                  debugDrawing={debugDrawing}
-                  disabled={
-                    closing ||
-                    !config?.ready ||
-                    !hasCorrection ||
-                    outlineBlocked ||
-                    controller.busy ||
-                    singleBusy ||
-                    logoDrawingBusy
                   }
-                  onChanged={refresh}
-                  onReferenceGuidance={setReferenceGuidance}
+                  options={screenOptions.map(({ id, name }) => ({
+                    value: id,
+                    label: name,
+                  }))}
+                  placeholder={t('Select a screen for calibration')}
+                  loading={switching || (!config && !loadError)}
+                  disabled={screenSelectionDisabled}
+                  style={{ minWidth: 180 }}
+                  onChange={chooseScreen}
                 />
-              </div>
-            )}
-            {step === 3 && camera && soleScreen && !batchActive && (
-              <details>
-                <summary>{t('Advanced debugging')}</summary>
-                {debugDrawing}
-              </details>
-            )}
-            {!config ? (
-              !loadError && <Spin />
-            ) : (
-              <div
-                className="guided-screen-controls"
-                aria-busy={switching}
-                {...(switching ? { inert: '' } : {})}
-              >
-                {step === 0 && (
-                  <CalibrationSetup
-                    showIllustration={false}
-                    key={`${config.deviceId}:${config.input?.toolProfileId ?? ''}`}
-                    capabilities={config.capabilities}
-                    initial={config.measuredSetup}
-                    footer={footer}
-                    onSave={async (value) => {
-                      await markerRequest(`${base}/configuration`, value);
-                      await refresh();
-                      setStep(1);
-                      setMarkerOpen(false);
-                    }}
+              )}
+              {step === 3 && camera && (!soleScreen || batchActive) && (
+                <div
+                  className="guided-batch-panel-slot"
+                  {...(switching ? { inert: '' } : {})}
+                >
+                  <CalibrationBatchPanel
+                    ref={batchPanel}
+                    api={batchClient}
+                    cameraId={cameraId}
+                    firstScreenId={selectedId}
+                    screens={states}
+                    selectableScreenIds={
+                      selectFromScreenList
+                        ? screenOptions.map(({ id }) => id)
+                        : undefined
+                    }
+                    screenSelectionDisabled={screenSelectionDisabled}
+                    onSelectScreen={chooseScreen}
+                    showBatchResults={!singleActive && !singleQueued}
+                    stopTarget={
+                      runningLayout && batchRunning ? batchStopTarget : null
+                    }
+                    actionTarget={
+                      runningLayout && batchRunning ? batchActionTarget : null
+                    }
+                    drawLogo={drawLogo}
+                    calibrationOptions={logoOption}
+                    debugDrawing={debugDrawing}
+                    dragMode={Boolean(config?.armState?.state.dragMode)}
+                    disabled={
+                      closing ||
+                      !config?.ready ||
+                      !hasCorrection ||
+                      outlineBlocked ||
+                      controller.busy ||
+                      singleBusy ||
+                      logoDrawingBusy
+                    }
+                    onChanged={refresh}
+                    onReferenceGuidance={setReferenceGuidance}
                   />
+                </div>
+              )}
+              {step === 3 &&
+                camera &&
+                soleScreen &&
+                !batchActive &&
+                !runningLayout && (
+                  <details>
+                    <summary>{t('More options')}</summary>
+                    {logoOption}
+                    {debugDrawing}
+                  </details>
                 )}
-                {step === 1 &&
-                  (markerOpen ? (
-                    // First pass: wait for every scanned page, allocate one
-                    // target per page, then detect all targets in one pass.
-                    <GuidedMarkerCalibration
-                      variant="inline"
-                      footerContainer={footer}
-                      api={markerClient}
-                      screenCalib={pageClient}
-                      stream={markerKey}
-                      displayName={config.camera.name}
-                      autoCreateScreen
-                      autoAddTarget={false}
-                      firstScreenCalibration={
-                        firstScreenCalibrationForConnection
-                      }
-                      pairWaitingPages={markerAdd}
-                      key={selectedId}
-                      existingScreens={
-                        markerOpen === selectedId
-                          ? existing.filter(
-                              (screen) => screen.id === selectedId,
-                            )
-                          : markerAdd
-                            ? []
-                            : retryId
-                              ? undefined
-                              : existing
-                      }
-                      focusTargetId={markerAdd ? undefined : retryId}
-                      resumeSession={
-                        markerAdd || retryId ? markerSession : undefined
-                      }
-                      includeSucceededTargets={Boolean(retryId)}
-                      keepSessionOnClose
-                      onAdjustManually={(targetId) => {
-                        // The operator chose the manual path, so the automatic
-                        // pass must not reopen over the editor. The manual
-                        // editor owns a just-created target; do not roll it back.
-                        if (pendingAddedScreen.current === targetId)
-                          pendingAddedScreen.current = undefined;
-                        if (targetId !== selectedId) {
-                          selectScreen(targetId);
-                        }
-                        autoDetectStarted.current = targetId;
-                        setPerspectiveEditor(true);
-                      }}
-                      onClose={markerClosed}
-                      onDetected={detected}
-                      onSessionCreated={setMarkerSession}
-                      onTargetRenamed={() => refresh()}
-                      existingScreenNames={screens
-                        .filter((s) => s.cameraId === cameraId)
-                        .map((s) => s.name)}
-                    />
-                  ) : (
-                    <CameraMappingStep
-                      camera={{
-                        name: config.camera.name,
-                        online: Boolean(config.camera.online),
-                      }}
-                      screens={knownScreens}
-                      screenId={selectedId}
-                      base={base}
-                      correction={config.correction}
-                      perspectiveOpen={perspectiveEditor}
-                      onPerspectiveOpenChange={(open) => {
-                        // Placing the corners by hand is a deliberate choice:
-                        // keep the automatic pass from opening over the editor
-                        // while retaining the existing camera imaging profile.
-                        if (open) autoDetectStarted.current = selectedId;
-                        setPerspectiveEditor(open);
-                      }}
-                      output={
-                        config.perspectiveTarget ??
-                        config.correctionOutput ??
-                        config.output
-                      }
-                      validity={perspective.summary?.state}
-                      phoneConnected={phoneConnected}
-                      phoneFullscreen={phoneFullscreen}
-                      mappingReady={Boolean(controller.setup.mapping)}
-                      mapping={controller.setup.mapping}
-                      mappingError={mappingError}
+              {!config ? (
+                !loadError && <Spin />
+              ) : (
+                <div
+                  className="guided-screen-controls"
+                  aria-busy={switching}
+                  {...(switching ? { inert: '' } : {})}
+                >
+                  {step === 0 && (
+                    <CalibrationSetup
+                      showIllustration={false}
+                      key={`${config.deviceId}:${config.input?.toolProfileId ?? ''}`}
+                      capabilities={config.capabilities}
+                      initial={config.measuredSetup}
                       footer={footer}
-                      busy={controller.busy || associatingScreens}
-                      screenAssociation={dualCameraScreens}
-                      key={selectedId}
-                      onAddScreen={async () => {
-                        if (
-                          needsPhoneConnectionBeforeAddScreen(
-                            screens,
-                            cameraId,
-                            phoneReadiness.connection?.devices,
-                          )
-                        ) {
-                          openScreenPairing();
-                          return;
-                        }
-                        await startAddedScreenCalibration();
-                      }}
-                      onPair={() => setPhonesOpen(true)}
-                      onDetect={() => {
-                        void (async () => {
-                          try {
-                            const listed = await pageClient.listScreenDevices();
-                            const onlineScreens =
-                              selectOnlineCalibrationScreens(
-                                allMarkerScreens,
-                                cameraId,
-                                listed.devices,
-                              );
-                            if (!onlineScreens.length) {
-                              openScreenPairing();
-                              return;
-                            }
-                            setDetectionScreensOverride(onlineScreens);
-                            await pageClient.clearCameraPerspectives(
-                              cameraId,
-                              onlineScreens.map((screen) => screen.id),
-                            );
-                            await refresh();
-                            setError(undefined);
-                            setMappingError(undefined);
-                            setRetryId(undefined);
-                            setFirstScreenCalibrationForConnection(false);
-                            setMarkerAdd(false);
-                            setMarkerOpen(true);
-                          } catch (cause) {
-                            setDetectionScreensOverride(undefined);
-                            setError(
-                              cause instanceof Error
-                                ? cause.message
-                                : String(cause),
-                            );
-                          }
-                        })();
-                      }}
-                      onApply={applyCorrection}
-                      onConfirm={async () => {
-                        try {
-                          await controller.map(config.output);
-                        } catch (cause) {
-                          if (currentBase.current === base)
-                            setMappingError(
-                              cause instanceof Error
-                                ? cause.message
-                                : String(cause),
-                            );
-                          return;
-                        }
-                        if (currentBase.current !== base) return;
-                        await waitForImagingCalibration();
-                        if (currentBase.current !== base) return;
-                        setMappingError(undefined);
+                      onSave={async (value) => {
+                        await markerRequest(`${base}/configuration`, value);
                         await refresh();
+                        setStep(1);
+                        setMarkerOpen(false);
                       }}
-                      onClear={clearCorrection}
-                      onContinue={() => setStep(!config.input ? 0 : 3)}
-                      refresh={refresh}
                     />
-                  ))}
-                {step === 3 && (
-                  <>
-                    {!batchActive && !config.ready && (
-                      <Alert
-                        type="warning"
-                        showIcon
-                        message={t(
-                          config.armState?.softwarePaused ||
-                            config.armState?.state.paused
-                            ? 'Resume the robot to continue calibration.'
-                            : config.armState?.recoveryRequired
-                              ? recoveryMessages[
-                                  config.armState.recoveryReason ??
-                                    'interruption'
-                                ]
-                              : payloadReadbackPending
-                                ? 'Reconfirming the tool payload…'
-                                : 'Prepare the robot and tool payload before collecting points.',
-                        )}
-                        action={
-                          !(
-                            config.armState?.softwarePaused ||
-                            config.armState?.state.paused
-                          ) && powerControl
+                  )}
+                  {step === 1 &&
+                    (markerOpen ? (
+                      // First pass: wait for every scanned page, allocate one
+                      // target per page, then detect all targets in one pass.
+                      <GuidedMarkerCalibration
+                        variant="inline"
+                        footerContainer={footer}
+                        api={markerClient}
+                        screenCalib={pageClient}
+                        stream={markerKey}
+                        displayName={config.camera.name}
+                        autoCreateScreen
+                        autoAddTarget={false}
+                        firstScreenCalibration={
+                          firstScreenCalibrationForConnection
                         }
+                        pairWaitingPages={markerAdd}
+                        key={selectedId}
+                        existingScreens={
+                          markerOpen === selectedId
+                            ? existing.filter(
+                                (screen) => screen.id === selectedId,
+                              )
+                            : markerAdd
+                              ? []
+                              : retryId
+                                ? undefined
+                                : existing
+                        }
+                        focusTargetId={markerAdd ? undefined : retryId}
+                        resumeSession={
+                          markerAdd || retryId ? markerSession : undefined
+                        }
+                        includeSucceededTargets={Boolean(retryId)}
+                        keepSessionOnClose
+                        onAdjustManually={(targetId) => {
+                          // The operator chose the manual path, so the automatic
+                          // pass must not reopen over the editor. The manual
+                          // editor owns a just-created target; do not roll it back.
+                          if (pendingAddedScreen.current === targetId)
+                            pendingAddedScreen.current = undefined;
+                          if (targetId !== selectedId) {
+                            selectScreen(targetId);
+                          }
+                          autoDetectStarted.current = targetId;
+                          setPerspectiveEditor(true);
+                        }}
+                        onClose={markerClosed}
+                        onDetected={detected}
+                        onSessionCreated={setMarkerSession}
+                        onTargetRenamed={() => refresh()}
+                        existingScreenNames={screens
+                          .filter((s) => s.cameraId === cameraId)
+                          .map((s) => s.name)}
                       />
-                    )}
-                    {lease?.phase === 'queued' && (
-                      <Alert
-                        type="info"
-                        showIcon
-                        message={t('Waiting for the Controller queue')}
-                      />
-                    )}
-                    {batchRunning && current && (
-                      <ActiveBatchScreen
-                        controller={progress}
-                        advisory={batch?.acceptance === 'automatic'}
-                      />
-                    )}
-                    {!batchActive &&
-                      lease?.phase === 'completed' &&
-                      batchAction}
-                    {!batchActive && singleActive && (
-                      <WebCalibrationWorkspace
-                        key={JSON.stringify([selectedId, lease?.attemptId])}
-                        controller={controller}
-                        drawLogo={drawLogo}
+                    ) : (
+                      <CameraMappingStep
+                        camera={{
+                          name: config.camera.name,
+                          online: Boolean(config.camera.online),
+                        }}
+                        screens={knownScreens}
+                        screenId={selectedId}
+                        base={base}
+                        correction={config.correction}
+                        perspectiveOpen={perspectiveEditor}
+                        onPerspectiveOpenChange={(open) => {
+                          // Placing the corners by hand is a deliberate choice:
+                          // keep the automatic pass from opening over the editor
+                          // while retaining the existing camera imaging profile.
+                          if (open) autoDetectStarted.current = selectedId;
+                          setPerspectiveEditor(open);
+                        }}
+                        output={
+                          config.perspectiveTarget ??
+                          config.correctionOutput ??
+                          config.output
+                        }
+                        validity={perspective.summary?.state}
+                        phoneConnected={phoneConnected}
+                        phoneFullscreen={phoneFullscreen}
+                        mappingReady={Boolean(controller.setup.mapping)}
+                        mapping={controller.setup.mapping}
+                        mappingError={mappingError}
                         footer={footer}
-                        result={config.result}
-                        completedAttempt={lease?.phase === 'completed'}
-                        onConnectPhone={() => setPhonesOpen(true)}
-                        onCheckCamera={checkCameraBeforeCalibration}
-                        cameraCheckRequired={outlineBlocked}
-                        prepareFromTeaching
-                        autoReferenceAvailable={
-                          Boolean(
-                            config.result && calibrationAccepted(config.result),
-                          ) && Boolean(config.installationTaught)
-                        }
-                        screenName={selected?.name}
-                        readyToCapture={config.ready && !outlineBlocked}
-                        readyToStart={config.ready && !outlineBlocked}
-                        onActivated={refresh}
-                        externalPreview
-                        showSessionCancel={false}
-                        onRestart={() =>
-                          void startSingle().catch((cause) =>
-                            setError(String(cause)),
-                          )
-                        }
-                        onReturn={() => onClose(selectedId)}
+                        busy={controller.busy || associatingScreens}
+                        screenAssociation={dualCameraScreens}
+                        key={selectedId}
+                        onAddScreen={async () => {
+                          if (
+                            needsPhoneConnectionBeforeAddScreen(
+                              screens,
+                              cameraId,
+                              phoneReadiness.connection?.devices,
+                            )
+                          ) {
+                            openScreenPairing();
+                            return;
+                          }
+                          await startAddedScreenCalibration();
+                        }}
+                        onPair={() => setPhonesOpen(true)}
+                        onDetect={() => {
+                          void (async () => {
+                            try {
+                              const listed =
+                                await pageClient.listScreenDevices();
+                              const onlineScreens =
+                                selectOnlineCalibrationScreens(
+                                  allMarkerScreens,
+                                  cameraId,
+                                  listed.devices,
+                                );
+                              if (!onlineScreens.length) {
+                                openScreenPairing();
+                                return;
+                              }
+                              setDetectionScreensOverride(onlineScreens);
+                              await pageClient.clearCameraPerspectives(
+                                cameraId,
+                                onlineScreens.map((screen) => screen.id),
+                              );
+                              await refresh();
+                              setError(undefined);
+                              setMappingError(undefined);
+                              setRetryId(undefined);
+                              setFirstScreenCalibrationForConnection(false);
+                              setMarkerAdd(false);
+                              setMarkerOpen(true);
+                            } catch (cause) {
+                              setDetectionScreensOverride(undefined);
+                              setError(
+                                cause instanceof Error
+                                  ? cause.message
+                                  : String(cause),
+                              );
+                            }
+                          })();
+                        }}
+                        onApply={applyCorrection}
+                        onConfirm={async () => {
+                          try {
+                            await controller.map(config.output);
+                          } catch (cause) {
+                            if (currentBase.current === base)
+                              setMappingError(
+                                cause instanceof Error
+                                  ? cause.message
+                                  : String(cause),
+                              );
+                            return;
+                          }
+                          if (currentBase.current !== base) return;
+                          await waitForImagingCalibration();
+                          if (currentBase.current !== base) return;
+                          setMappingError(undefined);
+                          await refresh();
+                        }}
+                        onClear={clearCorrection}
+                        onContinue={() => setStep(!config.input ? 0 : 3)}
+                        refresh={refresh}
                       />
-                    )}
-                    {!batchActive && !singleActive && footer && (
-                      <WizardFooter container={footer}>
-                        <Button
-                          disabled={singleQueued || logoDrawingBusy}
-                          onClick={() => setStep(1)}
-                        >
-                          {t('Previous Step')}
-                        </Button>
-                        {multipleScreens ? (
-                          <>
-                            {batchAction}
-                            <Dropdown
-                              trigger={['click']}
-                              disabled={singleQueued}
-                              menu={{
-                                items: [
-                                  {
-                                    key: 'single',
-                                    label: singleActionLabel,
-                                    disabled: singleActionDisabled,
-                                    onClick: openSingleCalibration,
-                                  },
-                                ],
-                              }}
-                            >
-                              <Button loading={singleQueued}>
-                                {t('More options')}
-                              </Button>
-                            </Dropdown>
-                          </>
-                        ) : (
+                    ))}
+                  {step === 3 && (
+                    <>
+                      {!batchActive && !config.ready && (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message={t(
+                            config.armState?.softwarePaused ||
+                              config.armState?.state.paused
+                              ? 'Resume the robot to continue calibration.'
+                              : config.armState?.recoveryRequired
+                                ? recoveryMessages[
+                                    config.armState.recoveryReason ??
+                                      'interruption'
+                                  ]
+                                : payloadReadbackPending
+                                  ? 'Reconfirming the tool payload…'
+                                  : 'Prepare the robot and tool payload before collecting points.',
+                          )}
+                          action={
+                            !(
+                              config.armState?.softwarePaused ||
+                              config.armState?.state.paused
+                            ) && powerControl
+                          }
+                        />
+                      )}
+                      {lease?.phase === 'queued' && (
+                        <Alert
+                          type="info"
+                          showIcon
+                          message={t('Waiting for the Controller queue')}
+                        />
+                      )}
+                      {batchRunning && current && !runningLayout && (
+                        <ActiveBatchScreen
+                          controller={progress}
+                          advisory={batch?.acceptance === 'automatic'}
+                        />
+                      )}
+                      {!batchActive &&
+                        lease?.phase === 'completed' &&
+                        batchAction}
+                      {!batchActive && singleActive && (
+                        <WebCalibrationWorkspace
+                          key={JSON.stringify([selectedId, lease?.attemptId])}
+                          controller={controller}
+                          drawLogo={drawLogo}
+                          footer={footer}
+                          result={config.result}
+                          completedAttempt={lease?.phase === 'completed'}
+                          onConnectPhone={() => setPhonesOpen(true)}
+                          onCheckCamera={checkCameraBeforeCalibration}
+                          cameraCheckRequired={outlineBlocked}
+                          prepareFromTeaching
+                          autoReferenceAvailable={
+                            Boolean(
+                              config.result &&
+                                calibrationAccepted(config.result),
+                            ) && Boolean(config.installationTaught)
+                          }
+                          screenName={selected?.name}
+                          readyToCapture={config.ready && !outlineBlocked}
+                          readyToStart={config.ready && !outlineBlocked}
+                          onActivated={refresh}
+                          externalPreview
+                          showSessionCancel={false}
+                          onRestart={() =>
+                            void startSingle().catch((cause) =>
+                              setError(String(cause)),
+                            )
+                          }
+                          onReturn={() => onClose(selectedId)}
+                        />
+                      )}
+                      {!batchActive && !singleActive && footer && (
+                        <WizardFooter container={footer}>
                           <Button
-                            type="primary"
-                            loading={singleQueued}
-                            disabled={singleActionDisabled}
-                            onClick={openSingleCalibration}
+                            disabled={singleQueued || logoDrawingBusy}
+                            onClick={() => setStep(1)}
                           >
-                            {singleActionLabel}
+                            {t('Previous Step')}
                           </Button>
-                        )}
-                        {savedScreens.length > 0 &&
-                          savedScreens.every((screen) =>
-                            states.some(
-                              (state) =>
-                                state.screenId === screen.id &&
-                                state.cameraId === cameraId &&
-                                state.status === 'ready',
-                            ),
-                          ) && (
+                          {multipleScreens ? (
+                            <>
+                              <Button
+                                loading={singleQueued}
+                                disabled={singleActionDisabled}
+                                onClick={openSingleCalibration}
+                              >
+                                {t('Calibrate selected screen')}
+                              </Button>
+                              {batchAction}
+                            </>
+                          ) : (
                             <Button
+                              type="primary"
+                              loading={singleQueued}
+                              disabled={singleActionDisabled}
+                              onClick={openSingleCalibration}
+                            >
+                              {singleActionLabel}
+                            </Button>
+                          )}
+                          {canFinish && (
+                            <Button
+                              type={finishIsPrimary ? 'primary' : 'default'}
                               loading={closing}
                               disabled={logoDrawingBusy}
                               onClick={() => void close()}
@@ -2204,18 +2308,49 @@ function GuidedContent({
                               {t('Finish calibration and return')}
                             </Button>
                           )}
-                      </WizardFooter>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
+                        </WizardFooter>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+              {step === 3 && !batchActive && !singleBusy && (
+                <section
+                  className="guided-preflight"
+                  aria-label={t('Before you start')}
+                >
+                  <div className="guided-preflight-head">
+                    <strong>{t('Before you start')}</strong>
+                  </div>
+                  <ul>
+                    <li>{t('Screens are level and fixed.')}</li>
+                    <li>{t('The phone page is full screen and connected.')}</li>
+                    <li>
+                      {t(
+                        'The target screen and stylus tip are clearly visible in both previews.',
+                      )}
+                    </li>
+                    <li>{t('The path between screens is clear.')}</li>
+                  </ul>
+                </section>
+              )}
+            </div>
           </div>
           {camera && (
             <aside className="guided-camera" aria-label={camera.name}>
               {step === 3 ? (
                 <>
-                  <div className="guided-preview-toolbar">
+                  <header className="guided-camera-head">
+                    <div className="guided-camera-head-main">
+                      <h2>{t('Dual-camera preview')}</h2>
+                      <span className="guided-live">
+                        <i />
+                        {t('Live')}
+                      </span>
+                      <span className="guided-camera-model" title={camera.name}>
+                        {camera.name}
+                      </span>
+                    </div>
                     <Button
                       type="link"
                       size="small"
@@ -2232,44 +2367,58 @@ function GuidedContent({
                     >
                       {t('Reference position illustration')}
                     </Button>
-                  </div>
-                  <div className="guided-camera-views">
-                    <div className="guided-camera-view">
-                      <div className="guided-camera-view-header">
-                        <strong>{t('Overhead Preview')}</strong>
-                        <Typography.Text
-                          type="secondary"
-                          className="guided-camera-name"
-                          title={camera.name}
-                        >
-                          {camera.name}
-                        </Typography.Text>
+                  </header>
+                  <div className="guided-camera-body">
+                    <div className="guided-camera-views">
+                      <div className="guided-camera-view">
+                        <div className="guided-camera-view-header">
+                          <strong>{t('Overhead Preview')}</strong>
+                        </div>
+                        {overheadPreview}
                       </div>
-                      {overheadPreview}
-                    </div>
-                    <div className="guided-camera-view">
-                      <div className="guided-camera-view-header">
-                        <strong>{t('Eye-level Preview')}</strong>
-                        {sideCamera && (
-                          <Typography.Text
-                            type="secondary"
-                            className="guided-camera-name"
-                            title={sideCamera.name}
-                          >
-                            {sideCamera.name}
-                          </Typography.Text>
+                      <div className="guided-camera-view">
+                        <div className="guided-camera-view-header">
+                          <strong>{t('Eye-level Preview')}</strong>
+                        </div>
+                        {eyeLevelPreview ?? (
+                          <div className="guided-camera-unavailable">
+                            {t(
+                              dualCameraScreens.data || dualCameraScreens.error
+                                ? 'Eye-level camera unavailable'
+                                : 'Loading the eye-level camera',
+                            )}
+                          </div>
                         )}
                       </div>
-                      {eyeLevelPreview ?? (
-                        <div className="guided-camera-unavailable">
-                          {t(
-                            dualCameraScreens.data || dualCameraScreens.error
-                              ? 'Eye-level camera unavailable'
-                              : 'Loading the eye-level camera',
-                          )}
-                        </div>
-                      )}
                     </div>
+                    {showReferenceLegend && (
+                      <div className="guided-reference-legend">
+                        {hasReferenceCenter && (
+                          <span>{t('Target screen center')}</span>
+                        )}
+                        {hasReferenceTip && (
+                          <span data-marker="tip">
+                            {t(
+                              hasReferenceAxis
+                                ? 'Stylus tip and axis'
+                                : 'Stylus tip',
+                            )}
+                          </span>
+                        )}
+                        {hasReferenceLanding && (
+                          <span data-marker="landing">
+                            {t(
+                              landing?.degraded
+                                ? 'Landing point estimated with limited precision'
+                                : 'Estimated landing point',
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {!runningLayout && guidance?.phase === 'failed' && (
+                      <ReferenceGuidanceProgress guidance={guidance} />
+                    )}
                   </div>
                 </>
               ) : (
@@ -2347,6 +2496,38 @@ function GuidedContent({
               )}
             </aside>
           )}
+          {runningLayout && batchRunning && (
+            <section
+              className="guided-running-progress"
+              aria-label={t('Calibration progress')}
+            >
+              {referenceProgress && (
+                <ReferenceGuidanceProgress guidance={referenceProgress} />
+              )}
+              {!referenceProgress &&
+                !progress.session &&
+                !progress.connectionError && (
+                  <Typography.Text className="guided-running-fallback">
+                    {t(
+                      batch?.status === 'stopping'
+                        ? 'Stopping'
+                        : batch?.status === 'waiting'
+                          ? 'Waiting'
+                          : 'Preparing screen',
+                    )}
+                  </Typography.Text>
+                )}
+              <ActiveBatchScreen
+                controller={progress}
+                advisory={batch?.acceptance === 'automatic'}
+              />
+              <div
+                className="guided-running-actions"
+                ref={setBatchActionTarget}
+                {...(switching ? { inert: '' } : {})}
+              />
+            </section>
+          )}
         </div>
       </div>
       <footer
@@ -2360,19 +2541,7 @@ function GuidedContent({
         }
       >
         <div className="arm-calibration-footer" ref={setFooter}>
-          {step === 3 && !batchActive && singleBusy && (
-            <Button
-              type="primary"
-              danger
-              className="robot-cancel-calibration"
-              loading={lease?.phase === 'cancelling'}
-              onClick={() =>
-                void cancelSingle().catch((cause) => setError(String(cause)))
-              }
-            >
-              {t('Cancel Calibration')}
-            </Button>
-          )}
+          {!runningLayout && cancelSingleButton}
         </div>
       </footer>
       <PhoneConnectDialog

@@ -19,8 +19,10 @@ const calibrationZh: Record<string, string> = {
   'Tip above screens': '笔尖在屏幕上方',
   'The eye-level model could not confirm the tip above the screens. Move the tip above the screens and retry.':
     '平视模型无法确认笔尖已经在屏幕上方。请把笔尖移到屏幕上方后重试。',
-  'The cameras could not confirm travel clearance. Place the stylus above the screen and confirm.':
-    '双相机未能确认横移净空。请把笔尖移到目标屏幕上方并确认。',
+  'The cameras could not confirm travel clearance. Move the stylus above the screen, then confirm clearance so the model can continue.':
+    '双相机未能确认横移净空。请把笔尖移到目标屏幕上方，再点「确认净空」让模型继续寻找参考位。',
+  'Automatic reference positioning is unavailable. Place the stylus above the screen by hand, then confirm the placement.':
+    '自动参考位定位不可用。请人工把笔尖放到目标屏幕上方，再点「确认摆位」。',
   'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.':
     '双相机未能确认横移净空。请把笔尖移到目标屏幕上方后重试。',
   'Installation Safe Start': '安装安全起点',
@@ -58,8 +60,8 @@ const calibrationZh: Record<string, string> = {
     '双相机未能估计笔尖落点。请将笔尖摆到目标屏中心上方后重试。',
   'The cameras could not confirm a stable landing and hover over the selected screen.':
     '双相机未能确认落点稳定且笔尖悬停在目标屏上方。请重新摆位后重试。',
-  'The cameras could not confirm the stylus landing. Place it above the center of the selected screen and confirm.':
-    '双相机未能确认笔尖落点。请将笔尖摆到目标屏中心上方并确认。',
+  'The model could not locate the screen reference. Place the stylus above the center of the selected screen by hand, then confirm the placement.':
+    '模型未能找到屏幕参考位。请人工把笔尖放到目标屏中心上方，再点「确认摆位」。',
   'The stylus did not move closer to the selected screen.':
     '笔尖没有持续接近所选屏幕，找位已停止。',
   'The screen needs a verified eye-level association before locating its reference.':
@@ -72,13 +74,42 @@ const calibrationZh: Record<string, string> = {
   'Pattern match {0}%': '图案匹配 {0}%',
   'Overhead Preview': '俯视预览',
   'Eye-level Preview': '平视预览',
+  'Dual-camera preview': '双视角预览',
+  Live: '实时',
+  'Model output': '模型输出',
+  'Quality warning': '质量提示',
+  'Before you start': '开始前确认',
+  'Screens are level and fixed.': '屏幕已放平并固定。',
+  'The phone page is full screen and connected.': '手机页面已全屏并连接。',
+  'The target screen and stylus tip are clearly visible in both previews.':
+    '俯视和平视画面都能看清目标屏和笔尖。',
+  'The path between screens is clear.': '屏幕之间和运动路径无障碍。',
+  'Waiting for reference guidance': '等待参考位引导',
+  'Calibration order': '标定顺序',
+  'Review batch plan': '查看批量计划',
+  'Batch plan · {0} screens': '批量计划 · {0} 块屏幕',
+  'Calibrate selected screen': '仅标定当前屏',
+  'Open all calibration pages and keep them fullscreen before starting.':
+    '开始前，请打开所有待标定屏幕的标定页并保持全屏。',
+  'Screen {0} of {1}': '第 {0} / {1} 块屏幕',
+  'Batch results': '批量标定结果',
+  '{0} screens saved': '{0} 块已保存',
+  '{0} screens failed': '{0} 块失败',
+  '{0} screens skipped': '{0} 块已跳过',
+  '{0} screens unfinished': '{0} 块未完成',
   'Loading the eye-level camera': '正在读取平视相机',
   'Eye-level camera unavailable': '平视相机暂不可用',
   'Target screen center': '目标屏中心',
+  'Stylus tip': '笔尖',
   'Last observed stylus tip': '最近识别的笔尖',
   'Stylus tip and axis': '笔尖和笔轴',
   'Estimated landing point': '估计落点',
   'Reference guidance': '参考位引导',
+  'Reference positioning': '参考位定位',
+  'Locating reference': '自动定位中',
+  'Manual confirmation needed': '待人工确认',
+  'Reference recorded': '已记录',
+  'View model evidence': '查看判读依据',
   'Preparing to locate the screen reference': '正在准备寻找屏幕参考位',
   'Checking whether the stylus clears the screens':
     '正在检查笔尖是否高于各块屏幕',
@@ -94,6 +125,7 @@ const calibrationZh: Record<string, string> = {
   'Verifying the robot position before recording the reference':
     '正在复核机械臂位置，确认后记录参考位',
   'Screen reference position recorded': '已记录屏幕参考位',
+  'Preparing to collect calibration points': '准备采集标定点',
   'Screen reference positioning stopped': '已停止寻找屏幕参考位',
   'Waiting for manual placement': '等待手动摆位',
   'Eye-level view could not confirm the target screen': '平视未能确认目标屏',
@@ -113,12 +145,17 @@ const calibrationZh: Record<string, string> = {
   'Hover gap confirmed': '已确认悬停间隙',
   'Hover gap unconfirmed': '暂未确认悬停间隙',
   'Landing point estimated': '已估计笔尖落点',
+  'Landing point estimated with limited precision': '落点已估计，精度受限',
   'Landing point unconfirmed': '暂未确认笔尖落点',
   'Both views need matching target screen markers':
     '双视角的目标屏标记未能对应',
   'Both views need a clear stylus axis': '双视角未能清楚识别笔轴',
   'The two-camera view is unclear': '双视角画面不清晰',
   'The estimated landing point is unstable': '估计落点不稳定',
+  'Overhead camera about {0}°': '俯视相机约 {0}°',
+  'Lower the overhead camera so it looks more straight down':
+    '请把俯视相机再压低一些，尽量正对屏幕',
+  'Landing uncertainty ±{0} page units': '落点不确定度 ±{0} 页单位',
   'Travel clearance confirmed': '已确认笔尖高度足够横移',
   'Stylus tip is too low to travel': '笔尖高度不足，需抬升',
   'Travel clearance unclear': '暂无法判断笔尖是否够高',
@@ -147,8 +184,6 @@ const calibrationZh: Record<string, string> = {
   'Assign exactly one Eye-level camera before checking the model.':
     '请先指定唯一的平视相机再检查模型。',
   'Stop the batch before checking the model.': '请先停止标定队列再检查模型。',
-  'Automatic reference positioning is unavailable. Place the stylus above the screen and confirm.':
-    '自动寻找参考位不可用。请把触控笔放到屏幕上方后确认。',
   'Phone page unavailable': '手机标定页未就绪',
   'Overhead outline could not be verified': '俯视轮廓未通过核验',
   'Screen not visible from eye level': '平视未看到屏幕图案',

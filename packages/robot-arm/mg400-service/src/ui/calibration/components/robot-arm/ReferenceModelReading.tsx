@@ -8,6 +8,7 @@ import type {
   WebPoint,
 } from '@midscene/robotics-shared/assisted-contracts';
 import type { CameraCorrection } from '@midscene/robotics-shared/contracts';
+import { CircleCheck, ScanLine, TriangleAlert } from 'lucide-react';
 import { t } from '../../i18n';
 
 const phaseLabels: Record<CalibrationReferencePhase, string> = {
@@ -45,107 +46,150 @@ const landingIssueLabels: Record<
 
 function eyeLevelObservationText(reading: ReferenceObservationDebug) {
   if (reading.targetVisible === false)
-    return t('Eye-level view could not confirm the target screen');
+    return 'Eye-level view could not confirm the target screen';
   if (reading.tipVisible === false)
-    return t('Eye-level view could not confirm the stylus tip');
+    return 'Eye-level view could not confirm the stylus tip';
   if (reading.viewClear === false)
-    return t('Eye-level view of the target is unclear');
-  if (!reading.ok)
-    return t('The latest model observation could not be verified');
+    return 'Eye-level view of the target is unclear';
+  if (!reading.ok) return 'The latest model observation could not be verified';
   if (reading.aboveScreens === true)
-    return t('Eye-level view confirmed the stylus above all screens');
+    return 'Eye-level view confirmed the stylus above all screens';
   if (reading.aboveScreens === false)
-    return t('Eye-level view has not confirmed the stylus above all screens');
-  return t('Eye-level view verified the target screen and stylus');
+    return 'Eye-level view has not confirmed the stylus above all screens';
+  return reading.targetVisible && reading.tipVisible
+    ? 'Eye-level view verified the target screen and stylus'
+    : 'The latest model observation could not be verified';
 }
 
-function hasReliableLanding(landing: ReferenceLandingDebug) {
-  return Boolean(landing.point && !landing.issue);
+/** The server raises this when a single view cannot separate hover from offset. */
+const OBLIQUE_OVERHEAD = 'oblique-overhead';
+
+/**
+ * A degraded point is still worth showing: it steers the search, it just makes
+ * no claim of centring precision. Say what was measured instead of hiding it.
+ */
+function landingQualityText(landing: ReferenceLandingDebug) {
+  const parts: string[] = [];
+  const elevation = landing.diagnostics?.placement?.elevationDeg;
+  if (elevation !== undefined && Number.isFinite(elevation))
+    parts.push(t('Overhead camera about {0}°', [elevation.toFixed(0)]));
+  if (landing.warnings?.includes(OBLIQUE_OVERHEAD))
+    parts.push(t('Lower the overhead camera so it looks more straight down'));
+  const sigma = landing.sigma
+    ? Math.sqrt(Math.max(landing.sigma.xx, landing.sigma.yy))
+    : undefined;
+  if (sigma !== undefined && Number.isFinite(sigma))
+    parts.push(t('Landing uncertainty ±{0} page units', [Math.round(sigma)]));
+  return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
-export function EyeLevelReferenceReading({
-  reading,
+export function ReferenceGuidanceProgress({
+  guidance,
 }: {
-  reading?: ReferenceObservationDebug;
+  guidance: CalibrationReferenceGuidance;
 }) {
+  const { phase, eyeLevel: reading } = guidance;
+  const isMotion = phase === 'lifting' || phase === 'moving';
+  const isTerminal =
+    phase === 'manual-placement' || phase === 'failed' || phase === 'ready';
+  const needsAttention = phase === 'manual-placement' || phase === 'failed';
+  const StatusIcon =
+    phase === 'ready' ? CircleCheck : needsAttention ? TriangleAlert : ScanLine;
+  const statusLabel =
+    phase === 'ready'
+      ? 'Reference recorded'
+      : phase === 'manual-placement'
+        ? 'Manual confirmation needed'
+        : phase === 'failed'
+          ? 'Stopped'
+          : 'Locating reference';
   const confirmed = reading?.ok && reading.visibleGapAboveTarget === true;
+  const latestObservation = guidance.observation;
+  const overheadTipChecked =
+    phase === 'locating-tip' &&
+    latestObservation &&
+    latestObservation.at !== reading?.at &&
+    guidance.overheadTip !== undefined;
   const clearance = reading?.travelClearance;
   const landing = reading?.landing;
+  const observationText = reading && eyeLevelObservationText(reading);
   let status = 'Waiting for a two-camera check';
   if (clearance) status = clearanceLabels[clearance];
-  else if (landing && !hasReliableLanding(landing))
+  else if (landing?.issue || (landing && !landing.point))
     status = 'Landing point unconfirmed';
+  else if (landing?.degraded)
+    status = 'Landing point estimated with limited precision';
   else if (landing && reading?.visibleGapAboveTarget === undefined)
     status = 'Landing point estimated';
-  else if (reading)
+  else if (reading && reading.visibleGapAboveTarget !== undefined)
     status = confirmed ? 'Hover gap confirmed' : 'Hover gap unconfirmed';
+  else if (observationText) status = observationText;
   const detail = landing?.issue
     ? t(landingIssueLabels[landing.issue])
-    : reading && !clearance && !landing && !confirmed
-      ? eyeLevelObservationText(reading)
-      : undefined;
+    : landing?.degraded
+      ? landingQualityText(landing)
+      : reading?.error;
+  const evidence = [
+    observationText && observationText !== status && t(observationText),
+    detail,
+  ].filter(Boolean);
   return (
-    <output className="guided-camera-reading">
-      <strong>
-        {t(reading ? 'Last two-camera check' : 'Eye-level model reading')}
-      </strong>
-      <span>{t(status)}</span>
-      {detail && <span className="guided-camera-reading-detail">{detail}</span>}
-    </output>
+    <div className="guided-reference-progress" data-phase={phase}>
+      <header className="guided-reference-header">
+        <span className="guided-reference-icon" aria-hidden="true">
+          <StatusIcon size={17} strokeWidth={1.8} />
+        </span>
+        <h3>{t('Reference positioning')}</h3>
+        <span className="guided-reference-badge">{t(statusLabel)}</span>
+      </header>
+      <output className="guided-reference-summary">
+        <strong>{t(phaseLabels[phase])}</strong>
+        {phase === 'ready' && (
+          <span className="guided-reference-evidence">
+            {t('Preparing to collect calibration points')}
+          </span>
+        )}
+        {overheadTipChecked && (
+          <span className="guided-reference-evidence">
+            {t(
+              guidance.overheadTip
+                ? 'Overhead view located the stylus tip'
+                : 'Overhead view did not locate the stylus tip',
+            )}
+          </span>
+        )}
+        {reading && phase !== 'ready' && (
+          <div className="guided-reference-result">
+            <span>{t('Last two-camera check')}</span>
+            <strong>{t(status)}</strong>
+          </div>
+        )}
+        {!reading && !overheadTipChecked && !isMotion && !isTerminal && (
+          <div className="guided-reference-result">
+            {t('Waiting for a two-camera check')}
+          </div>
+        )}
+      </output>
+      {evidence.length > 0 && phase !== 'ready' && (
+        <details className="guided-reference-evidence">
+          <summary>{t('View model evidence')}</summary>
+          <span>{evidence.join(' · ')}</span>
+        </details>
+      )}
+    </div>
   );
 }
 
-export function OverheadReferenceReading({
-  guidance,
-  showMarkers,
-  showLandingMarkers,
-  landingMode,
+export function ReferenceMotionReading({
+  phase,
 }: {
-  guidance: CalibrationReferenceGuidance;
-  showMarkers: boolean;
-  showLandingMarkers: boolean;
-  landingMode: boolean;
+  phase: 'lifting' | 'moving';
 }) {
-  const { overheadTip, phase } = guidance;
-  const landing = guidance.observation?.landing;
-  const landingView = landing?.overhead;
   return (
-    <output className="guided-camera-reading">
-      <strong>{t('Reference guidance')}</strong>
-      <span>{t(phaseLabels[phase])}</span>
-      {showLandingMarkers && landingView && (
-        <span className="guided-camera-reading-detail guided-reference-legend">
-          {landingView.center && (
-            <span data-marker="center">{t('Target screen center')}</span>
-          )}
-          {landingView.tip && (
-            <span data-marker="tip">{t('Stylus tip and axis')}</span>
-          )}
-          {landing && hasReliableLanding(landing) && landingView.landing && (
-            <span data-marker="landing">{t('Estimated landing point')}</span>
-          )}
-        </span>
-      )}
-      {!landingMode && (showMarkers || overheadTip !== undefined) && (
-        <span className="guided-camera-reading-detail guided-reference-legend">
-          {showMarkers && (
-            <span data-marker="center">{t('Target screen center')}</span>
-          )}
-          {overheadTip === null && (
-            <span>{t('Overhead view did not locate the stylus tip')}</span>
-          )}
-          {overheadTip && (
-            <span data-marker={showMarkers ? 'tip' : undefined}>
-              {t(
-                showMarkers
-                  ? 'Last observed stylus tip'
-                  : 'Overhead view located the stylus tip',
-              )}
-            </span>
-          )}
-        </span>
-      )}
-    </output>
+    <span className="guided-reference-motion">
+      {phase === 'lifting' && <span aria-hidden="true">↑ </span>}
+      {t(phaseLabels[phase])}
+    </span>
   );
 }
 
@@ -168,23 +212,27 @@ function framePixel(
 }
 
 /** A single view's measured axis and screen-plane estimate on its raw stream. */
-export function ReferenceLandingMarkers({
-  frame,
+export function ReferencePreviewMarkers({
+  correction,
   view,
-  hasLandingPoint,
+  limitedPrecision,
+  showCenter = true,
 }: {
-  frame: Pick<CameraCorrection, 'sourceWidth' | 'sourceHeight'>;
-  view: ReferenceLandingView;
-  hasLandingPoint: boolean;
+  correction: CameraCorrection;
+  view?: ReferenceLandingView;
+  limitedPrecision?: boolean;
+  showCenter?: boolean;
 }) {
-  const { sourceWidth: width, sourceHeight: height } = frame;
+  const { sourceWidth: width, sourceHeight: height, points } = correction;
   if (width <= 0 || height <= 0) return null;
-  const tip = framePixel(view.tip, width, height);
-  const shaft = framePixel(view.shaft, width, height);
-  const center = framePixel(view.center, width, height);
-  const landing = hasLandingPoint
-    ? framePixel(view.landing, width, height)
-    : undefined;
+  const tip = framePixel(view?.tip, width, height);
+  const shaft = framePixel(view?.shaft, width, height);
+  const corners = Object.values(points);
+  const center = framePixel(view?.center, width, height) ?? {
+    x: corners.reduce((sum, corner) => sum + corner.x, 0) / corners.length,
+    y: corners.reduce((sum, corner) => sum + corner.y, 0) / corners.length,
+  };
+  const landing = framePixel(view?.landing, width, height);
   const radius = Math.max(Math.min(width, height) / 80, 6);
   return (
     <svg
@@ -196,19 +244,10 @@ export function ReferenceLandingMarkers({
       {tip && (
         <g className="guided-reference-tip">
           {shaft && <line x1={shaft.x} y1={shaft.y} x2={tip.x} y2={tip.y} />}
-          {landing && (
-            <line
-              className="guided-reference-axis-extension"
-              x1={tip.x}
-              y1={tip.y}
-              x2={landing.x}
-              y2={landing.y}
-            />
-          )}
           <circle cx={tip.x} cy={tip.y} r={radius * 0.65} />
         </g>
       )}
-      {center && (
+      {showCenter && (
         <circle
           className="guided-reference-center"
           cx={center.x}
@@ -219,55 +258,13 @@ export function ReferenceLandingMarkers({
       {landing && (
         <rect
           className="guided-reference-landing-point"
+          data-limited-precision={limitedPrecision || undefined}
           x={landing.x - radius / 2}
           y={landing.y - radius / 2}
           width={radius}
           height={radius}
           transform={`rotate(45 ${landing.x} ${landing.y})`}
         />
-      )}
-    </svg>
-  );
-}
-
-/** Target center and latest model-reported tip in the overhead image. */
-export function ReferenceMarkers({
-  correction,
-  point,
-}: {
-  correction: CameraCorrection;
-  point?: { x: number; y: number };
-}) {
-  const { sourceWidth, sourceHeight, points } = correction;
-  if (!sourceWidth || !sourceHeight) return null;
-  const corners = Object.values(points);
-  const center = {
-    x: corners.reduce((sum, corner) => sum + corner.x, 0) / corners.length,
-    y: corners.reduce((sum, corner) => sum + corner.y, 0) / corners.length,
-  };
-  const arm = Math.max(Math.min(sourceWidth, sourceHeight) / 40, 12);
-  return (
-    <svg
-      className="camera-mapping-outlines guided-reference-markers"
-      viewBox={`0 0 ${sourceWidth} ${sourceHeight}`}
-      preserveAspectRatio="xMidYMid meet"
-      aria-hidden="true"
-    >
-      <circle
-        className="guided-reference-center"
-        cx={center.x}
-        cy={center.y}
-        r={arm / 2}
-      />
-      {point && (
-        <g
-          className="guided-reference-tip"
-          transform={`translate(${(point.x / 1000) * sourceWidth} ${(point.y / 1000) * sourceHeight})`}
-        >
-          <circle r={arm / 2} />
-          <line x1={-arm} x2={arm} />
-          <line y1={-arm} y2={arm} />
-        </g>
       )}
     </svg>
   );

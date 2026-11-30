@@ -181,7 +181,7 @@ const teachingBoundaryZh: Record<string, string> = {
   'Select the main camera first.': '请先选择主相机。',
   'This installation is remembered for the camera; the next run with the same screens starts with one click.':
     '本次安装设置会为该相机记住；下次选同一组屏幕即可一键开始。',
-  '{0} screens detected': '{0} 块屏幕已识别',
+  '{0} screens detected': '已识别 {0} 块屏幕',
   'Calibration order: {0}': '标定顺序：{0}',
   'Delete calibration': '删除标定',
   'Delete this calibration?': '删除这块屏幕的标定？',
@@ -237,6 +237,8 @@ const teachingBoundaryZh: Record<string, string> = {
   'Clear batch record': '清除队列记录',
   'Continue this screen': '继续当前屏幕',
   'Confirm Placement': '确认摆位',
+  'Confirm clearance and let the model continue':
+    '确认净空，让模型继续寻找参考位',
   'Screen Details': '屏幕详情',
   'Start Position': '起始位置',
   'Calibration Order': '标定顺序',

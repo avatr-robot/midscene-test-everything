@@ -4,6 +4,8 @@ import {
   useCalibrationLanguage,
 } from '../calibration';
 import { usePreferences } from '../i18n';
+import './ScreenCalibration.less';
+
 export function DeviceCalibration({
   id,
   cameraId = id,

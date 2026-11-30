@@ -30,7 +30,7 @@ export function WebCalibrationWorkspace({
   onBeforeLeaveChange,
   onReturn,
   onRestart,
-  completionLabel = 'Back to Overview',
+  completionLabel = 'Finish calibration and return',
   onCheckCamera,
   onConnectPhone,
 }: {
@@ -218,6 +218,7 @@ export function WebCalibrationWorkspace({
       ? Math.max(firstStep, Math.min(reviewStep, index))
       : index;
   const reviewing = viewed < index;
+  const activeStep = completed && !reviewing ? undefined : viewed;
   const saved = completed ? (s?.result ?? result) : undefined;
   const pose =
     viewed === 0
@@ -494,15 +495,31 @@ export function WebCalibrationWorkspace({
     </>
   );
   return (
-    <div className="robot-web-calibration">
+    <div
+      className="robot-web-calibration"
+      data-calibration-complete={completed || undefined}
+    >
+      {completed && (
+        <output className="screen-calibration-result">
+          <Typography.Text strong>
+            {t(saved ? 'Calibration saved' : 'Calibration complete')}
+          </Typography.Text>
+          {screenName && <Typography.Text>{screenName}</Typography.Text>}
+          {samples !== undefined && (
+            <Typography.Text type="secondary">
+              {t('Samples')} · {samples}
+            </Typography.Text>
+          )}
+        </output>
+      )}
       <nav className="robot-web-phases" aria-label={t('Calibration progress')}>
         {steps.slice(firstStep).map((label, i) => (
           <span
             key={label}
-            aria-current={i + firstStep === viewed ? 'step' : undefined}
-            className={i + firstStep === viewed ? 'current' : ''}
+            aria-current={i + firstStep === activeStep ? 'step' : undefined}
+            className={i + firstStep === activeStep ? 'current' : ''}
           >
-            {i + firstStep < index ? '✓' : i + 1} {t(label)}
+            {completed || i + firstStep < index ? '✓' : i + 1} {t(label)}
           </span>
         ))}
       </nav>
@@ -710,11 +727,6 @@ export function WebCalibrationWorkspace({
                     'I have reviewed the measurements and confirm the phone, camera and tool have not moved.',
                   )}
                 </Checkbox>
-              )}
-              {completed && (
-                <Typography.Paragraph>
-                  {t('Calibration complete')}
-                </Typography.Paragraph>
               )}
             </>
           )}
