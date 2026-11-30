@@ -1,0 +1,154 @@
+<section id="screen-calibration-flow" aria-label="屏幕标定三阶段设计示意">
+  <style>
+    #screen-calibration-flow {
+      color-scheme: light dark;
+      --surface: light-dark(#fff, #1c2636);
+      --canvas: light-dark(#f3f6fa, #141e2c);
+      --line: light-dark(#e0e7f0, #354358);
+      --ink: light-dark(#172439, #f2f6ff);
+      --quiet: light-dark(#51637c, #b1bdd0);
+      --blue: light-dark(#2068cf, #9bc5ff);
+      --blue-soft: light-dark(#eaf2ff, #253e62);
+      --green: light-dark(#147456, #86dec0);
+      --green-soft: light-dark(#e9f6f0, #1d423a);
+      --amber: light-dark(#915218, #ffcb96);
+      --amber-soft: light-dark(#fff4e6, #47362b);
+      --red: light-dark(#b62b37, #ffa9af);
+      --red-soft: light-dark(#ffedef, #502b32);
+      color: var(--ink);
+      font: 14px/1.45 system-ui, 'Microsoft YaHei', sans-serif;
+    }
+    #screen-calibration-flow * { box-sizing: border-box; }
+    #screen-calibration-flow [hidden] { display: none; }
+    #screen-calibration-flow .sc-switcher { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    #screen-calibration-flow button {
+      font: inherit;
+      color: var(--quiet);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 7px 12px;
+    }
+    #screen-calibration-flow button[aria-pressed='true'] { color: var(--blue); background: var(--blue-soft); border-color: var(--blue); font-weight: 600; }
+    #screen-calibration-flow .sc-window { background: var(--canvas); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+    #screen-calibration-flow .sc-top, #screen-calibration-flow .sc-route, #screen-calibration-flow .sc-footer {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 11px 16px; background: var(--surface);
+    }
+    #screen-calibration-flow .sc-top, #screen-calibration-flow .sc-route { border-bottom: 1px solid var(--line); }
+    #screen-calibration-flow .sc-top strong { margin-inline-end: auto; }
+    #screen-calibration-flow .sc-route { color: var(--quiet); font-size: 13px; }
+    #screen-calibration-flow .sc-pill, #screen-calibration-flow .sc-action { border-radius: 6px; padding: 3px 8px; font-size: 12px; }
+    #screen-calibration-flow .sc-blue { background: var(--blue-soft); color: var(--blue); }
+    #screen-calibration-flow .sc-green { background: var(--green-soft); color: var(--green); }
+    #screen-calibration-flow .sc-amber { background: var(--amber-soft); color: var(--amber); }
+    #screen-calibration-flow .sc-red { background: var(--red-soft); color: var(--red); }
+    #screen-calibration-flow .sc-grid { display: grid; grid-template-columns: minmax(232px, 29%) minmax(0, 1fr); gap: 12px; align-items: start; padding: 14px 16px; }
+    #screen-calibration-flow .sc-card { background: var(--surface); border: 1px solid var(--line); border-radius: 11px; padding: 13px; min-width: 0; }
+    #screen-calibration-flow .sc-task { min-height: 242px; }
+    #screen-calibration-flow h3, #screen-calibration-flow p, #screen-calibration-flow figure { margin: 0; }
+    #screen-calibration-flow h3 { font-size: 15px; font-weight: 650; }
+    #screen-calibration-flow .sc-muted { color: var(--quiet); }
+    #screen-calibration-flow .sc-small { font-size: 12px; }
+    #screen-calibration-flow .sc-stack { display: grid; gap: 8px; }
+    #screen-calibration-flow .sc-rows { display: grid; gap: 6px; }
+    #screen-calibration-flow .sc-row { display: grid; gap: 2px; border: 1px solid var(--line); padding: 6px 8px; border-radius: 7px; }
+    #screen-calibration-flow .sc-row.sc-blue { border-color: color-mix(in srgb, var(--blue) 35%, var(--line)); }
+    #screen-calibration-flow .sc-row b { color: var(--ink); }
+    #screen-calibration-flow .sc-hint { padding: 7px 8px; border-radius: 7px; font-size: 12px; }
+    #screen-calibration-flow .sc-preview-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
+    #screen-calibration-flow .sc-views { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
+    #screen-calibration-flow figcaption { color: var(--quiet); font-size: 12px; margin-bottom: 5px; }
+    #screen-calibration-flow .sc-picture { position: relative; isolation: isolate; overflow: hidden; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 7px; background: linear-gradient(148deg, #6d7a88, #414c5a 65%, #5c6976); }
+    #screen-calibration-flow .sc-picture.sc-side { background: linear-gradient(#4a5663 0 37%, #6c7884 37% 42%, #57636f 42% 100%); }
+    #screen-calibration-flow .sc-device { position: absolute; left: 25%; width: 58%; top: 55%; height: 32%; transform: skew(-11deg) rotate(-6deg); border: 3px solid #2f6bd2; border-radius: 6px; background: #dce9f7; box-shadow: 0 4px 0 #253143; }
+    #screen-calibration-flow .sc-device.sc-other { top: 23%; left: 31%; width: 48%; height: 24%; border: 2px solid #536278; background: #b9c5d1; }
+    #screen-calibration-flow .sc-side .sc-device { height: 17%; top: 57%; transform: perspective(60px) rotateX(13deg) rotate(-3deg); }
+    #screen-calibration-flow .sc-side .sc-device.sc-other { top: 39%; height: 12%; }
+    #screen-calibration-flow .sc-stylus { position: absolute; top: -5%; left: 57%; width: 5%; height: 44%; border-radius: 4px; background: #212b38; transform: rotate(-4deg); }
+    #screen-calibration-flow .sc-stylus::after { content: ''; position: absolute; height: 16%; width: 40%; left: 30%; bottom: -13%; border-radius: 0 0 2px 2px; background: #e3ebf2; }
+    #screen-calibration-flow .sc-id { position: absolute; left: 9%; top: 57%; color: #fff; background: #164eac; font-size: 11px; line-height: 1.4; padding: 2px 6px; border-radius: 4px; }
+    #screen-calibration-flow .sc-side .sc-id { top: 61%; }
+    #screen-calibration-flow [data-stage='running'] .sc-picture { outline: 2px solid var(--blue); outline-offset: -2px; }
+    #screen-calibration-flow [data-stage='running'] .sc-stylus { height: 50%; }
+    #screen-calibration-flow [data-stage='result'] .sc-device:not(.sc-other) { border-color: #19956f; }
+    #screen-calibration-flow [data-stage='result'] .sc-id { background: #16614d; }
+    #screen-calibration-flow .sc-footer { border-top: 1px solid var(--line); justify-content: space-between; }
+    #screen-calibration-flow .sc-commands { display: flex; flex-wrap: wrap; gap: 6px; }
+    #screen-calibration-flow .sc-action { padding: 6px 10px; background: var(--canvas); color: var(--ink); }
+    #screen-calibration-flow .sc-action.sc-primary { background: #175fc1; color: #fff; }
+    #screen-calibration-flow .sc-action.sc-stop { background: var(--red-soft); color: var(--red); }
+    @media (max-width: 620px) {
+      #screen-calibration-flow .sc-grid { grid-template-columns: minmax(0, 1fr); }
+      #screen-calibration-flow .sc-task { min-height: 0; }
+    }
+  </style>
+
+  <div class="sc-switcher" role="group" aria-label="选择示意阶段">
+    <button type="button" data-show="prepare" aria-pressed="true" aria-controls="screen-calibration-stage" class="cursor-interaction">开始前</button>
+    <button type="button" data-show="running" aria-pressed="false" aria-controls="screen-calibration-stage" class="cursor-interaction">标定中</button>
+    <button type="button" data-show="result" aria-pressed="false" aria-controls="screen-calibration-stage" class="cursor-interaction">标定后</button>
+  </div>
+
+  <div class="sc-window" id="screen-calibration-stage" data-stage="prepare">
+    <div class="sc-top">
+      <strong>Dobot MG400</strong><span class="sc-pill sc-green">已使能</span><span class="sc-pill sc-red">紧急停止</span>
+    </div>
+    <div class="sc-route"><span>触控工具</span><span>›</span><span>相机映射</span><span>›</span><strong class="sc-pill sc-blue">屏幕标定</strong></div>
+    <div class="sc-grid">
+      <div class="sc-card sc-task" aria-live="polite">
+        <div class="sc-stack" data-panel="prepare">
+          <h3>选择起始屏</h3>
+          <div class="sc-rows">
+            <div class="sc-row sc-blue"><b>HarmonyOS · 925544</b><span class="sc-small">首屏 · 待标定</span></div>
+            <div class="sc-row"><b>Android · 5F1CAB</b><span class="sc-small" style="color:var(--amber)">需建立页面映射</span></div>
+          </div>
+          <p class="sc-hint sc-amber">请确认屏幕已固定、运动路径无障碍</p>
+        </div>
+        <div class="sc-stack" data-panel="running" hidden>
+          <h3>第 1 / 2 块 · HarmonyOS</h3>
+          <div class="sc-rows">
+            <div class="sc-row sc-blue"><b>正在采集标定点</b></div>
+            <div class="sc-row"><b>Android · 5F1CAB</b><span class="sc-small sc-muted">排队中</span></div>
+          </div>
+        </div>
+        <div class="sc-stack" data-panel="result" hidden>
+          <h3>批次已结束</h3>
+          <p class="sc-small sc-muted">1 块已保存 · 1 块未执行</p>
+          <div class="sc-rows">
+            <div class="sc-row"><b>HarmonyOS · 925544</b><span class="sc-small" style="color:var(--green)">已保存</span></div>
+            <div class="sc-row"><b>Android · 5F1CAB</b><span class="sc-small" style="color:var(--amber)">批次停止前未执行</span></div>
+          </div>
+        </div>
+      </div>
+      <section class="sc-card" aria-label="双视角示意">
+        <div class="sc-preview-head"><h3>双视角预览</h3><span class="sc-small sc-muted">画面示意</span></div>
+        <div class="sc-views">
+          <figure><figcaption>俯视</figcaption><div class="sc-picture" aria-hidden="true"><span class="sc-device sc-other"></span><span class="sc-device"></span><span class="sc-stylus"></span><span class="sc-id">925544</span></div></figure>
+          <figure><figcaption>平视</figcaption><div class="sc-picture sc-side" aria-hidden="true"><span class="sc-device sc-other"></span><span class="sc-device"></span><span class="sc-stylus"></span><span class="sc-id">925544</span></div></figure>
+        </div>
+      </section>
+    </div>
+    <div data-actions="prepare" class="sc-footer"><span class="sc-small sc-muted">从 HarmonyOS 开始</span><div class="sc-commands"><span class="sc-action">仅标定当前屏</span><span class="sc-action sc-primary">查看批量计划</span></div></div>
+    <div data-actions="running" class="sc-footer" hidden><span class="sc-small sc-muted">采集中 · 请保持设备位置</span><span class="sc-action sc-stop">停止批次</span></div>
+    <div data-actions="result" class="sc-footer" hidden><span class="sc-small sc-muted">已保存的标定结果可查看</span><div class="sc-commands"><span class="sc-action">完成并返回</span><span class="sc-action sc-primary">标定剩余屏幕</span></div></div>
+  </div>
+
+  <script>
+    (() => {
+      const root = document.getElementById('screen-calibration-flow');
+      const stage = root.querySelector('#screen-calibration-stage');
+      const buttons = root.querySelectorAll('[data-show]');
+      const panels = root.querySelectorAll('[data-panel]');
+      const actions = root.querySelectorAll('[data-actions]');
+      for (const button of buttons) {
+        button.addEventListener('click', () => {
+          const next = button.dataset.show;
+          stage.dataset.stage = next;
+          for (const option of buttons) option.setAttribute('aria-pressed', String(option === button));
+          for (const panel of panels) panel.hidden = panel.dataset.panel !== next;
+          for (const group of actions) group.hidden = group.dataset.actions !== next;
+        });
+      }
+    })();
+  </script>
+</section>
