@@ -11,7 +11,10 @@ import {
   CalibrationPhoneSession,
   sameLayout,
 } from '@midscene/arm-kit/internal/calibration/phone/session';
-import { recognizeScreenMarkers } from '@midscene/arm-kit/internal/camera/calibration-markers';
+import {
+  recognizeScreenMarkers,
+  screenMarkerLayout,
+} from '@midscene/arm-kit/internal/camera/calibration-markers';
 import { MarkerCalibrationDetector } from '@midscene/arm-kit/internal/camera/screen-marker-detector';
 import { controllerRuntime } from '@midscene/arm-kit/internal/controller-runtime';
 import {
@@ -1152,12 +1155,15 @@ export class ScreenCalibration {
       const groups = [...observations.values()].map(
         ({ layout }) => new Set(layout.markers.map((marker) => marker.code)),
       );
+      const layouts = [...observations.values()].map(({ layout }) =>
+        screenMarkerLayout(layout),
+      );
       const expectedIds = new Set(groups.flatMap((ids) => [...ids]));
       const decoded = [];
       if (groups.length)
         for (const frame of frames) {
           const result = await detector
-            .decodeFrame(frame, expectedIds, groups)
+            .decodeFrame(frame, expectedIds, groups, layouts)
             .catch(() => undefined);
           decoded.push(result);
         }

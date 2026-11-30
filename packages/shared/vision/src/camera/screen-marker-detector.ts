@@ -19,7 +19,7 @@ interface MarkerCalibrationMarker {
   center: ImagePoint;
   side: number;
 }
-interface MarkerCalibrationLayout {
+export interface MarkerCalibrationLayout {
   points: ScreenQuad;
   markers: MarkerCalibrationMarker[];
 }
@@ -41,11 +41,64 @@ interface VisibleMarker {
   detected: DetectedArUcoMarker;
 }
 
+interface RasterImage {
+  width: number;
+  height: number;
+  data: Uint8Array;
+}
+
+interface MarkerMatchScore {
+  id: number;
+  error: number;
+  corners: ImagePoint[];
+}
+
+interface MarkerRecoveryCandidate extends DetectedArUcoMarker {
+  error: number;
+  margin: number;
+}
+
+const MARKER_BLACK_CELLS = 8;
+const MARKER_RECOVERY_OFFSETS = [-0.15, 0, 0.15] as const;
+const MARKER_RECOVERY_SCALES = [0.9, 1, 1.1] as const;
+const MARKER_RECOVERY_MAX_ERROR = 0.2;
+const MARKER_RECOVERY_MIN_MARGIN = 0.035;
+const MARKER_RECOVERY_MIN_TRIANGLE_ALTITUDE_PX = 2;
+const calibrationDictionary = new AR.Dictionary(MARKER_CALIBRATION_DICTIONARY);
+const markerTemplates = new Map<number, Uint8Array>();
+
 function center(corners: readonly ImagePoint[]): ImagePoint {
   return {
     x: corners.reduce((sum, point) => sum + point.x, 0) / corners.length,
     y: corners.reduce((sum, point) => sum + point.y, 0) / corners.length,
   };
+}
+
+function markerTemplate(id: number) {
+  const cached = markerTemplates.get(id);
+  if (cached) return cached;
+  const code = calibrationDictionary.codeList[id];
+  if (!code) return undefined;
+  const innerSize = Math.round(Math.sqrt(code.length));
+  const template = new Uint8Array(MARKER_BLACK_CELLS * MARKER_BLACK_CELLS);
+  for (let row = 0; row < MARKER_BLACK_CELLS; row += 1) {
+    for (let column = 0; column < MARKER_BLACK_CELLS; column += 1) {
+      const border =
+        row === 0 ||
+        column === 0 ||
+        row === MARKER_BLACK_CELLS - 1 ||
+        column === MARKER_BLACK_CELLS - 1;
+      const bit =
+        !border && innerSize > 0
+          ? code[(row - 1) * innerSize + (column - 1)] === '1'
+            ? 1
+            : 0
+          : 0;
+      template[row * MARKER_BLACK_CELLS + column] = bit;
+    }
+  }
+  markerTemplates.set(id, template);
+  return template;
 }
 
 /** Diagonal intersection is the image of a square's centre under perspective. */
@@ -62,6 +115,191 @@ function markerCenter(corners: ImagePoint[]): ImagePoint {
     ),
     { x: 0.5, y: 0.5 },
   );
+}
+
+function grayAt(image: RasterImage, x: number, y: number) {
+  const left = Math.max(0, Math.min(image.width - 1, Math.floor(x)));
+  const top = Math.max(0, Math.min(image.height - 1, Math.floor(y)));
+  const dx = x - left;
+  const dy = y - top;
+  const right = Math.min(image.width - 1, left + 1);
+  const bottom = Math.min(image.height - 1, top + 1);
+  const value = (sampleX: number, sampleY: number) => {
+    const offset = (sampleY * image.width + sampleX) * 4;
+    return (
+      image.data[offset]! * 0.299 +
+      image.data[offset + 1]! * 0.587 +
+      image.data[offset + 2]! * 0.114
+    );
+  };
+  return (
+    value(left, top) * (1 - dx) * (1 - dy) +
+    value(right, top) * dx * (1 - dy) +
+    value(left, bottom) * (1 - dx) * dy +
+    value(right, bottom) * dx * dy
+  );
+}
+
+function sampleMarkerPoint(
+  image: RasterImage,
+  transform: number[],
+  x: number,
+  y: number,
+) {
+  const point = applyHomography(transform, { x, y });
+  if (
+    point.x < 0 ||
+    point.y < 0 ||
+    point.x >= image.width ||
+    point.y >= image.height
+  )
+    return undefined;
+  return grayAt(image, point.x, point.y);
+}
+
+function median(values: readonly number[]) {
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[middle - 1] + sorted[middle]) / 2
+    : sorted[middle];
+}
+
+function averageMarkerPoint(
+  image: RasterImage,
+  transform: number[],
+  x: number,
+  y: number,
+  radius = 0.02,
+) {
+  const values: number[] = [];
+  for (const dx of [-radius, 0, radius]) {
+    for (const dy of [-radius, 0, radius]) {
+      const value = sampleMarkerPoint(image, transform, x + dx, y + dy);
+      if (value !== undefined) values.push(value);
+    }
+  }
+  return values.length
+    ? values.reduce((sum, value) => sum + value, 0) / values.length
+    : undefined;
+}
+
+function averageMarkerCell(
+  image: RasterImage,
+  transform: number[],
+  column: number,
+  row: number,
+) {
+  // The full marker is the 8 × 8 black square plus one white cell of quiet
+  // zone on every side.
+  const cellSize = MARKER_BLACK_SQUARE_RATIO / MARKER_BLACK_CELLS;
+  return averageMarkerPoint(
+    image,
+    transform,
+    (1 - MARKER_BLACK_SQUARE_RATIO) / 2 + (column + 0.5) * cellSize,
+    (1 - MARKER_BLACK_SQUARE_RATIO) / 2 + (row + 0.5) * cellSize,
+  );
+}
+
+function averageQuietZone(image: RasterImage, transform: number[]) {
+  const values: number[] = [];
+  for (let index = 0; index < MARKER_BLACK_CELLS; index += 1) {
+    const offset =
+      (1 - MARKER_BLACK_SQUARE_RATIO) / 2 +
+      ((index + 0.5) * MARKER_BLACK_SQUARE_RATIO) / MARKER_BLACK_CELLS;
+    for (const [x, y] of [
+      [0.05, offset],
+      [0.95, offset],
+      [offset, 0.05],
+      [offset, 0.95],
+    ] as const) {
+      const value = sampleMarkerPoint(image, transform, x, y);
+      if (value !== undefined) values.push(value);
+    }
+  }
+  return values;
+}
+
+function markerMatchScores(
+  image: RasterImage,
+  marker: MarkerCalibrationMarker,
+  transform: number[],
+  offsets: { x: number; y: number },
+  scale: number,
+  ids: readonly number[],
+) {
+  const markerCenterPoint = {
+    x: marker.center.x + marker.side * offsets.x,
+    y: marker.center.y + marker.side * offsets.y,
+  };
+  const full = markerCornersInScreen(markerCenterPoint, marker.side * scale);
+  const projected = full.map((point) => applyHomography(transform, point));
+  if (
+    projected.some(
+      (point) =>
+        point.x <= 0 ||
+        point.y <= 0 ||
+        point.x >= image.width ||
+        point.y >= image.height,
+    )
+  )
+    return undefined;
+  const local = computeHomography(
+    [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ],
+    projected,
+  );
+  const whiteSamples = averageQuietZone(image, local);
+  const blackSamples: number[] = [];
+  for (let index = 0; index < MARKER_BLACK_CELLS; index += 1) {
+    for (const [column, row] of [
+      [index, 0],
+      [index, MARKER_BLACK_CELLS - 1],
+      [0, index],
+      [MARKER_BLACK_CELLS - 1, index],
+    ] as const) {
+      const value = averageMarkerCell(image, local, column, row);
+      if (value !== undefined) blackSamples.push(value);
+    }
+  }
+  if (!whiteSamples.length || !blackSamples.length) return undefined;
+  const white = median(whiteSamples);
+  const black = median(blackSamples);
+  const contrast = white - black;
+  if (contrast < 25) return undefined;
+  const observed = new Float32Array(MARKER_BLACK_CELLS * MARKER_BLACK_CELLS);
+  for (let row = 0; row < MARKER_BLACK_CELLS; row += 1) {
+    for (let column = 0; column < MARKER_BLACK_CELLS; column += 1) {
+      const value = averageMarkerCell(image, local, column, row);
+      if (value === undefined) return undefined;
+      observed[row * MARKER_BLACK_CELLS + column] = Math.max(
+        0,
+        Math.min(1, (value - black) / contrast),
+      );
+    }
+  }
+  const corners = markerCornersInScreen(
+    markerCenterPoint,
+    marker.side * MARKER_BLACK_SQUARE_RATIO * scale,
+  ).map((point) => applyHomography(transform, point));
+  return ids.flatMap((id) => {
+    const template = markerTemplate(id);
+    if (!template) return [];
+    let error = 0;
+    for (let index = 0; index < observed.length; index += 1)
+      error += (observed[index]! - template[index]!) ** 2;
+    return [
+      {
+        id,
+        error: error / observed.length,
+        corners,
+      },
+    ];
+  });
 }
 
 function pointDistanceSquared(left: ImagePoint, right: ImagePoint): number {
@@ -90,6 +328,287 @@ function markerSideFromCorners(corners: readonly ImagePoint[]): number {
     ),
   );
   return sides.reduce((sum, value) => sum + value, 0) / sides.length;
+}
+
+function markerTriplets(markers: readonly VisibleMarker[]): VisibleMarker[][] {
+  const combinations: VisibleMarker[][] = [];
+  for (let first = 0; first < markers.length - 2; first += 1) {
+    for (let second = first + 1; second < markers.length - 1; second += 1) {
+      for (let third = second + 1; third < markers.length; third += 1) {
+        combinations.push([markers[first], markers[second], markers[third]]);
+      }
+    }
+  }
+  return combinations;
+}
+
+function triangleMinimumAltitude(points: readonly ImagePoint[]) {
+  const sides = points.map((point, index) =>
+    Math.hypot(
+      point.x - points[(index + 1) % points.length].x,
+      point.y - points[(index + 1) % points.length].y,
+    ),
+  );
+  const longest = Math.max(...sides);
+  return longest > 0 ? (2 * polygonArea([...points])) / longest : 0;
+}
+
+function affineTransformFromThree(
+  source: readonly ImagePoint[],
+  target: readonly ImagePoint[],
+) {
+  const sourceX = {
+    x: source[1].x - source[0].x,
+    y: source[1].y - source[0].y,
+  };
+  const sourceY = {
+    x: source[2].x - source[0].x,
+    y: source[2].y - source[0].y,
+  };
+  const determinant = sourceX.x * sourceY.y - sourceX.y * sourceY.x;
+  if (Math.abs(determinant) < 1e-6)
+    throw new RobotVisionError(
+      'INVALID_ARGUMENT',
+      'Coincident or collinear marker centres',
+    );
+  const targetX = {
+    x: target[1].x - target[0].x,
+    y: target[1].y - target[0].y,
+  };
+  const targetY = {
+    x: target[2].x - target[0].x,
+    y: target[2].y - target[0].y,
+  };
+  const a = (targetX.x * sourceY.y - targetY.x * sourceX.y) / determinant;
+  const b = (-targetX.x * sourceY.x + targetY.x * sourceX.x) / determinant;
+  const d = (targetX.y * sourceY.y - targetY.y * sourceX.y) / determinant;
+  const e = (-targetX.y * sourceY.x + targetY.y * sourceX.x) / determinant;
+  return [
+    a,
+    b,
+    target[0].x - a * source[0].x - b * source[0].y,
+    d,
+    e,
+    target[0].y - d * source[0].x - e * source[0].y,
+    0,
+    0,
+    1,
+  ];
+}
+
+function markerHomographyFromVisible(
+  markers: readonly VisibleMarker[],
+  initial: number[],
+) {
+  const screenCorners: ImagePoint[] = [];
+  const imageCorners: ImagePoint[] = [];
+  for (const marker of markers) {
+    const source = markerCornersInScreen(
+      marker.layout.center,
+      marker.layout.side * MARKER_BLACK_SQUARE_RATIO,
+    );
+    const projected = source.map((point) => applyHomography(initial, point));
+    let shift = 0;
+    let best = Number.POSITIVE_INFINITY;
+    for (let offset = 0; offset < 4; offset += 1) {
+      const squared = projected.reduce(
+        (sum, point, index) =>
+          sum +
+          pointDistanceSquared(
+            point,
+            marker.detected.corners[(index + offset) % 4],
+          ),
+        0,
+      );
+      if (squared < best) {
+        best = squared;
+        shift = offset;
+      }
+    }
+    screenCorners.push(...source);
+    imageCorners.push(
+      ...source.map((_, index) => marker.detected.corners[(index + shift) % 4]),
+    );
+  }
+  return computeHomography(screenCorners, imageCorners);
+}
+
+function recoverMarkerFromLayout(
+  image: RasterImage,
+  layout: MarkerCalibrationLayout,
+  target: MarkerCalibrationMarker,
+  transform: number[],
+  detected: readonly DetectedArUcoMarker[],
+): MarkerRecoveryCandidate | undefined {
+  const ids = layout.markers.map((marker) => marker.id);
+  let best: MarkerRecoveryCandidate | undefined;
+  for (const offsetX of MARKER_RECOVERY_OFFSETS) {
+    for (const offsetY of MARKER_RECOVERY_OFFSETS) {
+      for (const scale of MARKER_RECOVERY_SCALES) {
+        let scores: MarkerMatchScore[] | undefined;
+        try {
+          scores = markerMatchScores(
+            image,
+            target,
+            transform,
+            { x: offsetX, y: offsetY },
+            scale,
+            ids,
+          )?.sort((left, right) => left.error - right.error);
+        } catch {
+          continue;
+        }
+        if (!scores?.length || scores[0].id !== target.id) continue;
+        const bestScore = scores[0];
+        const second = scores.find((score) => score.id !== target.id);
+        const margin = second
+          ? second.error - bestScore.error
+          : Number.POSITIVE_INFINITY;
+        if (
+          bestScore.error > MARKER_RECOVERY_MAX_ERROR ||
+          margin < MARKER_RECOVERY_MIN_MARGIN
+        )
+          continue;
+        let recoveredCenter: ImagePoint;
+        try {
+          recoveredCenter = markerCenter(bestScore.corners);
+        } catch {
+          continue;
+        }
+        let rejected: boolean;
+        try {
+          rejected = detected.some((marker) => {
+            const existingCenter = markerCenter(marker.corners);
+            const side = markerSideFromCorners(bestScore.corners);
+            return (
+              pointDistanceSquared(recoveredCenter, existingCenter) <
+              (side * 0.35) ** 2
+            );
+          });
+        } catch {
+          continue;
+        }
+        if (rejected) continue;
+        const candidate = {
+          id: target.id,
+          corners: bestScore.corners,
+          error: bestScore.error,
+          margin,
+        };
+        if (
+          !best ||
+          candidate.error < best.error ||
+          (candidate.error === best.error && candidate.margin > best.margin)
+        )
+          best = candidate;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * A stable three-marker fit predicts where an unread marker should be. Search
+ * only that small neighbourhood, then require the expanded pixels to identify
+ * the missing template with a clear lead over every competing code.
+ */
+function recoverMarkersFromLayouts(
+  image: RasterImage,
+  layouts: readonly MarkerCalibrationLayout[],
+  detected: readonly DetectedArUcoMarker[],
+): DetectedArUcoMarker[] {
+  const recovered = new Map<number, MarkerRecoveryCandidate>();
+  for (const layout of layouts) {
+    const detectedById = new Map<number, DetectedArUcoMarker>();
+    for (const marker of detected) {
+      const existing = detectedById.get(marker.id);
+      if (
+        !existing ||
+        markerSideFromCorners(marker.corners) >
+          markerSideFromCorners(existing.corners)
+      )
+        detectedById.set(marker.id, marker);
+    }
+    const visible: VisibleMarker[] = layout.markers.flatMap((layoutMarker) => {
+      const marker = detectedById.get(layoutMarker.id);
+      return marker ? [{ layout: layoutMarker, detected: marker }] : [];
+    });
+    if (visible.length < 3) continue;
+    const initialTransforms: number[][] = [];
+    if (visible.length >= 4) {
+      try {
+        initialTransforms.push(
+          computeHomography(
+            visible.map((marker) => marker.layout.center),
+            visible.map((marker) => markerCenter(marker.detected.corners)),
+          ),
+        );
+      } catch {
+        // A collinear subset can still be predicted from a three-marker fit.
+      }
+    }
+    if (!initialTransforms.length) {
+      for (const triplet of markerTriplets(visible)) {
+        let imageCenters: ImagePoint[];
+        try {
+          imageCenters = triplet.map((marker) =>
+            markerCenter(marker.detected.corners),
+          );
+        } catch {
+          continue;
+        }
+        if (
+          triangleMinimumAltitude(imageCenters) <
+          MARKER_RECOVERY_MIN_TRIANGLE_ALTITUDE_PX
+        )
+          continue;
+        try {
+          initialTransforms.push(
+            affineTransformFromThree(
+              triplet.map((marker) => marker.layout.center),
+              imageCenters,
+            ),
+          );
+        } catch {
+          // Collinear combinations cannot recover an unread marker.
+        }
+      }
+    }
+    const transforms = initialTransforms.flatMap((initial) => {
+      try {
+        return [markerHomographyFromVisible(visible, initial)];
+      } catch {
+        return [initial];
+      }
+    });
+    for (const transform of transforms) {
+      const resolvedIds = new Set([
+        ...detectedById.keys(),
+        ...recovered.keys(),
+      ]);
+      for (const target of layout.markers) {
+        if (resolvedIds.has(target.id)) continue;
+        const candidate = recoverMarkerFromLayout(
+          image,
+          layout,
+          target,
+          transform,
+          [...detected, ...recovered.values()],
+        );
+        if (!candidate) continue;
+        const existing = recovered.get(candidate.id);
+        if (
+          !existing ||
+          candidate.error < existing.error ||
+          (candidate.error === existing.error &&
+            candidate.margin > existing.margin)
+        )
+          recovered.set(candidate.id, candidate);
+        resolvedIds.add(candidate.id);
+      }
+    }
+  }
+  return recovered.size ? [...detected, ...recovered.values()] : [...detected];
 }
 
 function markerResidual(
@@ -196,7 +715,12 @@ export class MarkerCalibrationDetector {
 
   async detectFrame(jpeg: Buffer, layout: MarkerCalibrationLayout) {
     const expectedIds = new Set(layout.markers.map((marker) => marker.id));
-    const decoded = await this.decodeFrame(jpeg, expectedIds);
+    const decoded = await this.decodeFrame(
+      jpeg,
+      expectedIds,
+      [expectedIds],
+      [layout],
+    );
     return this.detectDecodedFrame(decoded, layout);
   }
 
@@ -204,6 +728,7 @@ export class MarkerCalibrationDetector {
     jpeg: Buffer,
     expectedIds: ReadonlySet<number>,
     groups: readonly ReadonlySet<number>[] = [expectedIds],
+    layouts: readonly MarkerCalibrationLayout[] = [],
   ): Promise<DecodedMarkerFrame> {
     const prepare = async (enhanced: boolean) => {
       let pipeline = sharp(jpeg, {
@@ -264,12 +789,28 @@ export class MarkerCalibrationDetector {
     let source = await prepare(false);
     let detected = detectOn(source);
     const baseCount = expectedMarkerCount(detected, expectedIds);
+    let enhancedSource: RasterImage | undefined;
     if (!enough(detected)) {
-      const enhanced = await prepare(true);
-      const enhancedMarkers = detectOn(enhanced);
+      enhancedSource = await prepare(true);
+      const enhancedMarkers = detectOn(enhancedSource);
       detected = merge(detected, enhancedMarkers);
       if (expectedMarkerCount(enhancedMarkers, expectedIds) > baseCount)
-        source = enhanced;
+        source = enhancedSource;
+    }
+    detected = recoverMarkersFromLayouts(source, layouts, detected);
+    if (enhancedSource && source !== enhancedSource) {
+      const enhancedRecovery = recoverMarkersFromLayouts(
+        enhancedSource,
+        layouts,
+        detected,
+      );
+      if (
+        expectedMarkerCount(enhancedRecovery, expectedIds) >
+        expectedMarkerCount(detected, expectedIds)
+      ) {
+        detected = enhancedRecovery;
+        source = enhancedSource;
+      }
     }
     if (!enough(detected)) {
       for (const axis of ['horizontal', 'vertical'] as const) {
@@ -286,6 +827,9 @@ export class MarkerCalibrationDetector {
             axis,
           ),
         );
+        // A mirrored capture only becomes comparable with the page layout
+        // after its corners are mapped back into the source frame.
+        detected = recoverMarkersFromLayouts(source, layouts, detected);
         if (enough(detected)) break;
       }
     }
