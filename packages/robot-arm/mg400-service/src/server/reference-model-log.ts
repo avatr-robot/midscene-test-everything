@@ -1,3 +1,8 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { isRobotArmError } from '@midscene/arm-kit';
+import type { ReferenceObservation } from '@midscene/arm-kit/internal/calibration-server/host';
+import type { ReferenceObservationDebug } from '@midscene/robotics-shared/assisted-contracts';
 import { getDebug } from '@midscene/shared/logger';
 import type { VisionTrace } from './viewpoint-classifier.js';
 
@@ -28,4 +33,78 @@ export function logReferenceModelTrace(scope: string, trace: VisionTrace) {
   // Keep the terminal echo the service had before the line also hit the file.
   if (trace.error) console.warn(line);
   else console.info(line);
+}
+
+/** Keep the source frames and result together without delaying robot motion. */
+export async function logReferenceObservation<
+  T extends { debug: ReferenceObservationDebug; detailFrame?: Buffer },
+>(
+  scope: { auditFile?: string; attemptId: string; screenId: string },
+  observation: ReferenceObservation,
+  inspection: Promise<T>,
+): Promise<T> {
+  const { auditFile, attemptId, screenId } = scope;
+  const { overhead, side, clearanceCheck, landingCheck } = observation;
+  if (
+    !auditFile ||
+    !side ||
+    (!clearanceCheck && !landingCheck) ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(attemptId)
+  )
+    return inspection;
+
+  const capturedAt = overhead.capturedAt;
+  const category = landingCheck ? 'reference-landing' : 'reference-clearance';
+  const save = async (
+    reading: unknown,
+    detailFrame?: Buffer,
+    error?: string,
+  ) => {
+    try {
+      const directory = join(dirname(auditFile), category, attemptId);
+      const files = {
+        overhead: `${capturedAt}-overhead.jpg`,
+        side: `${capturedAt}-side.jpg`,
+        detail: detailFrame ? `${capturedAt}-detail.jpg` : undefined,
+      };
+      await mkdir(directory, { recursive: true });
+      await Promise.all([
+        writeFile(join(directory, files.overhead), overhead.jpeg),
+        writeFile(join(directory, files.side), side.jpeg),
+        ...(detailFrame && files.detail
+          ? [writeFile(join(directory, files.detail), detailFrame)]
+          : []),
+      ]);
+      await writeFile(
+        join(directory, `${capturedAt}.json`),
+        JSON.stringify({
+          attemptId,
+          screenId,
+          capturedAt,
+          sideCapturedAt: side.capturedAt,
+          clearanceCheck,
+          landingCheck,
+          files,
+          reading,
+          error,
+        }),
+      );
+    } catch (error) {
+      writeTrace(
+        `[${category}] attempt=${attemptId} capturedAt=${capturedAt} could not save observation: ${String(error)}`,
+      );
+    }
+  };
+  try {
+    const outcome = await inspection;
+    void save(outcome.debug, outcome.detailFrame);
+    return outcome;
+  } catch (error) {
+    void save(
+      isRobotArmError(error) ? error.details?.referenceObservation : undefined,
+      undefined,
+      String(error),
+    );
+    throw error;
+  }
 }

@@ -2,9 +2,15 @@ import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  computeHomography,
+  destinationCorners,
+  quadToArray,
+} from '@midscene/robotics-shared/camera/vision-geometry';
+import {
   type AssistedCalibrationInput,
   CALIBRATION_PHONE_POLICY,
   type CalibrationPageUpdate,
+  type ReferenceLandingMarker,
 } from '../assisted-contracts.js';
 import { screenPoseMm } from '../calibration/geometry.js';
 import { project } from '../calibration/phone/geometry.js';
@@ -17,10 +23,14 @@ import { pageOrderedQuad } from '../calibration/screen-position.js';
 import {
   type CalibrationReferenceSource,
   CalibrationWorkflow,
+  type ReferenceClearanceCheck,
   type ReferenceInspection,
+  type ReferenceLandingCheck,
+  type ReferencePositioningOptions,
 } from '../calibration/workflow.js';
 import {
   MARKER_CAPTURE_ATTEMPTS,
+  calibrationMarkerBlackCorners,
   captureScreenMarkers,
   recognizeScreenMarkers,
 } from '../camera/calibration-markers.js';
@@ -73,7 +83,7 @@ export interface CalibrationHostOptions {
   onImagingPattern?: (request?: string) => Promise<void>;
 }
 
-interface ReferenceObservation {
+export interface ReferenceObservation {
   overhead: CameraFrame;
   /** Absent for a tip-only observation: only the overhead camera is read. */
   side?: CameraFrame;
@@ -81,6 +91,10 @@ interface ReferenceObservation {
   centered: boolean;
   trackOverheadTip: boolean;
   tipOnly: boolean;
+  clearanceCheck?: ReferenceClearanceCheck;
+  landingCheck?: ReferenceLandingCheck & {
+    markers: readonly ReferenceLandingMarker[];
+  };
   signal: AbortSignal;
 }
 
@@ -171,7 +185,7 @@ export class CalibrationHost {
     ) => Promise<Omit<ReferenceInspection, 'check'>>,
     signal: AbortSignal,
     batchSource?: () => CalibrationReferenceSource | undefined,
-    options: { bootstrap?: boolean } = {},
+    options: ReferencePositioningOptions = {},
   ) {
     const source =
       batchSource ??
@@ -200,7 +214,7 @@ export class CalibrationHost {
       signal,
       source,
       Boolean(batchSource),
-      options.bootstrap === true,
+      options,
     );
   }
   /**
@@ -242,7 +256,7 @@ export class CalibrationHost {
       signal,
       source,
       false,
-      true,
+      { bootstrap: true },
     );
   }
   private runReferencePositioning(
@@ -254,7 +268,7 @@ export class CalibrationHost {
     signal: AbortSignal,
     source: () => CalibrationReferenceSource | undefined,
     batch: boolean,
-    bootstrap: boolean,
+    options: ReferencePositioningOptions,
   ) {
     const overheadCamera = this.options.camera;
     if (sideCamera.camera.id === overheadCamera.camera.id)
@@ -281,7 +295,15 @@ export class CalibrationHost {
     return this.service.locateReference(
       id,
       source,
-      async (mapping, centered, observationSignal, tipOnly = false) => {
+      async (
+        mapping,
+        centered,
+        observationSignal,
+        overheadOnly,
+        clearanceCheck,
+        landingCheck,
+      ) => {
+        const tipOnly = overheadOnly ?? false;
         const captureStarted = performance.now();
         const startedAt = Date.now();
         const [overhead, side] = await Promise.all([
@@ -299,12 +321,17 @@ export class CalibrationHost {
           (side &&
             Math.abs(overhead.capturedAt - side.capturedAt) >
               REFERENCE_FRAME_MAX_SKEW_MS)
-        )
+        ) {
+          if (landingCheck) checkCameras();
           throw new RobotArmError(
             'VISION_UNAVAILABLE',
             'The two cameras did not produce matching fresh frames.',
             409,
+            landingCheck
+              ? { referenceLandingFrame: 'unsynchronized' }
+              : undefined,
           );
+        }
         const correction = overheadCamera.getCorrection();
         const saved = source();
         if (!correction || !saved)
@@ -313,30 +340,77 @@ export class CalibrationHost {
             'Check camera mapping before starting calibration',
             409,
           );
-        const { webToImage } = await overheadCamera.detectMarkersInSource(
-          mapping.vision,
-          mapping.layout,
-          overhead.jpeg,
-        );
+        const markerReading = await overheadCamera
+          .detectMarkersInSource(mapping.vision, mapping.layout, overhead.jpeg)
+          .catch((error: unknown) => {
+            if (
+              landingCheck &&
+              error instanceof RobotVisionError &&
+              error.code === 'NO_SCREEN_DETECTED'
+            )
+              return undefined;
+            throw error;
+          });
         const trackOverheadTip = 'outline' in saved;
         const scaleX =
           (trackOverheadTip ? 1 : saved.widthMm) / (mapping.vision.width - 1);
         const scaleY =
           (trackOverheadTip ? 1 : saved.heightMm) / (mapping.vision.height - 1);
         const driftLimit = trackOverheadTip ? 0.025 : REFERENCE_SCREEN_DRIFT_MM;
-        for (const marker of mapping.layout.markers) {
-          const expected = project(mapping.webToImage, marker);
-          const observed = project(webToImage, marker);
-          const drift = Math.hypot(
-            (expected.x - observed.x) * scaleX,
-            (expected.y - observed.y) * scaleY,
-          );
-          if (!Number.isFinite(drift) || drift > driftLimit)
-            throw new RobotArmError(
-              'CALIBRATION_MISMATCH',
-              'The selected phone no longer matches its saved overhead mapping.',
-              409,
+        if (markerReading) {
+          for (const marker of mapping.layout.markers) {
+            const expected = project(mapping.webToImage, marker);
+            const observed = project(markerReading.webToImage, marker);
+            const drift = Math.hypot(
+              (expected.x - observed.x) * scaleX,
+              (expected.y - observed.y) * scaleY,
             );
+            if (!Number.isFinite(drift) || drift > driftLimit)
+              throw new RobotArmError(
+                'CALIBRATION_MISMATCH',
+                'The selected phone no longer matches its saved overhead mapping.',
+                409,
+              );
+          }
+        }
+        const landingObservation: ReferenceObservation['landingCheck'] =
+          landingCheck && { ...landingCheck, markers: [] };
+        if (landingObservation && markerReading) {
+          // Marker detection returns page coordinates mapped into the corrected
+          // view. Move the verified points back to the raw frame the model sees.
+          const toSource = computeHomography(
+            destinationCorners(
+              mapping.vision.width,
+              mapping.vision.height,
+              correction.rotation,
+            ),
+            quadToArray(correction.points),
+          );
+          const observed = new Set(
+            markerReading.accuracy.points.map(({ code }) => code),
+          );
+          const normalizePage = ({ x, y }: { x: number; y: number }) => ({
+            x: (1000 * x) / mapping.layout.width,
+            y: (1000 * y) / mapping.layout.height,
+          });
+          landingObservation.markers = mapping.layout.markers
+            .filter(({ code }) => observed.has(code))
+            .map((marker) => {
+              const image = project(
+                toSource,
+                project(markerReading.webToImage, marker),
+              );
+              return {
+                id: marker.code,
+                page: normalizePage(marker),
+                pageCorners:
+                  calibrationMarkerBlackCorners(marker).map(normalizePage),
+                overhead: {
+                  x: (1000 * image.x) / correction.sourceWidth,
+                  y: (1000 * image.y) / correction.sourceHeight,
+                },
+              };
+            });
         }
         observationSignal.throwIfAborted();
         const captureMs = performance.now() - captureStarted;
@@ -348,6 +422,8 @@ export class CalibrationHost {
           centered,
           trackOverheadTip,
           tipOnly,
+          clearanceCheck,
+          landingCheck: landingObservation,
           signal: observationSignal,
         });
         const verifyMs = performance.now() - verifyStarted;
@@ -364,13 +440,13 @@ export class CalibrationHost {
         checkObservation();
         return {
           ...observed,
-          timing: { captureMs, verifyMs },
+          timing: { captureMs, capturedAt: overhead.capturedAt, verifyMs },
           check: checkObservation,
         };
       },
       signal,
       batch,
-      { bootstrap },
+      options,
     );
   }
   private reference?: {

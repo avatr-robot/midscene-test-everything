@@ -15,6 +15,12 @@ import type {
   CalibrationPageReply,
   CalibrationPageUpdate,
   CalibrationPhoneStatus,
+  CalibrationReferencePhase,
+  ReferenceLandingAxisConstraint,
+  ReferenceLandingDebug,
+  ReferenceLandingPrediction,
+  ReferenceLandingView,
+  ReferenceTravelClearance,
   WebCalibrationMapping,
   WebPoint,
   WebVerificationResult,
@@ -94,9 +100,8 @@ const SAMPLING_RECOVERY_MS = 15_000;
 const REFERENCE_POSITION_TOLERANCE_MM = 0.5;
 const REFERENCE_ORIENTATION_TOLERANCE_RAD = (0.5 * Math.PI) / 180;
 /**
- * First-screen bootstrap asks the eye-level model whether the tip is already
- * above the screens. It lifts in small steps only when the model says no, so
- * the fixed 40 mm lift is gone.
+ * First-screen bootstrap lifts in small steps only when the eye-level model
+ * can see that the tip is too low for sideways travel.
  */
 const BOOTSTRAP_LIFT_STEP_MM = 10;
 const BOOTSTRAP_MAX_LIFT_MM = 60;
@@ -161,17 +166,40 @@ export type CalibrationReferenceSource = {
 export interface ReferenceObservationTiming {
   /** Both fresh frames, the marker check and the drift comparison. */
   captureMs: number;
+  /** Overhead frame timestamp, also used to identify the saved camera pair. */
+  capturedAt?: number;
   /** The eye-level verification callback, which owns the model request. */
   verifyMs: number;
+}
+
+export interface ReferenceClearanceCheck {
+  detail: boolean;
+  sideTip?: WebPoint;
+  tipZMm?: number;
+}
+
+export interface ReferenceLandingCheck {
+  detail: boolean;
+  confirmHover: boolean;
+  prediction?: ReferenceLandingPrediction;
+  focus?: Partial<
+    Record<ReferenceLandingAxisConstraint['view'], ReferenceLandingView>
+  >;
 }
 
 export interface ReferenceInspection {
   check(): void;
   overheadTip?: WebPoint;
   hovering?: boolean;
-  /** The eye-level view sees the tip clear above every screen. */
-  aboveScreens?: boolean;
+  travelClearance?: ReferenceTravelClearance;
+  sideTip?: WebPoint;
+  landing?: ReferenceLandingDebug;
   timing?: ReferenceObservationTiming;
+}
+
+export interface ReferencePositioningOptions {
+  bootstrap?: boolean;
+  onPhase?: (phase: CalibrationReferencePhase) => void;
 }
 
 /** Coordinates an explicit calibration task; setup and phone requests have independent lifetimes. */
@@ -3055,9 +3083,12 @@ export class CalibrationWorkflow {
           ]),
         ),
         servo: {
+          errorSpace: bootstrap ? 'page' : 'overhead-image',
           steps: reading.steps.length,
           probeSteps: servo('probe-x').length + servo('probe-y').length,
           servoSteps: servo('servo').length,
+          landingProbeSteps: servo('landing-probe').length,
+          centerCorrectionSteps: servo('center-correction').length,
           moveMs: sum(reading.steps, 'moveMs'),
           observeMs: sum(reading.steps, 'observeMs'),
         },
@@ -3067,6 +3098,8 @@ export class CalibrationWorkflow {
           moveMs: step.moveMs,
           observeMs: step.observeMs,
           error: step.error,
+          rangeError: step.rangeError,
+          evidence: step.evidence,
         })),
       })}`,
     );
@@ -3406,11 +3439,14 @@ export class CalibrationWorkflow {
       signal: AbortSignal,
       /** Only the overhead tip is needed; the eye-level view is skipped. */
       tipOnly?: boolean,
+      clearanceCheck?: ReferenceClearanceCheck,
+      landingCheck?: ReferenceLandingCheck,
     ) => Promise<ReferenceInspection>,
     signal: AbortSignal,
     batch = false,
-    options: { bootstrap?: boolean } = {},
+    options: ReferencePositioningOptions = {},
   ) {
+    const { onPhase } = options;
     const bootstrap = options.bootstrap === true;
     const s = this.require(id);
     if (
@@ -3430,7 +3466,7 @@ export class CalibrationWorkflow {
     const input = this.input!;
     const store = this.runtime.profileStore;
     const tool = store.getTool(input.toolProfileId);
-    const teaching = store.installationTeaching(input);
+    const teaching = bootstrap ? undefined : store.installationTeaching(input);
     const saved = source();
     if (
       !saved ||
@@ -3568,7 +3604,12 @@ export class CalibrationWorkflow {
               409,
             );
         };
-        const inspect = async (centered: boolean, tipOnly = false) => {
+        const inspect = async (
+          centered: boolean,
+          tipOnly = false,
+          clearanceCheck?: ReferenceClearanceCheck,
+          landingCheck?: ReferenceLandingCheck,
+        ) => {
           assertMarkers();
           const started = performance.now();
           const inspection = await observe(
@@ -3576,6 +3617,8 @@ export class CalibrationWorkflow {
             centered,
             observationSignal,
             tipOnly,
+            clearanceCheck,
+            landingCheck,
           );
           timeReference('observe', performance.now() - started);
           if (inspection.timing) {
@@ -3654,9 +3697,6 @@ export class CalibrationWorkflow {
             maximumPositionErrorMm: REFERENCE_POSITION_TOLERANCE_MM,
           });
         let searchStart = start;
-        let bootstrapView: ReferenceInspection | undefined;
-        /** The last full reading already showed the tip hovering. */
-        let bootstrapHover = false;
         if (bootstrap) {
           /*
            * The first command after the phone page settles can be swallowed by
@@ -3752,20 +3792,44 @@ export class CalibrationWorkflow {
           searchStart = await this.runtime.assertCalibrationMotionReady(
             input.toolProfileId,
           );
-          /*
-           * The eye-level model decides whether the tip is already clear of
-           * every screen. Only lift when it says no, in small steps, and stop
-           * as soon as it confirms. This replaces the fixed 40 mm lift.
-           */
           const liftMotion = {
             actionSpeed: { kind: 'ratio' as const, value: 0.2 },
             actionAcceleration: { kind: 'ratio' as const, value: 0.2 },
           };
           let liftedMm = 0;
+          let clearanceCheck: ReferenceClearanceCheck = { detail: false };
           for (;;) {
-            const view = await inspect(false);
-            bootstrapView = view;
-            if (view.aboveScreens === true) break;
+            onPhase?.(
+              clearanceCheck.detail ? 'rechecking-height' : 'checking-height',
+            );
+            const tipZMm = contactPoint(searchStart, tool.offsetMm).z;
+            const view = await inspect(false, false, {
+              ...clearanceCheck,
+              tipZMm,
+            });
+            const travelClearance = view.travelClearance ?? 'unknown';
+            debug(
+              `Reference travel clearance ${JSON.stringify({
+                attemptId: s.id,
+                capturedAt: view.timing?.capturedAt,
+                tipZMm,
+                liftedMm,
+                detail: clearanceCheck.detail,
+                travelClearance,
+              })}`,
+            );
+            if (travelClearance === 'clear') break;
+            if (travelClearance !== 'too-low') {
+              if (clearanceCheck.detail)
+                throw new RobotArmError(
+                  'VISION_UNAVAILABLE',
+                  'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.',
+                  409,
+                  { travelClearance: 'unknown' },
+                );
+              clearanceCheck = { detail: true, sideTip: view.sideTip };
+              continue;
+            }
             if (liftedMm >= BOOTSTRAP_MAX_LIFT_MM)
               throw new RobotArmError(
                 'VISION_UNAVAILABLE',
@@ -3791,6 +3855,7 @@ export class CalibrationWorkflow {
             };
             assertMarkers();
             await host.preflight([lifted], options);
+            onPhase?.('lifting');
             const actual = await move(lifted, {
               ...options,
               referenceTravel: {
@@ -3807,14 +3872,105 @@ export class CalibrationWorkflow {
               );
             searchStart = actual;
             liftedMm += BOOTSTRAP_LIFT_STEP_MM;
+            clearanceCheck = { detail: false };
           }
         }
         let expected = target;
         if ('outline' in saved) {
           expected = await findVisualReference({
             start: searchStart,
-            outline: saved.outline,
-            initialTip: bootstrapView?.overheadTip,
+            ...(bootstrap
+              ? {
+                  observeLanding: async (check: ReferenceLandingCheck) => {
+                    const { detail, confirmHover } = check;
+                    onPhase?.(
+                      detail
+                        ? 'rechecking-landing'
+                        : confirmHover
+                          ? 'checking-hover'
+                          : 'locating-landing',
+                    );
+                    const view = await inspect(
+                      confirmHover,
+                      false,
+                      undefined,
+                      check,
+                    ).catch((error: unknown) => {
+                      if (
+                        isRobotArmError(error) &&
+                        error.code === 'VISION_UNAVAILABLE' &&
+                        error.details?.referenceLandingFrame ===
+                          'unsynchronized'
+                      )
+                        return undefined;
+                      throw error;
+                    });
+                    if (!view) return undefined;
+                    const landing = view.landing;
+                    const point = landing?.point;
+                    const capturedAt = view.timing?.capturedAt;
+                    if (
+                      capturedAt === undefined ||
+                      !Number.isFinite(capturedAt)
+                    )
+                      return undefined;
+                    const reason = landing?.diagnostics?.rejectedBy;
+                    return {
+                      tip:
+                        point &&
+                        !landing?.issue &&
+                        Number.isFinite(point.x) &&
+                        Number.isFinite(point.y)
+                          ? point
+                          : undefined,
+                      capturedAt,
+                      hovering: view.hovering === true,
+                      mappingEpoch: landing?.mappingEpoch,
+                      predictionRadius: landing?.predictionRadius,
+                      measurementRadius: landing?.measurementRadius,
+                      axes: landing?.axes,
+                      recoveryClear: landing?.recoveryClear,
+                      images: {
+                        overhead: landing?.overhead,
+                        side: landing?.side,
+                      },
+                      retryNearby:
+                        landing?.issue === 'unstable-intersection' &&
+                        (reason === 'intersection-angle' ||
+                          reason === 'axis-perturbation' ||
+                          reason === 'overhead-marker-perturbation' ||
+                          reason === 'side-marker-perturbation'),
+                    };
+                  },
+                }
+              : {
+                  outline: saved.outline,
+                  observe: async () => {
+                    onPhase?.('checking-hover');
+                    const view = await inspect(false);
+                    if (!view.overheadTip)
+                      throw new RobotArmError(
+                        'VISION_UNAVAILABLE',
+                        'The model could not locate the stylus tip in the overhead image.',
+                        409,
+                      );
+                    return {
+                      tip: view.overheadTip,
+                      hovering: view.hovering === true,
+                    };
+                  },
+                  observeTip: async () => {
+                    onPhase?.('locating-tip');
+                    const view = await inspect(false, true);
+                    if (!view.overheadTip)
+                      throw new RobotArmError(
+                        'VISION_UNAVAILABLE',
+                        'The model could not locate the stylus tip in the overhead image.',
+                        409,
+                      );
+                    return { tip: view.overheadTip, hovering: false };
+                  },
+                }),
             onStep: (step) => referenceSteps.push(step),
             canMove: (pose) =>
               (!workspace || within(pose.positionMm, workspace)) &&
@@ -3824,34 +3980,6 @@ export class CalibrationWorkflow {
                   teaching!,
                   minimumReferenceZ,
                 )),
-            observe: async () => {
-              const view = await inspect(false);
-              if (!view.overheadTip)
-                throw new RobotArmError(
-                  'VISION_UNAVAILABLE',
-                  'The model could not locate the stylus tip in the overhead image.',
-                  409,
-                );
-              bootstrapHover = view.hovering === true;
-              return {
-                tip: view.overheadTip,
-                hovering: view.hovering === true,
-              };
-            },
-            /*
-             * Travel steps only need the tip, so they skip the eye-level frame
-             * and its checks. `observe` still decides that the tip is hovering.
-             */
-            observeTip: async () => {
-              const view = await inspect(false, true);
-              if (!view.overheadTip)
-                throw new RobotArmError(
-                  'VISION_UNAVAILABLE',
-                  'The model could not locate the stylus tip in the overhead image.',
-                  409,
-                );
-              return { tip: view.overheadTip, hovering: false };
-            },
             move: async (pose, from) => {
               const options = {
                 speed: motion.actionSpeed,
@@ -3865,6 +3993,8 @@ export class CalibrationWorkflow {
                   409,
                 );
               await host.preflight([pose], options);
+              onPhase?.('moving');
+              const started = performance.now();
               const actual = await move(pose, options);
               if (!actual)
                 throw new RobotArmError(
@@ -3872,10 +4002,12 @@ export class CalibrationWorkflow {
                   'The robot did not settle at the screen reference.',
                   409,
                 );
+              timeReference('horizontalMove', performance.now() - started);
               return actual;
             },
           });
         } else if (target && center) {
+          onPhase?.(alreadyCentered ? 'checking-hover' : 'checking-height');
           await inspect(alreadyCentered);
           if (!alreadyCentered)
             await moveToTaughtPosition(
@@ -3892,12 +4024,14 @@ export class CalibrationWorkflow {
                   return current;
                 },
                 move: async (pose, options) => {
+                  onPhase?.('moving');
                   const actual = await move(pose, options);
                   const tip = contactPoint(pose, tool.offsetMm);
-                  await inspect(
+                  const centered =
                     Math.hypot(tip.x - center.x, tip.y - center.y) <=
-                      REFERENCE_POSITION_TOLERANCE_MM,
-                  );
+                    REFERENCE_POSITION_TOLERANCE_MM;
+                  onPhase?.(centered ? 'checking-hover' : 'checking-height');
+                  await inspect(centered);
                   return actual;
                 },
               },
@@ -3908,6 +4042,7 @@ export class CalibrationWorkflow {
               travelHeight,
             );
         }
+        onPhase?.('verifying-position');
         const actual = await this.runtime.assertCalibrationMotionReady(
           input.toolProfileId,
         );
@@ -3932,11 +4067,6 @@ export class CalibrationWorkflow {
             'The robot did not settle at the screen reference.',
             409,
           );
-        if (bootstrap && !bootstrapHover) {
-          // The servo's last reading already confirmed the eye-level gap; only
-          // pay for a separate check when the search did not end on one.
-          await inspect(true);
-        }
         return actual;
       });
       signal.addEventListener('abort', cancel, { once: true });
@@ -3971,7 +4101,10 @@ export class CalibrationWorkflow {
     }
     return this.status()!;
   }
-  setBatchReference(pose: CartesianPose) {
+  setBatchReference(
+    pose: CartesianPose,
+    options: { bootstrap?: boolean } = {},
+  ) {
     const state = this.require();
     if (state.stage !== 'ready' || this.capture)
       throw new RobotArmError(
@@ -3981,6 +4114,10 @@ export class CalibrationWorkflow {
       );
     assertPose(pose);
     state.referencePosition = structuredClone(pose);
+    if (options.bootstrap && this.batchAttempt === state.id) {
+      state.bootstrap = true;
+      this.fixedFirstProbe = true;
+    }
     this.changed();
   }
   private batchTravelTipZMm?: number;

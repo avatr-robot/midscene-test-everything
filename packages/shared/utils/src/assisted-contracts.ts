@@ -682,8 +682,106 @@ export type CalibrationBatchSamplingMode = Extract<
   'standard' | 'slide'
 >;
 
+export type ReferenceTravelClearance = 'clear' | 'too-low' | 'unknown';
+
+export interface ReferenceLandingMarker {
+  id: number;
+  /** Marker center in the target page, normalized to 0–1000. */
+  page: WebPoint;
+  /** The black marker square in decoder corner order, in page coordinates. */
+  pageCorners?: readonly WebPoint[];
+  /** Marker center in the original overhead frame, normalized to 0–1000. */
+  overhead: WebPoint;
+}
+
+/** Overlay coordinates in the original camera frame, normalized to 0–1000. */
+export interface ReferenceLandingView {
+  tip?: WebPoint;
+  shaft?: WebPoint;
+  center?: WebPoint;
+  landing?: WebPoint;
+}
+
+export interface ReferenceLandingAxisDebug {
+  source: 'model' | 'pixels';
+  /** Transverse uncertainty in the normalized source image. */
+  noise: number;
+  modelTip: WebPoint;
+  modelShaft: WebPoint;
+  samples?: number;
+  residualPx?: number;
+}
+
+export const REFERENCE_LANDING_CENTER_RADIUS = 75;
+
+/** A page-space range estimated from verified observations in this search. */
+export interface ReferenceLandingPrediction {
+  point: WebPoint;
+  radius: number;
+  mappingEpoch: number;
+}
+
+/** A normalized screen-plane line measured by one camera. */
+export interface ReferenceLandingAxisConstraint {
+  view: 'overhead' | 'side';
+  normal: WebPoint;
+  offset: number;
+  noise: number;
+}
+
+export interface ReferenceLandingDebug {
+  /** Where the downstroke intersects the target page plane. It may be outside the page. */
+  point?: WebPoint;
+  /** Identity of the live screen mapping shared by observations in this search. */
+  mappingEpoch?: number;
+  /** Present when the current images confirmed a range estimated from motion. */
+  predictionRadius?: number;
+  /** Page-space measurement radius for a directly observed intersection. */
+  measurementRadius?: number;
+  axes?: ReferenceLandingAxisConstraint[];
+  recoveryClear?: boolean;
+  issue?:
+    | 'missing-markers'
+    | 'missing-axis'
+    | 'unclear-view'
+    | 'unstable-intersection';
+  overhead?: ReferenceLandingView;
+  side?: ReferenceLandingView;
+  diagnostics?: {
+    overheadMarkerIds: number[];
+    sideMarkerIds: number[];
+    sideCropMarkerIds?: number[];
+    pairedMarkerIds?: number[];
+    sideProjection?: 'marker-centers' | 'marker-corners';
+    reusedScreenMapping?: boolean;
+    overheadAxis?: ReferenceLandingAxisDebug;
+    sideAxis?: ReferenceLandingAxisDebug;
+    angleDeg?: number;
+    /** Intersection before the stability checks, in normalized page coordinates. */
+    candidate?: WebPoint;
+    /** Page-space shift. Null means a perturbed pair no longer intersects reliably. */
+    axisShift?: {
+      overhead: number | null;
+      side: number | null;
+      joint: number | null;
+    };
+    axisShiftLimit?: number;
+    /** Largest page-space shift under a side marker perturbation, or null if unbounded. */
+    sideMarkerShift?: { id: number; shift: number | null };
+    rejectedBy?:
+      | 'axis-mapping'
+      | 'intersection-angle'
+      | 'outside-supported-area'
+      | 'behind-tip'
+      | 'axis-perturbation'
+      | 'overhead-marker-perturbation'
+      | 'side-marker-perturbation'
+      | 'geometry-error';
+  };
+}
+
 /**
- * Latest eye-level model reading during the batch reference search. The booleans
+ * A model reading during the reference search. The eye-level booleans
  * mirror the model prompt so the operator can see what it saw and decided.
  */
 export interface ReferenceObservationDebug {
@@ -698,11 +796,40 @@ export interface ReferenceObservationDebug {
   visibleGapAboveTarget?: boolean;
   /** The tip is clearly above every phone screen and can travel sideways. */
   aboveScreens?: boolean;
+  travelClearance?: ReferenceTravelClearance;
+  /** Model-reported stylus tip in the full eye-level frame, 0–1000 coordinates. */
+  sideTip?: WebPoint;
   confidence?: number;
   /** Model-reported stylus tip in the overhead frame, 0–1000 image coordinates. */
   overheadTip?: { x: number; y: number };
+  landing?: ReferenceLandingDebug;
   /** Technical reason when the call or the response could not be used. */
   error?: string;
+}
+
+export type CalibrationReferencePhase =
+  | 'preparing'
+  | 'checking-height'
+  | 'rechecking-height'
+  | 'lifting'
+  | 'moving'
+  | 'locating-tip'
+  | 'locating-landing'
+  | 'rechecking-landing'
+  | 'checking-hover'
+  | 'verifying-position'
+  | 'ready'
+  | 'manual-placement'
+  | 'failed';
+
+export interface CalibrationReferenceGuidance {
+  screenId: string;
+  phase: CalibrationReferencePhase;
+  observation?: ReferenceObservationDebug;
+  /** Latest overhead tip check. Null means the model returned no usable point. */
+  overheadTip?: WebPoint | null;
+  /** Retained while subsequent moves use overhead-only observations. */
+  eyeLevel?: ReferenceObservationDebug;
 }
 
 export interface CalibrationBatchState {
@@ -731,8 +858,10 @@ export interface CalibrationBatchState {
     visibility?: import('./contracts.js').ScreenVisibilityEvidence;
     error?: string;
   };
-  /** Latest eye-level model reading while the batch locates a screen reference. */
+  /** Latest model reading while the batch locates a screen reference. */
   referenceDebug?: ReferenceObservationDebug;
+  /** Live status for the current screen's reference positioning. */
+  referenceGuidance?: CalibrationReferenceGuidance;
   sharedSafePosition?: CartesianPose;
   sharedSafePositionVerified?: boolean;
   sharedVisibility?: import('./contracts.js').ScreenVisibilityEvidence;

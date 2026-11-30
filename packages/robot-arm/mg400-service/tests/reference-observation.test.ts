@@ -1,4 +1,5 @@
 import { expect, it } from '@rstest/core';
+import { readReferenceLanding } from '../src/server/reference-landing';
 import { verifyReferenceObservation } from '../src/server/reference-observation';
 
 const model = {
@@ -77,6 +78,95 @@ it('reports an off-screen tip that still needs lifting instead of rejecting it',
   expect(result.aboveScreens).toBe(false);
   expect(result.debug.aboveScreens).toBe(false);
 });
+
+it('uses both stylus axes to find the landing even when the overhead tip appears centered', () => {
+  const markers = [
+    { x: 100, y: 100 },
+    { x: 900, y: 100 },
+    { x: 900, y: 900 },
+    { x: 100, y: 900 },
+  ].map((page, id) => ({
+    id,
+    page,
+    pageCorners: [
+      [-25, -25],
+      [25, -25],
+      [25, 25],
+      [-25, 25],
+    ].map(([dx, dy]) => ({ x: page.x + dx, y: page.y + dy })),
+    overhead: { x: 100 + page.x * 0.5, y: 100 + page.y * 0.5 },
+  }));
+  const sideImage = ({ x, y }: { x: number; y: number }) => ({
+    x: 50 + x * 0.6,
+    y: 180 + y * 0.45,
+  });
+  const sideMarkers = {
+    points: new Map(markers.map(({ id, page }) => [id, sideImage(page)])),
+    corners: new Map(
+      markers.map(({ id, pageCorners }) => [id, pageCorners.map(sideImage)]),
+    ),
+    ambiguous: new Set<number>(),
+  };
+  const check = { detail: false, confirmHover: false, markers };
+  const evidence = {
+    ...reading,
+    overheadTip: { x: 350, y: 350 },
+    overheadShaft: { x: 200, y: 350 },
+    sideTip: { x: 410, y: 370 },
+    sideShaft: { x: 410, y: 200 },
+  };
+  const landing = readReferenceLanding(check, evidence, sideMarkers);
+  expect(landing.point?.x).toBeCloseTo(600);
+  expect(landing.point?.y).toBeCloseTo(500);
+  expect(landing.overhead?.landing?.x).toBeCloseTo(400);
+  expect(landing.diagnostics?.sideProjection).toBe('marker-corners');
+
+  const parallel = readReferenceLanding(
+    check,
+    {
+      ...evidence,
+      sideTip: { x: 300, y: 400 },
+      sideShaft: { x: 150, y: 400 },
+    },
+    sideMarkers,
+  );
+  expect(parallel.issue).toBe('unstable-intersection');
+  expect(parallel.point).toBeUndefined();
+});
+
+it.each([
+  ['clear', {}, 'clear'],
+  ['too-low', {}, 'too-low'],
+  ['unknown', {}, 'unknown'],
+  [undefined, { aboveScreens: false }, 'unknown'],
+  ['too-low', { tipVisible: false }, 'unknown'],
+  ['too-low', { confidence: 0.4 }, 'unknown'],
+  ['clear', { sideTip: null }, 'unknown'],
+] as const)(
+  'checks travel clearance independently of hovering and the overhead tip (%s, %j)',
+  async (travelClearance, evidence, expected) => {
+    const result = await verifyReferenceObservation(
+      { ...observation, clearanceCheck: { detail: false } },
+      model,
+      undefined,
+      reply(
+        JSON.stringify({
+          targetVisible: true,
+          tipVisible: true,
+          viewClear: true,
+          sideTip: { x: 120, y: 380 },
+          confidence: 0.91,
+          travelClearance,
+          ...evidence,
+        }),
+      ),
+    );
+
+    expect(result.travelClearance).toBe(expected);
+    expect(result.hovering).toBe(false);
+    expect(result.debug.travelClearance).toBe(expected);
+  },
+);
 
 it('asks only for the overhead tip when the search needs a bearing', async () => {
   let body: { max_tokens?: number; messages?: { content: unknown[] }[] } = {};

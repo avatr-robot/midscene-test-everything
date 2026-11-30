@@ -1,5 +1,5 @@
 import sharp from 'sharp';
-import type { SideScreenRegion } from '../assisted-contracts.js';
+import type { SideScreenRegion, WebPoint } from '../assisted-contracts.js';
 import { RobotArmError } from '../contracts.js';
 import { visibilityPixelResponse } from './screen-visibility.js';
 
@@ -31,6 +31,48 @@ export async function markVisibilityRegion(
   return image
     .composite([{ input: outline }])
     .jpeg()
+    .toBuffer();
+}
+
+/** Keep both the associated screen and the last seen tip at source resolution. */
+export async function cropVisibilityRegionAroundPoint(
+  jpeg: Buffer,
+  region: SideScreenRegion,
+  point: WebPoint,
+) {
+  const image = sharp(jpeg);
+  const { width, height } = await image.metadata();
+  if (!width || !height) return;
+
+  const sx = width / region.sourceWidth;
+  const sy = height / region.sourceHeight;
+  const x = (point.x / 1000) * (width - 1);
+  const y = (point.y / 1000) * (height - 1);
+  // Include the glass edges and enough of the stylus body to identify its tip.
+  const padX = Math.max(width * 0.05, (region.right - region.left) * sx * 0.15);
+  const padY = Math.max(height * 0.08, (region.bottom - region.top) * sy * 0.2);
+  const left = Math.max(0, Math.floor(Math.min(region.left * sx, x) - padX));
+  const top = Math.max(0, Math.floor(Math.min(region.top * sy, y) - padY));
+  const right = Math.min(
+    width,
+    Math.ceil(Math.max(region.right * sx, x) + padX),
+  );
+  const bottom = Math.min(
+    height,
+    Math.ceil(Math.max(region.bottom * sy, y) + padY),
+  );
+  const cropWidth = right - left;
+  const cropHeight = bottom - top;
+  if (
+    !Number.isFinite(cropWidth * cropHeight) ||
+    cropWidth <= 0 ||
+    cropHeight <= 0 ||
+    cropWidth * cropHeight >= width * height * 0.85
+  )
+    return;
+  return image
+    .extract({ left, top, width: cropWidth, height: cropHeight })
+    .jpeg({ quality: 90 })
     .toBuffer();
 }
 

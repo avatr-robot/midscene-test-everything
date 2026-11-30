@@ -238,3 +238,67 @@ it('fails instead of guessing when the camera cannot measure tip motion', async 
     }),
   ).rejects.toMatchObject({ code: 'VISION_UNAVAILABLE' });
 });
+
+it('uses the page landing point to correct XY at a fixed Z and confirms from a fresh pair', async () => {
+  let current = pose(80, -50);
+  let capturedAt = 0;
+  const readings: { detail: boolean; confirmHover: boolean }[] = [];
+  const moves: CartesianPose[] = [current];
+  const result = await findVisualReference({
+    start: current,
+    observeLanding: async (check) => {
+      readings.push(check);
+      if (++capturedAt === 1) return undefined;
+      return {
+        tip: tipFor(current),
+        capturedAt,
+        hovering: check.confirmHover,
+      };
+    },
+    canMove: () => true,
+    move: async (target) => {
+      moves.push(target);
+      current = target;
+      return current;
+    },
+  });
+  expect(readings[1]).toEqual({ detail: true, confirmHover: false });
+  expect(readings.filter(({ confirmHover }) => confirmHover)).toEqual([
+    { detail: false, confirmHover: true },
+  ]);
+  expect(moves.length).toBeGreaterThan(3);
+  expect(moves.every((value) => value.positionMm.z === 50)).toBe(true);
+  expect(Math.hypot(result.positionMm.x, result.positionMm.y)).toBeLessThan(40);
+});
+
+it('stays at the same pose if the hover evidence only reuses the same frames', async () => {
+  const reads: { detail: boolean; confirmHover: boolean }[] = [];
+  let moves = 0;
+  await expect(
+    findVisualReference({
+      start: pose(0, 0),
+      observeLanding: async (check) => {
+        reads.push(check);
+        return {
+          tip: { x: 500, y: 500 },
+          capturedAt: 10,
+          hovering: check.confirmHover,
+        };
+      },
+      canMove: () => true,
+      move: async (target) => {
+        moves += 1;
+        return target;
+      },
+    }),
+  ).rejects.toMatchObject({
+    code: 'VISION_UNAVAILABLE',
+    details: { referenceLanding: 'unconfirmed' },
+  });
+  expect(reads).toEqual([
+    { detail: false, confirmHover: false },
+    { detail: false, confirmHover: true },
+    { detail: true, confirmHover: true },
+  ]);
+  expect(moves).toBe(0);
+});

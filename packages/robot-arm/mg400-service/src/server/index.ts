@@ -45,7 +45,11 @@ import {
   PreviewPerspectives,
   phoneFingerprint,
 } from './preview-perspectives.js';
-import { logReferenceModelTrace } from './reference-model-log.js';
+import type { ReferenceLandingSession } from './reference-landing.js';
+import {
+  logReferenceModelTrace,
+  logReferenceObservation,
+} from './reference-model-log.js';
 import { verifyReferenceObservation } from './reference-observation.js';
 import { screenConnectPage } from './screen-connect-page.js';
 import { ScreenControl } from './screen-control.js';
@@ -1221,20 +1225,31 @@ export async function startPlaygroundHost({
             const owner = `reference-positioning:${randomUUID()}`;
             abort.signal.throwIfAborted();
             const sideCamera = await cameraManager.acquire(sideId, owner);
+            const landingSession: ReferenceLandingSession = {};
             let session: Awaited<ReturnType<typeof host.locateReference>>;
-            const verify = (
-              observation: Parameters<typeof verifyReferenceObservation>[0],
+            const verify: Parameters<typeof host.locateReference>[2] = (
+              observation,
             ) =>
-              verifyReferenceObservation(
+              logReferenceObservation(
+                {
+                  auditFile: controllerRuntime(registry.arm).auditStore
+                    ?.filePath,
+                  attemptId: input.sessionId,
+                  screenId: id,
+                },
                 observation,
-                model,
-                undefined,
-                fetch,
-                (trace) =>
-                  logReferenceModelTrace(
-                    `screen=${id} attempt=${input.sessionId}`,
-                    trace,
-                  ),
+                verifyReferenceObservation(
+                  observation,
+                  model,
+                  undefined,
+                  fetch,
+                  (trace) =>
+                    logReferenceModelTrace(
+                      `screen=${id} attempt=${input.sessionId}`,
+                      trace,
+                    ),
+                  landingSession,
+                ),
               );
             try {
               assertCurrent();

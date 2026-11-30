@@ -35,12 +35,17 @@ import type {
   CalibrationBatchPlan,
   CalibrationBatchSamplingMode,
   CalibrationBatchState,
+  CalibrationReferenceGuidance,
   ReferenceObservationDebug,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
 import type { PlaygroundDevices } from './devices.js';
 import { modelFailure } from './model-failure.js';
-import { logReferenceModelTrace } from './reference-model-log.js';
+import type { ReferenceLandingSession } from './reference-landing.js';
+import {
+  logReferenceModelTrace,
+  logReferenceObservation,
+} from './reference-model-log.js';
 import { verifyReferenceObservation } from './reference-observation.js';
 import {
   type ViewpointModelConfig,
@@ -76,8 +81,13 @@ export class CalibrationBatch {
   private choice?: 'retry' | 'skip';
   private writes: Promise<unknown> = Promise.resolve();
   private stopRevision?: number;
-  private activeAttempt?: { host: CalibrationHost; id: string };
+  private activeAttempt?: {
+    host: CalibrationHost;
+    id: string;
+    bootstrapPlacement?: true;
+  };
   private referenceModel?: ViewpointModelConfig;
+  private referenceGuidance?: CalibrationReferenceGuidance;
   /** Set once the eye-level model fails, so later screens skip the search. */
   private referenceModelFailed = false;
   private verifiedReferenceStart?: CartesianPose;
@@ -108,6 +118,15 @@ export class CalibrationBatch {
       snapshot.sharedParkingDebug = structuredClone(this.sharedParkingDebug);
     if (snapshot.status === 'running' && this.automaticSharedParking)
       snapshot.automaticSharedParking = true;
+    const guidance = this.referenceGuidance;
+    if (
+      guidance &&
+      snapshot.items[snapshot.currentIndex]?.deviceId === guidance.screenId &&
+      (snapshot.status === 'running' ||
+        snapshot.status === 'waiting' ||
+        (snapshot.status === 'failed' && guidance.phase === 'failed'))
+    )
+      snapshot.referenceGuidance = structuredClone(guidance);
     return snapshot;
   }
   private restorePendingParking(state: CalibrationBatchState) {
@@ -978,6 +997,7 @@ export class CalibrationBatch {
       this.referenceModel = referenceModel;
       this.referenceModelFailed = false;
       this.verifiedReferenceStart = undefined;
+      this.referenceGuidance = undefined;
       this.state = {
         id: randomUUID(),
         revision: 0,
@@ -1294,6 +1314,7 @@ export class CalibrationBatch {
     host: CalibrationHost,
     attemptId: string,
     signal: AbortSignal,
+    guidance: CalibrationReferenceGuidance,
   ) {
     const state = this.state!;
     const cameraId = state.cameraId!;
@@ -1398,23 +1419,34 @@ export class CalibrationBatch {
     const sideId = views.sideCamera.id;
     const owner = `batch-reference:${state.id}:${attemptId}`;
     const side = await this.devices.cameras.acquire(sideId, owner);
+    const bootstrap = !saved && !estimated;
+    const landingSession: ReferenceLandingSession = {};
     /*
      * The eye-level reading drives the search, but it is also the only evidence
      * of what the model saw. Keep the latest attempt for the live preview so a
      * failure can be read from the image it judged instead of a bare message.
      */
-    const inspect = async (
-      observation: Parameters<typeof verifyReferenceObservation>[0],
+    const inspect: Parameters<CalibrationHost['locateReference']>[2] = async (
+      observation,
     ) => {
       try {
-        const outcome = await verifyReferenceObservation(
+        const outcome = await logReferenceObservation(
+          {
+            auditFile: this.runtime.auditStore?.filePath,
+            attemptId,
+            screenId: deviceId,
+          },
           observation,
-          model,
-          observed.region,
-          fetch,
-          (trace) => this.logReferenceModel(deviceId, trace),
+          verifyReferenceObservation(
+            observation,
+            model,
+            observed.region,
+            fetch,
+            (trace) => this.logReferenceModel(deviceId, trace),
+            landingSession,
+          ),
         );
-        await this.recordReferenceDebug(deviceId, outcome.debug);
+        await this.recordReferenceDebug(guidance, outcome.debug, observation);
         return outcome;
       } catch (error) {
         if (!signal.aborted) {
@@ -1424,13 +1456,14 @@ export class CalibrationBatch {
                 | undefined)
             : undefined;
           await this.recordReferenceDebug(
-            deviceId,
+            guidance,
             debug ?? {
               at: new Date().toISOString(),
               model: model.modelName,
               ok: false,
               error: error instanceof Error ? error.message : String(error),
             },
+            observation,
           );
         }
         throw error;
@@ -1454,22 +1487,49 @@ export class CalibrationBatch {
         },
         // The first uncalibrated screen has no taught corridor yet: the
         // operator placed it and the eye-level search starts from there.
-        { bootstrap: !saved && !estimated },
+        {
+          bootstrap,
+          onPhase: (phase) => {
+            guidance.phase = phase;
+            if (phase === 'moving' && guidance.observation?.landing) {
+              guidance.observation = undefined;
+              guidance.overheadTip = undefined;
+            }
+          },
+        },
       );
     } catch (error) {
-      /*
-       * A model outage must not fail a screen the operator can place by hand.
-       * Keep the attempt, wait at the existing placement step, and let the
-       * rest of the batch skip the visual search.
-       */
-      if (!state.automaticReference || !isReferenceModelFailure(error))
+      const clearanceUnknown =
+        isRobotArmError(error) &&
+        error.code === 'VISION_UNAVAILABLE' &&
+        error.details?.travelClearance === 'unknown';
+      const landingUnknown =
+        isRobotArmError(error) &&
+        error.code === 'VISION_UNAVAILABLE' &&
+        error.details?.referenceLanding === 'unconfirmed';
+      const sceneUnconfirmed = clearanceUnknown || landingUnknown;
+      if (
+        !state.automaticReference ||
+        (!sceneUnconfirmed && !isReferenceModelFailure(error))
+      )
         throw error;
-      this.referenceModelFailed = true;
+      this.check(signal);
+      if (!sceneUnconfirmed) this.referenceModelFailed = true;
+      if (bootstrap && this.activeAttempt?.id === attemptId)
+        this.activeAttempt.bootstrapPlacement = true;
+      guidance.phase = 'manual-placement';
+      let note =
+        'Automatic reference positioning is unavailable. Place the stylus above the screen and confirm.';
+      if (clearanceUnknown)
+        note =
+          'The cameras could not confirm travel clearance. Place the stylus above the screen and confirm.';
+      else if (landingUnknown)
+        note =
+          'The cameras could not confirm the stylus landing. Place it above the center of the selected screen and confirm.';
       await this.update(() => {
         const fallback = this.state!.items[this.state!.currentIndex];
         fallback.status = 'awaiting-placement';
-        fallback.note =
-          'Automatic reference positioning is unavailable. Place the stylus above the screen and confirm.';
+        fallback.note = note;
         this.state!.status = 'waiting';
       });
       const current = host.service.status();
@@ -1479,13 +1539,24 @@ export class CalibrationBatch {
       await this.devices.cameras.release(sideId, owner);
     }
   }
-  /** Publish the latest eye-level model reading without spamming identical ones. */
+  /** Keep the latest evidence available while the search uses both observation modes. */
   private async recordReferenceDebug(
-    deviceId: string,
+    guidance: CalibrationReferenceGuidance,
     debug: ReferenceObservationDebug,
+    {
+      tipOnly = false,
+      trackOverheadTip,
+    }: {
+      tipOnly?: boolean;
+      trackOverheadTip: boolean;
+    },
   ) {
     if (!this.state) return;
-    const next = { ...debug, screenId: deviceId };
+    const next = { ...debug, screenId: guidance.screenId };
+    guidance.observation = next;
+    if (tipOnly || trackOverheadTip)
+      guidance.overheadTip = next.overheadTip ?? null;
+    if (!tipOnly) guidance.eyeLevel = next;
     const previous = this.state.referenceDebug;
     if (
       previous &&
@@ -1515,6 +1586,7 @@ export class CalibrationBatch {
         while (retry) {
           retry = false;
           this.check(signal);
+          this.referenceGuidance = undefined;
           await this.update(() => {
             state.status = 'running';
             row.status = 'preparing';
@@ -1613,19 +1685,35 @@ export class CalibrationBatch {
               !this.referenceModelFailed &&
               !estimate
             ) {
-              await this.update(() => {
-                row.note = 'Finding the screen reference position';
-              });
+              const guidance: CalibrationReferenceGuidance = {
+                screenId: row.deviceId,
+                phase: 'preparing',
+              };
+              this.referenceGuidance = guidance;
               /*
                * The operator placed the stylus for this screen, so the current
                * pose is this batch's verified start. Without this the visual
                * search still demanded the old taught safe start.
                */
-              this.verifiedReferenceStart =
-                await this.runtime.assertCalibrationMotionReady(
-                  selection.toolProfileId,
+              try {
+                await this.update(() => {
+                  row.note = 'Finding the screen reference position';
+                });
+                this.verifiedReferenceStart =
+                  await this.runtime.assertCalibrationMotionReady(
+                    selection.toolProfileId,
+                  );
+                session = await this.locateReference(
+                  host,
+                  session.id,
+                  signal,
+                  guidance,
                 );
-              session = await this.locateReference(host, session.id, signal);
+                if (session.referencePosition) guidance.phase = 'ready';
+              } catch (error) {
+                guidance.phase = 'failed';
+                throw error;
+              }
             } else if (!session.referencePosition) {
               const source = this.entries(state.cameraId!).find(
                 (e) => e.calibration,
@@ -1672,6 +1760,8 @@ export class CalibrationBatch {
               selection.toolProfileId,
             );
             this.check(signal);
+            if (this.referenceGuidance?.phase === 'manual-placement')
+              this.referenceGuidance = undefined;
             await this.update(() => {
               state.status = 'running';
               row.status = 'preparing';
@@ -2264,7 +2354,13 @@ export class CalibrationBatch {
                 'Current pose is unavailable',
                 409,
               );
-            host.service.setBatchReference(current);
+            const attempt = this.activeAttempt;
+            host.service.setBatchReference(current, {
+              bootstrap:
+                attempt?.bootstrapPlacement === true &&
+                attempt.host === host &&
+                attempt.id === session?.id,
+            });
           } else
             throw new RobotArmError(
               'INVALID_STAGE',
@@ -2289,6 +2385,7 @@ export class CalibrationBatch {
       );
     this.state = undefined;
     this.referenceModel = undefined;
+    this.referenceGuidance = undefined;
     this.referenceModelFailed = false;
     this.verifiedReferenceStart = undefined;
     this.sharedParkingDebug = undefined;
