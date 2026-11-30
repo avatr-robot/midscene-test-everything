@@ -714,6 +714,17 @@ export interface ReferenceLandingAxisDebug {
 
 export const REFERENCE_LANDING_CENTER_RADIUS = 75;
 
+/**
+ * The widest landing range that may still be recorded as the sampling seed.
+ *
+ * A recorded reference only starts the contact search; the geometry is fitted
+ * again from the touches that search measures. So a pose that is merely near
+ * the middle is still useful, while the precise radius stays the bar for
+ * claiming the landing point was verified. 150 page units are about
+ * 10 x 22 mm on a 69 x 147 mm screen.
+ */
+export const REFERENCE_LANDING_APPROXIMATE_RADIUS = 150;
+
 /** A page-space range estimated from verified observations in this search. */
 export interface ReferenceLandingPrediction {
   point: WebPoint;
@@ -740,6 +751,24 @@ export interface ReferenceLandingDebug {
   measurementRadius?: number;
   axes?: ReferenceLandingAxisConstraint[];
   recoveryClear?: boolean;
+  /**
+   * The point came from the fused fallback (tip pixel, remaining screen lines
+   * and the motion prior) because the two-line intersection was not stable.
+   * It is usable for steering, but it carries no claim of centring precision.
+   */
+  degraded?: boolean;
+  /** Which observations the fused point actually used. */
+  evidence?: 'tip' | 'tip+axis' | 'axes';
+  /** Page-space covariance of `point`, in page units squared. */
+  sigma?: { xx: number; yy: number; xy: number };
+  /**
+   * Stylus-height parallax bound that is already folded into the reported
+   * radius. A single view cannot separate a hovering tip from its ground point,
+   * so this bound is reported instead of compensated.
+   */
+  biasBound?: number;
+  /** Why the primary intersection was rejected. Newest reason last. */
+  warnings?: string[];
   issue?:
     | 'missing-markers'
     | 'missing-axis'
@@ -768,6 +797,8 @@ export interface ReferenceLandingDebug {
     axisShiftLimit?: number;
     /** Largest page-space shift under a side marker perturbation, or null if unbounded. */
     sideMarkerShift?: { id: number; shift: number | null };
+    /** Largest page-axis scale over smallest; 1 means a true overhead view. */
+    placement?: { anisotropy: number; elevationDeg: number };
     rejectedBy?:
       | 'axis-mapping'
       | 'intersection-angle'
@@ -896,6 +927,14 @@ export interface CalibrationBatchState {
       total: number;
     };
     note?: string;
+    /**
+     * Why the reference step needs the operator:
+     * - `clearance`: the eye-level model could not confirm travel clearance.
+     *   Confirming it restarts the automatic search.
+     * - `reference`: the model could not locate the reference position. The
+     *   operator places the pen by hand and records that pose.
+     */
+    placementFallback?: 'clearance' | 'reference';
     qualityWarnings?: CalibrationQualityReading[];
     status:
       | 'pending'
@@ -952,6 +991,12 @@ export interface WorkstationScreenState {
 }
 export interface CalibrationBatchCommand {
   revision: number;
+  /**
+   * Set with `continue` on a placed screen: the operator has confirmed by eye
+   * that the tip clears every screen, which is what an uncertain eye-level
+   * reading cannot establish. It never overrides a "too-low" reading.
+   */
+  assertedClearance?: boolean;
   action:
     | 'continue'
     | 'retry'
