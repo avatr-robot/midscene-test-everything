@@ -957,6 +957,24 @@ export class CalibrationWorkflow {
       this.imagingRequest = undefined;
     this.changed();
   }
+  /** Wait until the phone has painted the normal page after removing the chart. */
+  async hideImagingPattern(timeoutMs = 2_000) {
+    const request = this.imagingRequest;
+    const previousSequence = this.phone.update?.sequence ?? 0;
+    this.clearImagingPattern();
+    if (!request || !this.phone.connected()) return true;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const update = this.phone.update;
+      if (
+        (update?.sequence ?? 0) > previousSequence &&
+        update?.imagingPatternAck !== request
+      )
+        return true;
+      await delay(40);
+    }
+    return false;
+  }
   async releaseImaging() {
     this.imagingGeneration++;
     this.imagingRun = undefined;

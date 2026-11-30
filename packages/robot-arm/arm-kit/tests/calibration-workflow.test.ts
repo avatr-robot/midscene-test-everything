@@ -203,6 +203,27 @@ async function setup(
   };
 }
 describe('phone-assisted calibration coordinator', () => {
+  it('waits for the phone to paint the normal page after hiding the imaging chart', async () => {
+    const f = await setup();
+    try {
+      f.service.showImagingPattern('chart');
+      await f.send({ imagingPatternAck: 'chart' });
+
+      let hidden = false;
+      const hiding = f.service.hideImagingPattern().then(() => {
+        hidden = true;
+      });
+      await delay(80);
+      expect(hidden).toBe(false);
+
+      await f.send({ imagingPatternAck: undefined });
+      await hiding;
+      expect(hidden).toBe(true);
+    } finally {
+      await f.dispose();
+    }
+  });
+
   it.each(['start-automatic', 'start-fast', 'start-slide'] as const)(
     'runs upstream boundaries, records a Safe Position and accepts without click verification (%s)',
     async (action) => {

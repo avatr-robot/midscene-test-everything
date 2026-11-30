@@ -2550,6 +2550,105 @@ describe('camera imaging', () => {
     }
   }, 10_000);
 
+  it('persists exposure recovered from the real screen content', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
+    const control = new FakeCameraControl();
+    control.values.exposure = {
+      ...control.values.exposure,
+      value: -8,
+      mode: 'manual',
+    };
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      { getInfo: () => ({ state: 'running', fps: 30 }) } as never,
+      directory,
+      control,
+    );
+    const dark = {
+      mean: 48,
+      stddev: 12,
+      brightRatio: 0.25,
+      darkRatio: 0.7,
+      p95: 59,
+      p99: 62,
+      overExposedRatio: 0,
+      underExposedRatio: 0.8,
+      hiTileRatio: 0,
+      hiComponentCount: 0,
+      hiComponentLargestShare: 0,
+    };
+    const target = {
+      ...dark,
+      mean: 110,
+      brightRatio: 0.9,
+      darkRatio: 0.1,
+      p95: 160,
+      p99: 190,
+      underExposedRatio: 0,
+    };
+    const controller = imaging as unknown as {
+      activeScreenId: string;
+      applied: boolean;
+      stored: {
+        version: 7;
+        cameraId: string;
+        screens: Array<{
+          screenId: string;
+          fingerprint: string;
+          exposure: { value: number };
+          exposureReference: {
+            mode: 'grayscale-ramp';
+            confidence: number;
+            contaminationRatio: number;
+            validToneLevels: number;
+          };
+          calibratedAt: string;
+        }>;
+        calibratedAt: string;
+      };
+      currentExposureReading(): Promise<{
+        selected: typeof dark;
+        updatedAt: number;
+      }>;
+    };
+    controller.activeScreenId = 'screen';
+    controller.applied = true;
+    controller.stored = {
+      version: 7,
+      cameraId: 'camera',
+      screens: [
+        {
+          screenId: 'screen',
+          fingerprint: 'fingerprint',
+          exposure: { value: -8 },
+          exposureReference: {
+            mode: 'grayscale-ramp',
+            confidence: 1,
+            contaminationRatio: 0,
+            validToneLevels: 7,
+          },
+          calibratedAt: new Date().toISOString(),
+        },
+      ],
+      calibratedAt: new Date().toISOString(),
+    };
+    controller.currentExposureReading = async () => ({
+      selected: control.values.exposure.value === -8 ? dark : target,
+      updatedAt: Date.now(),
+    });
+    try {
+      await imaging.refreshContentExposure('screen');
+      expect(control.values.exposure.value).toBe(-7);
+      const stored = JSON.parse(
+        await readFile(cameraImagingFile(directory, 'camera'), 'utf8'),
+      ) as { screens: Array<{ exposure: { value: number } }> };
+      expect(stored.screens[0]?.exposure.value).toBe(-7);
+    } finally {
+      await imaging.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 10_000);
+
   it('converges capture exposure from the current frame without scanning', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
     const control = new FakeCameraControl();

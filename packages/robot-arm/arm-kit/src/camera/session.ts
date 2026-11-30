@@ -484,6 +484,9 @@ export class CameraSession implements CalibrationVision {
   async prepareCaptureExposure(): Promise<void> {
     await this.imaging?.beforeCapture(this.imagingScopeId);
   }
+  async refreshContentExposure(screenId?: string) {
+    return this.imaging?.refreshContentExposure(screenId);
+  }
   async withReducedVisibilityExposure<T>(
     capture: (exposure: { previous: number; reduced: number }) => Promise<T>,
   ): Promise<T | undefined> {

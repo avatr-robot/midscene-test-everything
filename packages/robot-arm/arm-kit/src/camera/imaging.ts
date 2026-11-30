@@ -2344,6 +2344,35 @@ export class CameraImagingController {
     });
   }
 
+  /**
+   * Recheck the real page after the calibration chart is removed. Chart
+   * references can be clean while the normal screen UI is far too dark, so the
+   * converged exposure must be persisted before this profile is used again.
+   */
+  async refreshContentExposure(
+    screenId?: string,
+  ): Promise<CameraImagingStatus> {
+    return this.enqueue(async () => {
+      if (screenId && screenId !== this.activeScreenId)
+        await this.activateScreenUnlocked(screenId);
+      if (!this.applied || !this.controls) return this.status(screenId);
+
+      await this.ensureExposureForCapture();
+
+      const profile = this.stored?.screens.find(
+        (entry) => entry.screenId === this.activeScreenId,
+      );
+      if (!profile) return this.status(screenId);
+      const controls = await this.controls.read();
+      if (controls.exposure?.mode === 'manual')
+        profile.exposure.value = controls.exposure.value;
+      if (profile.gain && controls.gain?.mode === 'manual')
+        profile.gain.value = controls.gain.value;
+      await this.persist(this.stored!);
+      return this.status(screenId);
+    });
+  }
+
   /** Shorten a locked exposure for a single image sequence and restore it. */
   async withReducedVisibilityExposure<T>(
     capture: (exposure: { previous: number; reduced: number }) => Promise<T>,
