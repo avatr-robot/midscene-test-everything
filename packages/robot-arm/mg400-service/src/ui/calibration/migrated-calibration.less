@@ -334,7 +334,6 @@
   }
 }
 
-// The shell body is the scroll container for both the controls and the preview.
 .calibration-page.guided-calibration {
   --guided-inset: 16px;
   --guided-max-width: 1320px;
@@ -363,6 +362,9 @@
     overflow: visible;
     padding: 0;
   }
+}
+.guided-screen-body {
+  container-type: size;
 }
 .guided-toolbar {
   max-width: var(--guided-max-width);
@@ -433,6 +435,9 @@
   margin: 0 auto;
   align-items: start;
 }
+.guided-calibration-layout.is-screen-calibration {
+  grid-template-columns: minmax(0, clamp(270px, 26%, 350px)) minmax(0, 1fr);
+}
 .guided-calibration-flow,
 .guided-camera {
   min-width: 0;
@@ -475,11 +480,19 @@
   gap: 12px;
 }
 .is-screen-calibration .guided-camera {
-  position: sticky;
-  top: 0;
+  box-sizing: border-box;
+  height: 100cqh;
+  min-height: min-content;
+  grid-template-rows: auto minmax(min-content, 1fr);
+  --guided-reference-center-color: #69b1ff;
+  --guided-reference-tip-color: #faad14;
+  --guided-reference-landing-color: #ff85c0;
 }
 .is-screen-calibration .guided-calibration-flow {
   gap: 12px;
+  box-sizing: border-box;
+  max-height: 100cqh;
+  overflow-y: auto;
 }
 .guided-camera .ant-tabs-nav {
   margin-bottom: 12px;
@@ -497,6 +510,92 @@
 .guided-preview-content {
   display: grid;
   gap: 8px;
+}
+.guided-preview-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  border-bottom: 1px solid var(--rv-border);
+}
+.guided-camera-views {
+  --guided-camera-stack-gap: 12px;
+  --guided-camera-header-height: 22px;
+  --guided-camera-header-gap: 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 230px;
+  gap: var(--guided-camera-stack-gap);
+  align-content: start;
+  justify-items: center;
+  container-type: size;
+}
+.guided-camera-view {
+  // Divide the available height between the feeds after accounting for the headers.
+  --guided-camera-frame-height: calc(
+    (100cqh - var(--guided-camera-stack-gap)) / 2 -
+      var(--guided-camera-header-height) - var(--guided-camera-header-gap)
+  );
+  display: grid;
+  min-width: 0;
+  width: min(100%, 880px, calc(var(--guided-camera-frame-height) * 16 / 9));
+  grid-template-rows: var(--guided-camera-header-height) auto;
+  gap: var(--guided-camera-header-gap);
+}
+.guided-camera-view-header {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+
+  strong {
+    flex-shrink: 0;
+  }
+  .guided-camera-name {
+    font-size: 12px;
+  }
+}
+.guided-camera-views .guided-preview-frame > .calibration-preview,
+.guided-camera-unavailable {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: 16 / 9;
+}
+.guided-camera-unavailable {
+  display: grid;
+  padding: 10px;
+  place-items: center;
+  color: var(--rv-text-secondary);
+  text-align: center;
+  background: var(--midscene-surface-muted);
+  border-radius: 8px;
+}
+.guided-reference-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+
+  span {
+    display: inline-flex;
+    gap: 5px;
+    align-items: center;
+  }
+  span::before {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--guided-reference-center-color);
+    content: '';
+  }
+  [data-marker='tip']::before {
+    background: var(--guided-reference-tip-color);
+  }
+  [data-marker='landing']::before {
+    background: var(--guided-reference-landing-color);
+    border-radius: 1px;
+    transform: rotate(45deg);
+  }
 }
 .guided-camera .robot-setup-illustration,
 .guided-camera .calibration-preview {
@@ -526,7 +625,8 @@
       grid-row: 2;
     }
   }
-  .guided-calibration-layout {
+  .guided-calibration-layout,
+  .guided-calibration-layout.is-screen-calibration {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;
   }
@@ -534,8 +634,9 @@
     grid-row: 1;
     gap: 6px;
   }
-  .is-screen-calibration .guided-camera {
-    position: static;
+  .is-screen-calibration .guided-calibration-flow {
+    max-height: none;
+    overflow: visible;
   }
   .guided-camera .robot-setup-illustration,
   .guided-camera .calibration-preview {

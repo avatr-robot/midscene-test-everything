@@ -22,6 +22,7 @@ export interface ScreenOutlineLabelPlacement {
 }
 
 const corners = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'] as const;
+type ScreenOutlineLabelMode = 'edge' | 'horizontal' | 'center';
 
 /**
  * Place the screen name on the screen's own top edge, as defined by the
@@ -79,7 +80,7 @@ function ScreenOutline({
 }: {
   outline: ScreenOutlineEntry;
   screenCorners?: readonly { x: number; y: number }[];
-  labelMode: 'edge' | 'center';
+  labelMode: ScreenOutlineLabelMode;
 }) {
   const { name, correction, active, validity } = outline;
   const { sourceWidth: width, sourceHeight: height, points } = correction;
@@ -112,7 +113,7 @@ function ScreenOutline({
       data-label-mode={labelMode}
       ref={layer}
     >
-      {labelMode === 'edge' && (
+      {labelMode !== 'center' && (
         <svg
           className="camera-mapping-outlines"
           viewBox={`0 0 ${width} ${height}`}
@@ -142,7 +143,7 @@ function ScreenOutline({
                   left: placement.left,
                   top: placement.top,
                   transform: `translate(-50%, -50%)${
-                    placement.angle === undefined
+                    labelMode !== 'edge' || placement.angle === undefined
                       ? ''
                       : ` rotate(${placement.angle}deg)`
                   }`,
@@ -162,8 +163,7 @@ export function ScreenOutlines({
   labelMode = 'edge',
 }: {
   outlines: readonly ScreenOutlineEntry[];
-  /** Eye-level previews center the label; all other previews keep the edge. */
-  labelMode?: 'edge' | 'center';
+  labelMode?: ScreenOutlineLabelMode;
 }) {
   return (
     <>

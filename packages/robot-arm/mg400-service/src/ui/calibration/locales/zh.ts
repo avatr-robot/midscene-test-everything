@@ -19,6 +19,10 @@ const calibrationZh: Record<string, string> = {
   'Tip above screens': '笔尖在屏幕上方',
   'The eye-level model could not confirm the tip above the screens. Move the tip above the screens and retry.':
     '平视模型无法确认笔尖已经在屏幕上方。请把笔尖移到屏幕上方后重试。',
+  'The cameras could not confirm travel clearance. Place the stylus above the screen and confirm.':
+    '双相机未能确认横移净空。请把笔尖移到目标屏幕上方并确认。',
+  'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.':
+    '双相机未能确认横移净空。请把笔尖移到目标屏幕上方后重试。',
   'Installation Safe Start': '安装安全起点',
   'Safe start height — side view': '安全起点高度 · 侧视',
   'Record a safe start clear of the screens at a height that lets the tip pass above them and leaves room for the first probe.':
@@ -50,6 +54,12 @@ const calibrationZh: Record<string, string> = {
     '相机未能区分机械臂 X 和 Y 方向的图像位移。',
   'The cameras could not confirm a hover over the selected screen.':
     '双相机未能确认笔尖悬停在所选屏幕上方。',
+  'The cameras could not estimate where the stylus would land on the selected screen.':
+    '双相机未能估计笔尖落点。请将笔尖摆到目标屏中心上方后重试。',
+  'The cameras could not confirm a stable landing and hover over the selected screen.':
+    '双相机未能确认落点稳定且笔尖悬停在目标屏上方。请重新摆位后重试。',
+  'The cameras could not confirm the stylus landing. Place it above the center of the selected screen and confirm.':
+    '双相机未能确认笔尖落点。请将笔尖摆到目标屏中心上方并确认。',
   'The stylus did not move closer to the selected screen.':
     '笔尖没有持续接近所选屏幕，找位已停止。',
   'The screen needs a verified eye-level association before locating its reference.':
@@ -62,6 +72,57 @@ const calibrationZh: Record<string, string> = {
   'Pattern match {0}%': '图案匹配 {0}%',
   'Overhead Preview': '俯视预览',
   'Eye-level Preview': '平视预览',
+  'Loading the eye-level camera': '正在读取平视相机',
+  'Eye-level camera unavailable': '平视相机暂不可用',
+  'Target screen center': '目标屏中心',
+  'Last observed stylus tip': '最近识别的笔尖',
+  'Stylus tip and axis': '笔尖和笔轴',
+  'Estimated landing point': '估计落点',
+  'Reference guidance': '参考位引导',
+  'Preparing to locate the screen reference': '正在准备寻找屏幕参考位',
+  'Checking whether the stylus clears the screens':
+    '正在检查笔尖是否高于各块屏幕',
+  'Rechecking stylus height without moving': '正在原地复查笔尖高度',
+  'Raising the stylus, then checking its height again':
+    '正在抬升笔尖，随后复查高度',
+  'Moving the stylus into alignment with the target screen':
+    '正在移动笔尖，对准目标屏',
+  'Locating the stylus tip again from overhead': '正在用俯视重新定位笔尖',
+  'Estimating the landing point from both cameras': '正在用双视角估计落点',
+  'Rechecking the landing point without moving': '正在原地复查落点',
+  'Checking the gap above the target screen': '正在用双视角复核悬停间隙',
+  'Verifying the robot position before recording the reference':
+    '正在复核机械臂位置，确认后记录参考位',
+  'Screen reference position recorded': '已记录屏幕参考位',
+  'Screen reference positioning stopped': '已停止寻找屏幕参考位',
+  'Waiting for manual placement': '等待手动摆位',
+  'Eye-level view could not confirm the target screen': '平视未能确认目标屏',
+  'Eye-level view could not confirm the stylus tip': '平视未能确认笔尖',
+  'Eye-level view of the target is unclear': '平视未能看清目标区域',
+  'The latest model observation could not be verified':
+    '最近一次模型观察未通过核验',
+  'Eye-level view confirmed the stylus above all screens':
+    '平视已确认笔尖高于各块屏幕',
+  'Eye-level view has not confirmed the stylus above all screens':
+    '平视暂未确认笔尖高于各块屏幕',
+  'Overhead view located the stylus tip': '俯视已定位笔尖',
+  'Overhead view did not locate the stylus tip': '俯视暂未定位笔尖',
+  'Eye-level view verified the target screen and stylus':
+    '平视已确认目标屏和笔尖可见',
+  'Last two-camera check': '最近一次双视角检查',
+  'Hover gap confirmed': '已确认悬停间隙',
+  'Hover gap unconfirmed': '暂未确认悬停间隙',
+  'Landing point estimated': '已估计笔尖落点',
+  'Landing point unconfirmed': '暂未确认笔尖落点',
+  'Both views need matching target screen markers':
+    '双视角的目标屏标记未能对应',
+  'Both views need a clear stylus axis': '双视角未能清楚识别笔轴',
+  'The two-camera view is unclear': '双视角画面不清晰',
+  'The estimated landing point is unstable': '估计落点不稳定',
+  'Travel clearance confirmed': '已确认笔尖高度足够横移',
+  'Stylus tip is too low to travel': '笔尖高度不足，需抬升',
+  'Travel clearance unclear': '暂无法判断笔尖是否够高',
+  'Waiting for a two-camera check': '等待双视角检查',
   'Eye-level model reading': '平视模型判读',
   'Confidence {0}%': '置信度 {0}%',
   'Selected screen visible': '选屏可见',

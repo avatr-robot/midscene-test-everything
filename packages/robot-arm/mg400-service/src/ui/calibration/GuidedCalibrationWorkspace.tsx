@@ -1,8 +1,8 @@
 import type { CalibrationPreviewPositions } from '@midscene/robotics-shared/assisted-contracts';
 import type {
   CalibrationBatchState,
+  CalibrationReferenceGuidance,
   DebugLogoDrawingStatus,
-  ReferenceObservationDebug,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
 import {
@@ -66,8 +66,10 @@ import { CameraMappingStep } from './components/robot-arm/CameraMappingStep';
 import { ExplorationProgress } from './components/robot-arm/ExplorationProgress';
 import { PhoneConnectDialog } from './components/robot-arm/PhoneConnectDialog';
 import {
-  ReferenceModelReading,
-  ReferenceTipMarker,
+  EyeLevelReferenceReading,
+  OverheadReferenceReading,
+  ReferenceLandingMarkers,
+  ReferenceMarkers,
 } from './components/robot-arm/ReferenceModelReading';
 import { ScreenOutlines } from './components/robot-arm/ScreenOutlines';
 import { SetupIllustration } from './components/robot-arm/SetupIllustration';
@@ -177,7 +179,7 @@ function GuidedContent({
   initialStep: 0 | 1;
 }) {
   const language = useLanguage();
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const [selectedId, setSelectedId] = useState(id);
   // Keep the displayed device until the requested device and its attempt are ready.
   const [requestedId, setRequestedId] = useState(id);
@@ -244,9 +246,8 @@ function GuidedContent({
   }>();
   const [applying, setApplying] = useState(false);
   const [batch, setBatch] = useState<CalibrationBatchState | null>();
-  /** Pushed by the batch panel; it polls the state the preview needs. */
-  const [referenceReading, setReferenceReading] =
-    useState<ReferenceObservationDebug>();
+  const [referenceGuidance, setReferenceGuidance] =
+    useState<CalibrationReferenceGuidance>();
   const batchRunning = Boolean(
     batch && ['running', 'waiting', 'stopping'].includes(batch.status),
   );
@@ -898,14 +899,34 @@ function GuidedContent({
       ];
     },
   );
-  /*
-   * The batch stores the latest eye-level model reading so a failed reference
-   * search can be read against the frame the model judged. The tip point lives
-   * in overhead 0–1000 coordinates; both previews share one camera frame.
-   */
-  const modelReading = step === 3 ? referenceReading : undefined;
+  const guidance =
+    step === 3 &&
+    referenceGuidance?.screenId === activeId &&
+    (batchRunning || referenceGuidance.phase === 'failed')
+      ? referenceGuidance
+      : undefined;
+  const locatingReference =
+    guidance &&
+    !['ready', 'manual-placement', 'failed'].includes(guidance.phase);
   const overheadCorrection =
     activeConfig?.correction ?? activeScreen?.correction;
+  const sideCorrection = sideOutlines.find(
+    ({ id }) => id === activeId,
+  )?.correction;
+  const landing = guidance?.observation?.landing;
+  const locatingLanding =
+    guidance?.phase === 'locating-landing' ||
+    guidance?.phase === 'rechecking-landing';
+  const landingMode =
+    locatingLanding || Boolean(landing || guidance?.eyeLevel?.landing);
+  const hasLandingPoint = Boolean(landing?.point && !landing.issue);
+  const showLandingMarkers =
+    !!landing &&
+    guidance?.phase !== 'moving' &&
+    guidance?.phase !== 'ready' &&
+    guidance?.phase !== 'manual-placement';
+  const showOverheadTipMarkers =
+    Boolean(locatingReference && overheadCorrection) && !landingMode;
   const progressClient = useMemo(
     () =>
       createCalibrationClient({
@@ -1619,6 +1640,68 @@ function GuidedContent({
       void checkCameraBeforeCalibration();
     else void startSingle().catch((cause) => setError(String(cause)));
   };
+  const overheadPreview = camera && (
+    <div className="guided-preview-frame">
+      <img
+        className="calibration-preview"
+        src={rawCameraPreviewUrl(cameraId, 'guided-preview')}
+        data-testid="calibration-live-camera"
+        alt={camera.name}
+      />
+      <ScreenOutlines
+        labelMode={step === 3 ? 'horizontal' : 'edge'}
+        outlines={
+          hideReferenceMarker
+            ? asideOutlines.map((outline) => ({
+                ...outline,
+                previewPositions: undefined,
+              }))
+            : asideOutlines
+        }
+      />
+      {showOverheadTipMarkers && overheadCorrection && (
+        <ReferenceMarkers
+          correction={overheadCorrection}
+          point={guidance?.overheadTip ?? undefined}
+        />
+      )}
+      {showLandingMarkers && overheadCorrection && landing?.overhead && (
+        <ReferenceLandingMarkers
+          frame={overheadCorrection}
+          view={landing.overhead}
+          hasLandingPoint={hasLandingPoint}
+        />
+      )}
+      {guidance && (
+        <OverheadReferenceReading
+          guidance={guidance}
+          showMarkers={showOverheadTipMarkers}
+          showLandingMarkers={Boolean(showLandingMarkers && overheadCorrection)}
+          landingMode={landingMode}
+        />
+      )}
+    </div>
+  );
+  const eyeLevelPreview = sideCamera && (
+    <div className="guided-preview-frame">
+      <img
+        className="calibration-preview"
+        src={sideScreenPreviewUrl(cameraId, sideCamera.id)}
+        alt={sideCamera.name}
+      />
+      <ScreenOutlines outlines={sideOutlines} labelMode="center" />
+      {showLandingMarkers && sideCorrection && landing?.side && (
+        <ReferenceLandingMarkers
+          frame={sideCorrection}
+          view={landing.side}
+          hasLandingPoint={hasLandingPoint}
+        />
+      )}
+      {guidance && (locatingReference || guidance.eyeLevel) && (
+        <EyeLevelReferenceReading reading={guidance.eyeLevel} />
+      )}
+    </div>
+  );
 
   return (
     <main className="calibration-page is-embedded guided-calibration">
@@ -1661,7 +1744,9 @@ function GuidedContent({
           </Space>
         </div>
       </header>
-      <div className="calibration-shell-body">
+      <div
+        className={`calibration-shell-body${step === 3 ? ' guided-screen-body' : ''}`}
+      >
         <div
           className={`guided-calibration-layout${step === 3 ? ' is-screen-calibration' : ''}`}
         >
@@ -1793,7 +1878,7 @@ function GuidedContent({
                     logoDrawingBusy
                   }
                   onChanged={refresh}
-                  onReferenceReading={setReferenceReading}
+                  onReferenceGuidance={setReferenceGuidance}
                 />
               </div>
             )}
@@ -2128,121 +2213,138 @@ function GuidedContent({
           </div>
           {camera && (
             <aside className="guided-camera" aria-label={camera.name}>
-              <Tabs
-                size="small"
-                activeKey={activePreviewTab}
-                onChange={setPreviewTab}
-                tabBarExtraContent={
-                  <Typography.Text
-                    type="secondary"
-                    className="guided-camera-name"
-                    title={
-                      activePreviewTab === 'side'
-                        ? sideCamera?.name
-                        : camera.name
-                    }
-                  >
-                    {activePreviewTab === 'side'
-                      ? sideCamera?.name
-                      : camera.name}
-                  </Typography.Text>
-                }
-                items={[
-                  {
-                    key: 'camera',
-                    label: t(sideCamera ? 'Overhead Preview' : 'Live Preview'),
-                    forceRender: true,
-                    children: (
-                      <div className="guided-preview-content">
-                        <div className="guided-preview-frame">
-                          <img
-                            className="calibration-preview"
-                            src={rawCameraPreviewUrl(
-                              cameraId,
-                              'guided-preview',
-                            )}
-                            data-testid="calibration-live-camera"
-                            alt={camera.name}
-                          />
-                          <ScreenOutlines
-                            outlines={
-                              hideReferenceMarker
-                                ? asideOutlines.map((outline) => ({
-                                    ...outline,
-                                    previewPositions: undefined,
-                                  }))
-                                : asideOutlines
-                            }
-                          />
-                          {modelReading?.overheadTip && overheadCorrection && (
-                            <ReferenceTipMarker
-                              correction={overheadCorrection}
-                              point={modelReading.overheadTip}
-                            />
-                          )}
-                        </div>
-                        {step === 1 && (
-                          <Typography.Text type="secondary">
-                            {t(
-                              awaitingOriginTap
-                                ? 'Tap the iPhone page once so the camera can locate the screen boundary.'
-                                : 'Keep the entire phone visible in the camera preview.',
-                            )}
+              {step === 3 ? (
+                <>
+                  <div className="guided-preview-toolbar">
+                    <Button
+                      type="link"
+                      size="small"
+                      onClick={() =>
+                        modal.info({
+                          title: t('Reference position illustration'),
+                          content: <TeachingDiagram stage="reference" />,
+                          width: 640,
+                          icon: null,
+                          okText: t('Close'),
+                          maskClosable: true,
+                        })
+                      }
+                    >
+                      {t('Reference position illustration')}
+                    </Button>
+                  </div>
+                  <div className="guided-camera-views">
+                    <div className="guided-camera-view">
+                      <div className="guided-camera-view-header">
+                        <strong>{t('Overhead Preview')}</strong>
+                        <Typography.Text
+                          type="secondary"
+                          className="guided-camera-name"
+                          title={camera.name}
+                        >
+                          {camera.name}
+                        </Typography.Text>
+                      </div>
+                      {overheadPreview}
+                    </div>
+                    <div className="guided-camera-view">
+                      <div className="guided-camera-view-header">
+                        <strong>{t('Eye-level Preview')}</strong>
+                        {sideCamera && (
+                          <Typography.Text
+                            type="secondary"
+                            className="guided-camera-name"
+                            title={sideCamera.name}
+                          >
+                            {sideCamera.name}
                           </Typography.Text>
                         )}
                       </div>
-                    ),
-                  },
-                  ...(sideCamera
-                    ? [
-                        {
-                          key: 'side',
-                          label: t('Eye-level Preview'),
-                          children:
-                            activePreviewTab === 'side' ? (
-                              <div className="guided-preview-frame">
-                                <img
-                                  className="calibration-preview"
-                                  src={sideScreenPreviewUrl(
-                                    cameraId,
-                                    sideCamera.id,
-                                  )}
-                                  alt={sideCamera.name}
-                                />
-                                <ScreenOutlines
-                                  outlines={sideOutlines}
-                                  labelMode="center"
-                                />
-                                {modelReading && (
-                                  <ReferenceModelReading debug={modelReading} />
-                                )}
-                              </div>
-                            ) : null,
-                        },
-                      ]
-                    : []),
-                  {
-                    key: 'illustration',
-                    label: t(
-                      step === 3
-                        ? 'Reference position illustration'
-                        : 'Setup illustration',
-                    ),
-                    forceRender: true,
-                    children:
-                      step >= 2 ? (
-                        <TeachingDiagram stage="reference" />
-                      ) : (
-                        <SetupIllustration
-                          step={step === 0 ? 'tool' : 'camera'}
-                          showCoaxialMount={supportsFlangeContact(
-                            config?.capabilities,
+                      {eyeLevelPreview ?? (
+                        <div className="guided-camera-unavailable">
+                          {t(
+                            dualCameraScreens.data || dualCameraScreens.error
+                              ? 'Eye-level camera unavailable'
+                              : 'Loading the eye-level camera',
                           )}
-                        />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <Tabs
+                  size="small"
+                  activeKey={activePreviewTab}
+                  onChange={setPreviewTab}
+                  tabBarExtraContent={
+                    <Typography.Text
+                      type="secondary"
+                      className="guided-camera-name"
+                      title={
+                        activePreviewTab === 'side'
+                          ? sideCamera?.name
+                          : camera.name
+                      }
+                    >
+                      {activePreviewTab === 'side'
+                        ? sideCamera?.name
+                        : camera.name}
+                    </Typography.Text>
+                  }
+                  items={[
+                    {
+                      key: 'camera',
+                      label: t(
+                        sideCamera ? 'Overhead Preview' : 'Live Preview',
                       ),
-                  },
-                ]}
-              />
+                      forceRender: true,
+                      children: (
+                        <div className="guided-preview-content">
+                          {overheadPreview}
+                          {step === 1 && (
+                            <Typography.Text type="secondary">
+                              {t(
+                                awaitingOriginTap
+                                  ? 'Tap the iPhone page once so the camera can locate the screen boundary.'
+                                  : 'Keep the entire phone visible in the camera preview.',
+                              )}
+                            </Typography.Text>
+                          )}
+                        </div>
+                      ),
+                    },
+                    ...(sideCamera
+                      ? [
+                          {
+                            key: 'side',
+                            label: t('Eye-level Preview'),
+                            children:
+                              activePreviewTab === 'side'
+                                ? eyeLevelPreview
+                                : null,
+                          },
+                        ]
+                      : []),
+                    {
+                      key: 'illustration',
+                      label: t('Setup illustration'),
+                      forceRender: true,
+                      children:
+                        step >= 2 ? (
+                          <TeachingDiagram stage="reference" />
+                        ) : (
+                          <SetupIllustration
+                            step={step === 0 ? 'tool' : 'camera'}
+                            showCoaxialMount={supportsFlangeContact(
+                              config?.capabilities,
+                            )}
+                          />
+                        ),
+                    },
+                  ]}
+                />
+              )}
             </aside>
           )}
         </div>

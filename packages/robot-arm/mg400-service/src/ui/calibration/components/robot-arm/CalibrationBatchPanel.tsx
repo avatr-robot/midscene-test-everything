@@ -2,7 +2,7 @@ import type {
   CalibrationBatchCommand,
   CalibrationBatchPlan,
   CalibrationBatchState,
-  ReferenceObservationDebug,
+  CalibrationReferenceGuidance,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
 import {
@@ -180,8 +180,8 @@ export const CalibrationBatchPanel = forwardRef<
     disabled: boolean;
     onChanged?: () => void | Promise<void>;
     onActiveChange?: (active: boolean) => void;
-    /** Latest eye-level model reading, for the live preview overlay. */
-    onReferenceReading?: (debug?: ReferenceObservationDebug) => void;
+    /** Reference positioning progress for the live previews. */
+    onReferenceGuidance?: (guidance?: CalibrationReferenceGuidance) => void;
     debugDrawing?: ReactNode;
   }
 >(function CalibrationBatchPanel(
@@ -194,7 +194,7 @@ export const CalibrationBatchPanel = forwardRef<
     disabled,
     onChanged,
     onActiveChange,
-    onReferenceReading,
+    onReferenceGuidance,
     debugDrawing,
   },
   ref,
@@ -211,10 +211,10 @@ export const CalibrationBatchPanel = forwardRef<
   const [deletedCalibrations, setDeletedCalibrations] = useState<string[]>([]);
   const [horizontalConfirmed, setHorizontalConfirmed] = useState(false);
   const [manualAcceptance, setManualAcceptance] = useState(false);
-  const latest = useRef({ onChanged, onActiveChange, onReferenceReading });
-  latest.current = { onChanged, onActiveChange, onReferenceReading };
+  const latest = useRef({ onChanged, onActiveChange, onReferenceGuidance });
+  latest.current = { onChanged, onActiveChange, onReferenceGuidance };
   const signature = useRef('');
-  const readingSignature = useRef('');
+  const guidanceSignature = useRef('');
   const mounted = useRef(true);
   const busyBatch = active(batch) || debugging;
   useEffect(() => {
@@ -235,17 +235,18 @@ export const CalibrationBatchPanel = forwardRef<
             result?.sharedParkingDebug?.status === 'running' ||
             result?.sharedParkingDebug?.status === 'stopping',
         );
+        const guidance =
+          result?.cameraId === cameraId ? result?.referenceGuidance : undefined;
+        const nextGuidance = JSON.stringify(guidance ?? null);
+        if (guidanceSignature.current !== nextGuidance) {
+          guidanceSignature.current = nextGuidance;
+          latest.current.onReferenceGuidance?.(guidance);
+        }
         const current = result?.items[result.currentIndex];
         const next = `${result?.id}:${current?.screenProfileId}:${current?.calibrationProfileId}:${result?.status}:${result?.sharedParkingDebug?.status}`;
         if (signature.current !== next) {
           signature.current = next;
           await latest.current.onChanged?.();
-        }
-        /* The reading changes without a status change: push it for the overlay. */
-        const reading = JSON.stringify(result?.referenceDebug ?? null);
-        if (readingSignature.current !== reading) {
-          readingSignature.current = reading;
-          latest.current.onReferenceReading?.(result?.referenceDebug);
         }
       } catch (cause) {
         if (!disposed) setError(describeCause(cause));
@@ -260,7 +261,7 @@ export const CalibrationBatchPanel = forwardRef<
       mounted.current = false;
       clearInterval(timer);
     };
-  }, [api]);
+  }, [api, cameraId]);
   /*
    * The order is what tells the operator which screen the taught reference
    * belongs to. Read the same plan the start dialog uses, but never while a
