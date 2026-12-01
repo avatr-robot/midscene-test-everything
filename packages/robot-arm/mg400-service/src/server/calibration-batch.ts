@@ -599,6 +599,12 @@ export class CalibrationBatch {
         409,
       );
     const estimates = this.estimates(state.cameraId!);
+    await this.refineInstallationEnvelope(
+      state.cameraId!,
+      selection,
+      estimates,
+      () => this.check(signal),
+    );
     const otherScreens = entries.filter(
       ({ calibration }) => calibration?.id !== source.id,
     );
@@ -863,13 +869,15 @@ export class CalibrationBatch {
     cameraId: string,
     input: ReturnType<CalibrationBatch['selection']>,
     estimates: ReturnType<CalibrationBatch['estimates']>,
+    check?: () => void,
   ) {
     const store = this.runtime.profileStore;
-    const envelope = store.installationEnvelope({
+    const scope = {
       robotProfileId: input.robotProfileId,
       toolProfileId: input.toolProfileId,
       cameraId,
-    });
+    };
+    const envelope = store.installationEnvelope(scope);
     if (!envelope) return;
     const entries = this.entries(cameraId);
     const mappedIds = new Set(entries.map(({ target }) => target.id));
@@ -893,8 +901,25 @@ export class CalibrationBatch {
       envelope,
       quads,
     });
-    if (!refined) return;
-    await store.saveInstallationEnvelope(refined);
+    if (
+      !refined ||
+      (envelope.fidelity === refined.fidelity &&
+        envelope.fingerprint === refined.fingerprint)
+    )
+      return;
+    await store.saveInstallationEnvelope(refined, undefined, () => {
+      check?.();
+      const current = store.installationEnvelope(scope);
+      if (
+        current?.id !== envelope.id ||
+        current.fingerprint !== envelope.fingerprint
+      )
+        throw new RobotArmError(
+          'STALE_CONTEXT',
+          'The camera-side boundary changed while refining the screen group.',
+          409,
+        );
+    });
   }
   async plan(
     cameraId: string,
@@ -1322,6 +1347,38 @@ export class CalibrationBatch {
     }
     this.check(signal);
   }
+  private async ensureBatchMapping(host: CalibrationHost, signal: AbortSignal) {
+    const state = this.state!;
+    if (state.status === 'waiting')
+      await this.update(() => {
+        const row = state.items[state.currentIndex];
+        state.status = 'running';
+        row.status = 'preparing';
+        row.note = undefined;
+      });
+    this.check(signal);
+    if (!host.service.setup().mapping) {
+      await host.alignForBatch(signal, state.samplingMode === 'slide', {
+        reuseAppliedPerspective: true,
+      });
+      this.check(signal);
+      const contextVersion = this.contextVersion(state.cameraId!);
+      if (state.transfer && contextVersion !== state.contextVersion)
+        throw new RobotArmError(
+          'STALE_CONTEXT',
+          'Review the calibration plan again before starting.',
+          409,
+        );
+      state.contextVersion = contextVersion;
+    }
+    const setup = host.service.setup();
+    if (!setup.phoneConnected || !setup.mapping)
+      throw new RobotArmError(
+        'MAPPING_REQUIRED',
+        'Keep the phone page visible and fullscreen',
+        409,
+      );
+  }
   private async prepareCamera(signal: AbortSignal) {
     const state = this.state!;
     const cameraId = state.cameraId!;
@@ -1345,26 +1402,7 @@ export class CalibrationBatch {
         continue;
       }
       if (!choice) {
-        if (state.status === 'waiting')
-          await this.update(() => {
-            state.status = 'running';
-            row.status = 'preparing';
-            row.note = undefined;
-          });
-        if (!host.service.setup().mapping) {
-          await host.alignForBatch(signal, state.samplingMode === 'slide', {
-            reuseAppliedPerspective: true,
-          });
-          this.check(signal);
-          const contextVersion = this.contextVersion(cameraId);
-          if (state.transfer && contextVersion !== state.contextVersion)
-            throw new RobotArmError(
-              'STALE_CONTEXT',
-              'Review the calibration plan again before starting.',
-              409,
-            );
-          state.contextVersion = contextVersion;
-        }
+        await this.ensureBatchMapping(host, signal);
         prepared.push(host);
       }
       await this.update(() => {
@@ -1720,12 +1758,7 @@ export class CalibrationBatch {
             this.check(signal);
             await this.waitForPhone(host, signal);
             if (this.choice) throw new Error('Batch screen changed');
-            if (!host.service.setup().mapping)
-              throw new RobotArmError(
-                'MAPPING_REQUIRED',
-                'Check camera mapping before starting calibration',
-                409,
-              );
+            await this.ensureBatchMapping(host, signal);
             let imaging = host.service.setup().imaging?.state;
             if (imaging !== 'ready' && imaging !== 'unsupported') {
               await this.ensureBatchImaging(state.cameraId!, [row.deviceId]);
@@ -1768,6 +1801,17 @@ export class CalibrationBatch {
                 );
             }
             this.check(signal);
+            const selection = this.selection(state.cameraId!);
+            const estimates = this.estimates(state.cameraId!);
+            // A completed screen supplies a glass-plane reference for the
+            // entire group. Publish it before the next attempt pins its limits.
+            await this.refineInstallationEnvelope(
+              state.cameraId!,
+              selection,
+              estimates,
+              () => this.check(signal),
+            );
+            this.check(signal);
             let session = await host.service.create({
               batch: true,
               drawLogo: state.drawLogo,
@@ -1788,14 +1832,13 @@ export class CalibrationBatch {
             host.service.setBatchTravelHeight(state.transfer?.travelTipZMm);
             if (state.usesSharedSafePosition)
               host.service.setBatchParking(state.id);
-            const selection = this.selection(state.cameraId!);
             /*
              * A screen next to a calibrated one already has a geometric
              * reference, so the batch moves straight to it. Keep the eye-level
              * search as a fallback for the first screen: from a neighbouring
              * screen's parking pose its own tool hides this screen's markers.
              */
-            const estimate = this.estimates(state.cameraId!).get(row.deviceId);
+            const estimate = estimates.get(row.deviceId);
             if (
               state.automaticReference &&
               !this.referenceModelFailed &&

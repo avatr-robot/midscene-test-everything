@@ -188,6 +188,7 @@ it('puts the screen selected in the workspace first in the batch order', async (
 
 it('derives the installation keep-outs from the first calibrated screen', async () => {
   const f = await setup({ teaching: false });
+  await f.store.clearInstallationEnvelope({ ...f.binding, cameraId: 'cam' });
   const workstation = f.store.list().workstation!;
   await f.store.acceptDeviceBinding({
     ...workstation,
@@ -210,6 +211,69 @@ it('derives the installation keep-outs from the first calibrated screen', async 
   expect(teaching?.referencePurpose).toBe('safe-start');
   expect(teaching?.poses.cameraBoundary).toBeDefined();
   expect(teaching?.poses.cameraBoundaryEnd).toBeDefined();
+});
+
+it('refines the probe boundary before opening the next screen attempt', async () => {
+  const f = await setup();
+  const scope = { ...f.binding, cameraId: 'cam' };
+  const probe = f.store.installationEnvelope(scope)!;
+  const { origin, xAxis, yAxis } = f.calibration;
+  const at = (u: number, v: number) => ({
+    x: origin.x + u * xAxis.x + v * yAxis.x,
+    y: origin.y + u * xAxis.y + v * yAxis.y,
+  });
+  const towardCamera = { x: xAxis.x, y: xAxis.y };
+  await f.store.saveInstallationEnvelope({
+    ...probe,
+    cameras: [
+      ...probe.cameras,
+      { cameraId: 'side', role: 'side', towardCamera, foreshortening: 0.4 },
+    ],
+    boundaries: [
+      ...probe.boundaries.filter((boundary) => boundary.normal.y < 0),
+      {
+        cameraId: 'side',
+        point: at(240, 0),
+        normal: towardCamera,
+        source: 'derived-probe',
+      },
+    ],
+  });
+  const target = at(430, 50);
+  const sideDistance = () => {
+    const boundary = f.store
+      .installationEnvelope(scope)!
+      .boundaries.find(({ cameraId }) => cameraId === 'side')!;
+    return (
+      (target.x - boundary.point.x) * boundary.normal.x +
+      (target.y - boundary.point.y) * boundary.normal.y
+    );
+  };
+  const second = f.entries.get('two').host.service;
+  const createSecond = second.create;
+  second.create = rstest.fn(async () => {
+    expect(f.store.installationEnvelope(scope)?.fidelity).toBe('calibrated');
+    // The second screen extends to 450 mm along the first screen's x axis.
+    expect(sideDistance()).toBeCloseTo(-35);
+    return createSecond();
+  });
+
+  await f.start();
+  await rstest.waitFor(() =>
+    expect(f.batch.read()?.items[0].status).toBe('awaiting-acceptance'),
+  );
+  expect(sideDistance()).toBeCloseTo(190);
+  await f.store.acceptDeviceBinding({
+    ...f.store.list().workstation!,
+    deviceId: 'one',
+    calibrationProfileId: f.calibration.id,
+    revision: 0,
+  });
+  f.complete('one');
+  await rstest.waitFor(() =>
+    expect(f.batch.read()?.items[1].status).toBe('awaiting-acceptance'),
+  );
+  expect(second.create).toHaveBeenCalledTimes(1);
 });
 
 it('reads saved screen status without opening a calibration host', async () => {
@@ -814,6 +878,46 @@ it('restores the confirmed travel height of a batch saved by an earlier version'
     ).toHaveBeenLastCalledWith(transfer.travelTipZMm);
     expect(f.starts).toEqual(['one', 'one']);
     expect(f.adapter.movements).toHaveLength(0);
+  } finally {
+    await restored.close();
+  }
+});
+
+it('restores the missing mapping for a retried screen after restarting the batch service', async () => {
+  const f = await setup();
+  await f.start();
+  await rstest.waitFor(() =>
+    expect(f.batch.read()?.items[0].status).toBe('awaiting-acceptance'),
+  );
+  f.complete('one');
+  await rstest.waitFor(() =>
+    expect(f.batch.read()?.items[1].status).toBe('awaiting-acceptance'),
+  );
+  await f.batch.command(f.batch.read()!.revision, 'stop');
+  await f.runtime.recover();
+
+  const host = f.entries.get('two').host;
+  const initialSetup = host.service.setup();
+  let mapped = false;
+  host.service.setup = () => ({
+    ...initialSetup,
+    mapping: mapped ? initialSetup.mapping : undefined,
+  });
+  host.alignForBatch.mockImplementation(async () => {
+    expect(f.starts).toEqual(['one', 'two']);
+    mapped = true;
+  });
+  const restored = new CalibrationBatch(f.devices);
+  try {
+    await restored.command(restored.read()!.revision, 'retry');
+    await rstest.waitFor(() =>
+      expect(restored.read()?.items[1].status).toBe('awaiting-acceptance'),
+    );
+    expect(host.alignForBatch.mock.calls).toEqual([
+      [expect.any(AbortSignal), false, { reuseAppliedPerspective: true }],
+    ]);
+    expect(f.starts).toEqual(['one', 'two', 'two']);
+    expect(restored.read()?.items[0].calibrationProfileId).toBe('saved-one');
   } finally {
     await restored.close();
   }
