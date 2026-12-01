@@ -177,6 +177,9 @@ it('uses both stylus axes to find the landing even when the overhead tip appears
   expect(parallel.issue).toBeUndefined();
   expect(parallel.degraded).toBe(true);
   expect(parallel.warnings).toContain('intersection-angle');
+  // Both views see the shaft along one line: the fix is to separate the
+  // cameras, so the advice names the eye-level one instead of the overhead.
+  expect(parallel.warnings).toContain('narrow-two-view');
   expect(parallel.point?.x).toBeGreaterThan(485);
   expect(parallel.point?.x).toBeLessThan(515);
   expect(parallel.point?.y).toBeGreaterThan(480);

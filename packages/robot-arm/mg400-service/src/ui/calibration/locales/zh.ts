@@ -167,8 +167,11 @@ const calibrationZh: Record<string, string> = {
   'The two-camera view is unclear': '双视角画面不清晰',
   'The estimated landing point is unstable': '估计落点不稳定',
   'Overhead camera about {0}°': '俯视相机约 {0}°',
+  'Two-view angle {0}°': '两视角夹角 {0}°',
   'Lower the overhead camera so it looks more straight down':
     '请把俯视相机再压低一些，尽量正对屏幕',
+  'Move the eye-level camera sideways to widen the angle between the views':
+    '两台相机看过去几乎是同一条线，请把平视相机侧移，拉开两视角夹角',
   'Landing uncertainty ±{0} page units': '落点不确定度 ±{0} 页单位',
   'Travel clearance confirmed': '已确认笔尖高度足够横移',
   'Stylus tip is too low to travel': '笔尖高度不足，需抬升',

@@ -64,6 +64,8 @@ function eyeLevelObservationText(reading: ReferenceObservationDebug) {
 
 /** The server raises this when a single view cannot separate hover from offset. */
 const OBLIQUE_OVERHEAD = 'oblique-overhead';
+/** The server raises this when both views see the stylus along one line. */
+const NARROW_TWO_VIEW = 'narrow-two-view';
 
 /**
  * A degraded point is still worth showing: it steers the search, it just makes
@@ -71,10 +73,24 @@ const OBLIQUE_OVERHEAD = 'oblique-overhead';
  */
 function landingQualityText(landing: ReferenceLandingDebug) {
   const parts: string[] = [];
+  const angle = landing.diagnostics?.angleDeg;
+  if (angle !== undefined && Number.isFinite(angle))
+    parts.push(t('Two-view angle {0}°', [angle.toFixed(1)]));
   const elevation = landing.diagnostics?.placement?.elevationDeg;
   if (elevation !== undefined && Number.isFinite(elevation))
     parts.push(t('Overhead camera about {0}°', [elevation.toFixed(0)]));
-  if (landing.warnings?.includes(OBLIQUE_OVERHEAD))
+  /*
+   * The overlap comes from where the cameras stand, not from how the stylus is
+   * seen, so the actionable advice is to separate them. Aiming the overhead
+   * camera down cannot widen an angle between two viewpoints.
+   */
+  if (landing.warnings?.includes(NARROW_TWO_VIEW))
+    parts.push(
+      t(
+        'Move the eye-level camera sideways to widen the angle between the views',
+      ),
+    );
+  else if (landing.warnings?.includes(OBLIQUE_OVERHEAD))
     parts.push(t('Lower the overhead camera so it looks more straight down'));
   const sigma = landing.sigma
     ? Math.sqrt(Math.max(landing.sigma.xx, landing.sigma.yy))
@@ -125,10 +141,13 @@ export function ReferenceGuidanceProgress({
   else if (reading && reading.visibleGapAboveTarget !== undefined)
     status = confirmed ? 'Hover gap confirmed' : 'Hover gap unconfirmed';
   else if (observationText) status = observationText;
+  const quality = landing ? landingQualityText(landing) : undefined;
   const detail = landing?.issue
-    ? t(landingIssueLabels[landing.issue])
+    ? [t(landingIssueLabels[landing.issue]), quality]
+        .filter(Boolean)
+        .join(' · ')
     : landing?.degraded
-      ? landingQualityText(landing)
+      ? quality
       : reading?.error;
   const evidence = [
     observationText && observationText !== status && t(observationText),

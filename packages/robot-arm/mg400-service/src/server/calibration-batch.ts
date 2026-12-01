@@ -2097,6 +2097,16 @@ export class CalibrationBatch {
       const host = row && this.devices.entries.get(row.deviceId)?.host;
       await host?.service.stop();
       let message = error instanceof Error ? error.message : String(error);
+      // A target the controller cannot reach is a placement problem, not a fault.
+      if (
+        error instanceof RobotArmError &&
+        (error.code === 'UNREACHABLE_TARGET' ||
+          error.code === 'OUT_OF_RANGE' ||
+          (error.code === 'VENDOR_ERROR' &&
+            typeof error.details?.vendorCode === 'number' &&
+            error.details.vendorCode < 0))
+      )
+        message = `The robot could not reach a calibration position near the edge of its reach. Move the stylus toward the target screen and retry. (${error.message})`;
       let savedCalibration: CalibrationProfile | undefined;
       if (
         stopped &&

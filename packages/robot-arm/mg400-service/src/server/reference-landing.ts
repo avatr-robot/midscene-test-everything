@@ -82,6 +82,14 @@ const DEGRADED_MAX_RADIUS = 3000;
 const DEGRADED_REGULARIZATION = 1e-6;
 /** Below this elevation a single view's hover offset is too large to ignore. */
 const OVERHEAD_MIN_ELEVATION_DEG = 56;
+/*
+ * Below this angle the two page lines are almost the same line: the
+ * intersection amplifies their noise by 1/sin(angle), and no filter can put the
+ * result back inside the centring radius. It is a property of where the two
+ * cameras stand, not of how well the stylus is detected, so the operator is
+ * told to separate the views instead of re-aiming one of them.
+ */
+const NARROW_TWO_VIEW_DEG = 10;
 /** The operator is asked to park the tip just above the glass. */
 const NOMINAL_HOVER_MM = 5;
 
@@ -1160,6 +1168,11 @@ export function readReferenceLanding(
       const warnings = [...(views.warnings ?? []), reason];
       if (placement && placement.elevationDeg < OVERHEAD_MIN_ELEVATION_DEG)
         warnings.push('oblique-overhead');
+      if (
+        diagnostics.angleDeg !== undefined &&
+        diagnostics.angleDeg < NARROW_TWO_VIEW_DEG
+      )
+        warnings.push('narrow-two-view');
       return {
         ...accept(fused.point),
         degraded: true,
