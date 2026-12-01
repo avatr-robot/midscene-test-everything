@@ -87,19 +87,15 @@ Configure the touch tool once per arm. All screens use the same tool settings.
 - **Optional** — If marker detection misses the outline, adjust the four corners in **Set Up Perspective** or **Correct Perspective**. If system bars remain visible, follow the page's fullscreen confirmation prompt.
 - **Done when** — Save the perspective and confirm if prompted. The checklist shows **Camera mapping confirmed**.
 
-### 3. Teach Installation
+### 3. Teach Installation Start
 
-- **Required** — For new teaching, enable the arm and enter drag mode as prompted. Record these three poses.
-  - **Reference position.** Hold the tip still 20–50 mm above the screen centre and record it as the minimum travel height.
+- **Required** — For a new installation, enable the arm and enter drag mode as prompted. Record the **installation start**: hold the tip still 20–50 mm above the screen centre.
 
-    ![Reference position and minimum travel height above the screen](./docs/calibration/reference-height.en.svg)
+  ![Reference position and minimum travel height above the screen](./docs/calibration/reference-height.en.svg)
 
-  - **Camera-side boundary.** Record A and B at the reference height, at least 20 mm apart. Keep the reference position and screen on the allowed side, with clearance for the whole arm.
-
-    ![Boundary points A and B separate the camera side from the screen side](./docs/calibration/camera-boundary.en.svg)
-
-- **Optional** — If the installation still matches, choose **Use Saved Teaching** when offered. If there is no live boundary overlay, check the line from A to B directly.
-- **Done when** — Confirm the screen is horizontal, the stylus vertical, and the travel area clear. Select **Save and Calibrate** to open **Screen Calibration**.
+- **Camera-side boundary** — Before locating the first screen reference, the robot checks clearance and probes at its starting height. Once both camera fits pass validation, the controller applies the stylus's planar limits and the two live views show their estimated projections.
+- **Optional** — If the installation still matches, choose **Use Saved Teaching** when offered.
+- **Done when** — Confirm the screen is horizontal, the stylus vertical, and the travel area clear. Select **Save Installation Start** to open **Screen Calibration**.
 
 ### 4. Screen Calibration
 
