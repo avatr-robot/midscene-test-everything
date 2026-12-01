@@ -148,6 +148,10 @@ function fitCalibrationMarkerMapping(
   );
   return {
     webToImage,
+    markerCorners: pairs.map(({ m, image }) => ({
+      id: m.code,
+      corners: image,
+    })),
     markerErrorPx: Math.sqrt(
       squared.reduce((a, b) => a + b, 0) / squared.length,
     ),

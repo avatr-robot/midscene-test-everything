@@ -17,8 +17,10 @@ import {
 import {
   type CalibrationProfile,
   type CalibrationSession,
+  type CameraProbeImage,
   type CartesianPose,
   type DeviceBinding,
+  type InstallationCameraProbe,
   type InstallationEnvelope,
   type ProfileBinding,
   type ProfileData,
@@ -49,6 +51,105 @@ import {
 import { invertMapping } from '../domain/homography.js';
 import { validateScreenMotionSettings } from '../screen-interaction/motion-policy.js';
 import { backupPreviousFile, robotDataRoot } from '../storage/layout.js';
+
+const CAMERA_PROBE_PLANE_TOLERANCE_MM = 0.5;
+const MAX_CAMERA_PROBE_PLANES = 4;
+const MAX_CAMERA_PROBE_SAMPLES = 128;
+
+type CameraProbeBinding = Pick<
+  InstallationCameraProbe,
+  | 'robotProfileId'
+  | 'toolProfileId'
+  | 'cameraId'
+  | 'sideCameraId'
+  | 'overheadSize'
+  | 'sideSize'
+>;
+
+function validCameraProbeImage(image: CameraProbeImage): boolean {
+  return (
+    !!image &&
+    [image.width, image.height].every(
+      (size) => Number.isSafeInteger(size) && size > 1,
+    ) &&
+    [image.verticalFlip, image.horizontalFlip].every(
+      (flip) => flip === undefined || typeof flip === 'boolean',
+    )
+  );
+}
+
+function validInstallationCameraProbe(probe: InstallationCameraProbe): boolean {
+  if (
+    !probe ||
+    ![
+      probe.robotProfileId,
+      probe.toolProfileId,
+      probe.cameraId,
+      probe.sideCameraId,
+    ].every((id) => typeof id === 'string' && id.length > 0) ||
+    probe.cameraId === probe.sideCameraId ||
+    ![probe.robotGeometryRevision, probe.toolGeometryRevision].every(
+      (revision) => Number.isSafeInteger(revision) && revision >= 1,
+    ) ||
+    !validCameraProbeImage(probe.overheadSize) ||
+    !validCameraProbeImage(probe.sideSize) ||
+    typeof probe.sampledAt !== 'string' ||
+    !Number.isFinite(Date.parse(probe.sampledAt)) ||
+    !Number.isFinite(probe.planeZmm) ||
+    !Array.isArray(probe.samples) ||
+    probe.samples.length < 5 ||
+    probe.samples.length > MAX_CAMERA_PROBE_SAMPLES
+  )
+    return false;
+  const q = probe.orientation;
+  if (!q || Math.abs(Math.hypot(q.x, q.y, q.z, q.w) - 1) > 1e-5) return false;
+  if (![q.x, q.y, q.z, q.w].every(Number.isFinite)) return false;
+  return probe.samples.every(
+    (sample) =>
+      sample?.tip &&
+      [sample.tip.x, sample.tip.y, sample.tip.z].every(Number.isFinite) &&
+      Math.abs(sample.tip.z - probe.planeZmm) <=
+        CAMERA_PROBE_PLANE_TOLERANCE_MM &&
+      [sample.overhead, sample.side].every(
+        (point) =>
+          point &&
+          [point.x, point.y].every(
+            (value) => Number.isFinite(value) && value >= 0 && value <= 1000,
+          ),
+      ),
+  );
+}
+
+function sameCameraProbePair(
+  left: CameraProbeBinding,
+  right: CameraProbeBinding,
+): boolean {
+  return (
+    left.robotProfileId === right.robotProfileId &&
+    left.toolProfileId === right.toolProfileId &&
+    left.cameraId === right.cameraId &&
+    left.sideCameraId === right.sideCameraId
+  );
+}
+
+function sameCameraProbeImage(
+  left: CameraProbeImage,
+  right: CameraProbeImage,
+): boolean {
+  return (
+    left.width === right.width &&
+    left.height === right.height &&
+    (left.verticalFlip ?? false) === (right.verticalFlip ?? false) &&
+    (left.horizontalFlip ?? false) === (right.horizontalFlip ?? false)
+  );
+}
+
+function newerCameraProbes(
+  left: InstallationCameraProbe,
+  right: InstallationCameraProbe,
+): number {
+  return Date.parse(right.sampledAt) - Date.parse(left.sampledAt);
+}
 
 export function sharedCalibrationTool(
   profiles: Pick<
@@ -400,6 +501,16 @@ export class ProfileStore {
           );
       }
     }
+    if (
+      parsed.installationCameraProbes !== undefined &&
+      (!Array.isArray(parsed.installationCameraProbes) ||
+        !parsed.installationCameraProbes.every(validInstallationCameraProbe))
+    )
+      throw new RobotArmError(
+        'INVALID_PROFILE_FILE',
+        'Invalid installation camera probe data',
+        500,
+      );
     for (const p of [...parsed.robots, ...parsed.tools, ...parsed.screens])
       if (!Number.isInteger(p.geometryRevision) || p.geometryRevision < 1)
         throw new RobotArmError(
@@ -1112,14 +1223,21 @@ export class ProfileStore {
    * answer: the motion gate then refuses until a probe refreshes it.
    */
   private envelopeStale(envelope: InstallationEnvelope) {
+    const screenMappings = envelope.screenMappingFingerprints;
+    // A batch updates the workstation preview as it switches screens.
+    // Complete per-screen bindings describe the installation throughout.
+    const hasScreenBindings =
+      envelope.screenIds?.length &&
+      envelope.screenIds.every((id) => Boolean(screenMappings?.[id]));
     const fingerprint = this.data.workstation?.vision?.fingerprint;
     if (
+      !hasScreenBindings &&
       envelope.visionFingerprint !== undefined &&
       envelope.visionFingerprint !== fingerprint
     )
       return true;
     if (
-      Object.entries(envelope.screenMappingFingerprints ?? {}).some(
+      Object.entries(screenMappings ?? {}).some(
         ([id, saved]) =>
           this.data.calibrationMappings?.[id]?.mapping.vision.fingerprint !==
           saved,
@@ -1160,7 +1278,30 @@ export class ProfileStore {
       )
       .map((entry) => structuredClone(entry));
   }
-  saveInstallationEnvelope(envelope: InstallationEnvelope) {
+  /** Fixed-camera samples survive screen remapping and envelope replacement. */
+  installationCameraProbes(
+    input: CameraProbeBinding,
+  ): InstallationCameraProbe[] {
+    const robot = this.getRobot(input.robotProfileId);
+    const tool = this.getTool(input.toolProfileId);
+    return structuredClone(
+      (this.data.installationCameraProbes ?? [])
+        .filter(
+          (probe) =>
+            sameCameraProbePair(probe, input) &&
+            probe.robotGeometryRevision === robot.geometryRevision &&
+            probe.toolGeometryRevision === tool.geometryRevision &&
+            sameCameraProbeImage(probe.overheadSize, input.overheadSize) &&
+            sameCameraProbeImage(probe.sideSize, input.sideSize),
+        )
+        .sort(newerCameraProbes),
+    );
+  }
+  saveInstallationEnvelope(
+    envelope: InstallationEnvelope,
+    cameraProbe?: InstallationCameraProbe,
+    guard?: () => void,
+  ) {
     return this.transaction((draft) => {
       if (!envelope.boundaries.length)
         throw new RobotArmError(
@@ -1200,7 +1341,68 @@ export class ProfileStore {
         ),
         structuredClone(envelope),
       ];
-    });
+      if (cameraProbe) {
+        if (
+          !validInstallationCameraProbe(cameraProbe) ||
+          cameraProbe.robotProfileId !== envelope.robotProfileId ||
+          cameraProbe.toolProfileId !== envelope.toolProfileId ||
+          cameraProbe.cameraId !== envelope.cameraId ||
+          cameraProbe.robotGeometryRevision !==
+            envelope.robotGeometryRevision ||
+          cameraProbe.toolGeometryRevision !== envelope.toolGeometryRevision ||
+          !envelope.cameras.some(
+            (camera) =>
+              camera.role === 'overhead' &&
+              camera.cameraId === cameraProbe.cameraId,
+          ) ||
+          !envelope.cameras.some(
+            (camera) =>
+              camera.role === 'side' &&
+              camera.cameraId === cameraProbe.sideCameraId,
+          ) ||
+          (envelope.probe &&
+            Math.abs(cameraProbe.planeZmm - envelope.probe.planeZmm) >
+              CAMERA_PROBE_PLANE_TOLERANCE_MM)
+        )
+          throw new RobotArmError(
+            'INVALID_ARGUMENT',
+            'Camera probe must match the installation envelope',
+            409,
+          );
+        const otherPairs: InstallationCameraProbe[] = [];
+        const sameGeometry = [structuredClone(cameraProbe)];
+        for (const saved of draft.installationCameraProbes ?? []) {
+          if (!sameCameraProbePair(saved, cameraProbe)) {
+            otherPairs.push(saved);
+            continue;
+          }
+          if (
+            saved.robotGeometryRevision === cameraProbe.robotGeometryRevision &&
+            saved.toolGeometryRevision === cameraProbe.toolGeometryRevision &&
+            sameCameraProbeImage(
+              saved.overheadSize,
+              cameraProbe.overheadSize,
+            ) &&
+            sameCameraProbeImage(saved.sideSize, cameraProbe.sideSize)
+          )
+            sameGeometry.push(saved);
+        }
+        const recentPlanes: InstallationCameraProbe[] = [];
+        for (const probe of sameGeometry.sort(newerCameraProbes)) {
+          if (
+            recentPlanes.some(
+              (saved) =>
+                Math.abs(saved.planeZmm - probe.planeZmm) <=
+                CAMERA_PROBE_PLANE_TOLERANCE_MM,
+            )
+          )
+            continue;
+          recentPlanes.push(probe);
+          if (recentPlanes.length === MAX_CAMERA_PROBE_PLANES) break;
+        }
+        draft.installationCameraProbes = [...otherPairs, ...recentPlanes];
+      }
+    }, guard);
   }
   clearInstallationEnvelope(input: {
     robotProfileId: string;
@@ -1518,7 +1720,23 @@ export class ProfileStore {
           'Configure the workstation first',
           409,
         );
-      if (target !== 'robot') binding.vision = undefined;
+      if (target !== 'robot') {
+        binding.vision = undefined;
+        draft.installationEnvelopes = draft.installationEnvelopes?.filter(
+          (envelope) =>
+            envelope.cameraId !== binding.cameraId &&
+            (target !== 'camera' ||
+              !envelope.cameras.some(
+                ({ cameraId }) => cameraId === binding.cameraId,
+              )),
+        );
+      }
+      if (target === 'camera')
+        draft.installationCameraProbes = draft.installationCameraProbes?.filter(
+          (probe) =>
+            probe.cameraId !== binding.cameraId &&
+            probe.sideCameraId !== binding.cameraId,
+        );
       if (target !== 'camera') {
         const profile =
           target === 'robot'

@@ -747,6 +747,34 @@ export interface InstallationEnvelope {
   /** Persisted mappings used to project the covered screen outlines. */
   screenMappingFingerprints?: Record<string, string>;
 }
+/** Dimensions and capture transform of the full image used by a probe. */
+export interface CameraProbeImage {
+  width: number;
+  height: number;
+  verticalFlip?: boolean;
+  horizontalFlip?: boolean;
+}
+/** One verified plane of fixed-camera observations in an installation. */
+export interface InstallationCameraProbe {
+  robotProfileId: string;
+  toolProfileId: string;
+  cameraId: string;
+  sideCameraId: string;
+  robotGeometryRevision: number;
+  toolGeometryRevision: number;
+  overheadSize: CameraProbeImage;
+  sideSize: CameraProbeImage;
+  sampledAt: string;
+  planeZmm: number;
+  orientation: Quaternion;
+  samples: {
+    /** Controller position converted to the calibration tool's contact frame. */
+    tip: Vector3;
+    /** Measured image positions in whole-frame 0–1000 coordinates. */
+    overhead: ScreenPoint;
+    side: ScreenPoint;
+  }[];
+}
 export interface InstallationTeachingDraft {
   id: string;
   context: string;
@@ -769,6 +797,8 @@ export interface ProfileData {
   installationTeachings?: InstallationTeaching[];
   /** Motion envelopes derived from the screens and a probe. */
   installationEnvelopes?: InstallationEnvelope[];
+  /** Measured camera data kept independently of the screen group. */
+  installationCameraProbes?: InstallationCameraProbe[];
   screenTargets?: {
     id: string;
     cameraId: string;
