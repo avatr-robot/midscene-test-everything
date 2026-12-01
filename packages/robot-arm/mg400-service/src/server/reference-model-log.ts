@@ -44,7 +44,14 @@ export async function logReferenceObservation<
   inspection: Promise<T>,
 ): Promise<T> {
   const { auditFile, attemptId, screenId } = scope;
-  const { overhead, side, clearanceCheck, landingCheck } = observation;
+  const {
+    overhead,
+    side,
+    clearanceCheck,
+    clearanceLift,
+    clearanceReference,
+    landingCheck,
+  } = observation;
   if (
     !auditFile ||
     !side ||
@@ -83,6 +90,15 @@ export async function logReferenceObservation<
           capturedAt,
           sideCapturedAt: side.capturedAt,
           clearanceCheck,
+          clearanceLift: clearanceLift && {
+            sideCapturedAt: clearanceLift.side.capturedAt,
+            liftedMm: clearanceLift.liftedMm,
+          },
+          clearanceReference: clearanceReference && {
+            capturedAt: clearanceReference.overhead.capturedAt,
+            sideCapturedAt: clearanceReference.side.capturedAt,
+            deltaZMm: clearanceReference.deltaZMm,
+          },
           landingCheck,
           files,
           reading,

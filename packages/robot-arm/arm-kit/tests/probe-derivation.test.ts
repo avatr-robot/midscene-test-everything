@@ -3,7 +3,10 @@ import {
   type ProbeObservation,
   probePattern,
 } from '../src/calibration/camera-envelope.js';
-import { deriveProbeEnvelopeFromProbe } from '../src/calibration/probe-derivation.js';
+import {
+  deriveProbeEnvelopeFromFits,
+  deriveProbeEnvelopeFromProbe,
+} from '../src/calibration/probe-derivation.js';
 import type { CameraCorrection } from '../src/contracts.js';
 
 interface Vec {
@@ -193,4 +196,41 @@ it('includes every mapped outline in the probe envelope', () => {
   });
   expect(derivation?.quads).toHaveLength(2);
   expect(derivation?.boundaries[1].point.y).toBeGreaterThan(125);
+});
+
+it('updates the screen boundary using the same measured camera fits', () => {
+  const cameraIds = { overhead: 'top-cam', side: 'front-cam' };
+  const first = deriveProbeEnvelopeFromProbe({
+    correction,
+    observations,
+    cameraIds,
+    probeZmm: 10,
+  })!;
+  const input = {
+    correction,
+    cameraIds,
+    probeZmm: 10,
+    overhead: first.overhead,
+    side: first.side,
+  };
+  const unchanged = deriveProbeEnvelopeFromFits(input)!;
+  expect(unchanged.boundaries).toEqual(first.boundaries);
+  const [topLeft, topRight, bottomRight, bottomLeft] = page.map((point) =>
+    overhead({ ...point, y: point.y + 100 }),
+  );
+  const moved = deriveProbeEnvelopeFromFits({
+    ...input,
+    correction: {
+      ...correction,
+      points: { topLeft, topRight, bottomRight, bottomLeft },
+    },
+  })!;
+  expect(moved.boundaries[1].point.y).toBeGreaterThan(125);
+  expect(moved.fingerprint).not.toBe(unchanged.fingerprint);
+  expect(
+    deriveProbeEnvelopeFromFits({
+      ...input,
+      overhead: { ...first.overhead, validationHomographies: [] },
+    }),
+  ).toBeUndefined();
 });

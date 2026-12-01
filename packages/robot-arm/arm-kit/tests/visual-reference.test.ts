@@ -23,6 +23,50 @@ const tipFor = (value: CartesianPose) => ({
   y: 500 + value.positionMm.y * 2,
 });
 
+it.each([true, false])(
+  'reaches the screen from an ambiguous landing and requires a fresh hover (%s)',
+  async (hoverVisible) => {
+    let current = pose(80, -10);
+    let capture = 0;
+    const legs: number[] = [];
+    const search = findVisualReference({
+      start: current,
+      coarseApproach: { target: { x: 0, y: 0 }, canSee: () => true },
+      observeLanding: async ({ confirmHover }) => {
+        const image = { tip: tipFor(current) };
+        const near =
+          Math.hypot(current.positionMm.x, current.positionMm.y) <= 4;
+        return {
+          capturedAt: ++capture,
+          mappingEpoch: 1,
+          recoveryClear: true,
+          images: { overhead: image, side: image },
+          tip: near ? tipFor(current) : undefined,
+          hovering: near && confirmHover && hoverVisible,
+        };
+      },
+      canMove: () => true,
+      move: async (target) => {
+        legs.push(
+          Math.hypot(
+            target.positionMm.x - current.positionMm.x,
+            target.positionMm.y - current.positionMm.y,
+          ),
+        );
+        current = target;
+        return target;
+      },
+    });
+    if (hoverVisible) await expect(search).resolves.toEqual(pose(0, 0));
+    else
+      await expect(search).rejects.toThrow(
+        'confirm a stable landing and hover',
+      );
+    expect(legs.length).toBeGreaterThan(2);
+    expect(Math.max(...legs)).toBeLessThanOrEqual(25.001);
+  },
+);
+
 it('servos the stylus from an off-centre visible start into the middle of the screen', async () => {
   let current = pose(80, -40);
   const moves: CartesianPose[] = [];

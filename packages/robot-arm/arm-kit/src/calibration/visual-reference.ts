@@ -72,6 +72,8 @@ const MAX_STEP_MM = 12;
 const MAX_STEPS = 30;
 const MAX_TRAVEL_MM = 300;
 const LANDING_COARSE_STEP_MM = 25;
+const PROBE_CENTER_TOLERANCE_MM = 5;
+const PROBE_CENTER_MAX_STEPS = 8;
 const LANDING_REPEAT_TOLERANCE = 35;
 const LANDING_PROBE_MM = 12;
 const LANDING_CENTER_CORRECTION_MM = 6;
@@ -146,7 +148,13 @@ function overheadCenter(outline: readonly WebPoint[]) {
 export interface VisualReferenceStep {
   /** 1-based across the whole search; the two axis probes come first. */
   index: number;
-  kind: 'probe-x' | 'probe-y' | 'servo' | 'landing-probe' | 'center-correction';
+  kind:
+    | 'coarse-approach'
+    | 'probe-x'
+    | 'probe-y'
+    | 'servo'
+    | 'landing-probe'
+    | 'center-correction';
   /** Pose-to-pose motion, excluding the observation that follows it. */
   moveMs: number;
   /** The observation after the move, which is one model round trip. */
@@ -167,6 +175,11 @@ type VisualReferenceTracking =
       initialTip?: WebPoint;
     }
   | {
+      /** Projected center for coarse travel only, at the measured probe height. */
+      coarseApproach?: {
+        target: WebPoint;
+        canSee(pose: CartesianPose): boolean;
+      };
       /** Fresh dual-camera estimate of where the stylus reaches the page. */
       observeLanding(check: {
         detail: boolean;
@@ -364,16 +377,88 @@ export async function findVisualReference(
       );
     }
   };
+  let travel = 0;
+  let stepIndex = 0;
+  let firstReading = landing ? await look() : undefined;
+  const coarse = landing ? options.coarseApproach : undefined;
+  if (coarse && firstReading) {
+    const epoch = firstReading.mappingEpoch;
+    if (firstReading.recoveryClear === true) remember(firstReading);
+    for (let step = 0; step < PROBE_CENTER_MAX_STEPS; step++) {
+      const estimate = landingEstimate(firstReading);
+      const dx = coarse.target.x - pose.positionMm.x;
+      const dy = coarse.target.y - pose.positionMm.y;
+      const distance = Math.hypot(dx, dy);
+      if (
+        distance <= PROBE_CENTER_TOLERANCE_MM ||
+        (estimate && gradeLanding(estimate)) ||
+        firstReading.recoveryClear !== true ||
+        !firstReading.images?.overhead?.tip ||
+        !firstReading.images.side?.tip ||
+        epoch === undefined
+      )
+        break;
+      const scale = Math.min(1, LANDING_COARSE_STEP_MM / distance);
+      const target = [scale, scale / 2, scale / 4]
+        .filter((factor) => distance * factor >= 1)
+        .map(
+          (factor): CartesianPose => ({
+            ...start,
+            positionMm: {
+              ...start.positionMm,
+              x: pose.positionMm.x + dx * factor,
+              y: pose.positionMm.y + dy * factor,
+            },
+          }),
+        )
+        .find((candidate) => coarse.canSee(candidate) && canMove(candidate));
+      if (!target) break;
+      travel += Math.hypot(
+        target.positionMm.x - pose.positionMm.x,
+        target.positionMm.y - pose.positionMm.y,
+      );
+      if (travel > MAX_TRAVEL_MM)
+        throw failed(
+          'Visual reference search reached the installation travel limit.',
+          true,
+        );
+      const moveStarted = performance.now();
+      pose = await move(target, pose);
+      const moveMs = performance.now() - moveStarted;
+      if (!sameLandingPlane(start, pose)) throw landingUnavailable();
+      const observeStarted = performance.now();
+      const next = await look();
+      if (!next || next.recoveryClear !== true) throw landingUnavailable(next);
+      if (next.mappingEpoch !== epoch)
+        throw failed(
+          'The screen moved during reference positioning. Recheck travel clearance and retry.',
+          true,
+        );
+      firstReading = next;
+      remember(next);
+      const measured = landingEstimate(next);
+      stepIndex += 1;
+      if (measured)
+        onStep?.({
+          index: stepIndex,
+          kind: 'coarse-approach',
+          moveMs: Math.round(moveMs),
+          observeMs: Math.round(performance.now() - observeStarted),
+          error: Math.round(errorFromCenter(measured) * 10) / 10,
+          rangeError: Math.round(rangeError(measured) * 10) / 10,
+          evidence: 'frame',
+        });
+    }
+  }
+
   const initial = landing
-    ? landingEstimate(await look())
+    ? landingEstimate(firstReading)
     : options.initialTip
       ? { tip: options.initialTip, hovering: false }
       : await options.observe();
   if (!initial) throw landingUnavailable();
   let view: LandingEstimate = initial;
   if (landing) remember(initial);
-  let travel = 0;
-  let stepIndex = 0;
   let probeUsed = false;
   let centerCorrectionUsed = false;
   const cameraMotion: Partial<
@@ -828,6 +913,17 @@ export async function findVisualReference(
     } else if (++withoutProgress >= 3) {
       if (landing && gradeLanding(view) === 'approximate')
         return success('approximate');
+      if (
+        landing &&
+        (view.diagnostics?.rejectedBy === 'intersection-angle' ||
+          view.diagnostics?.rejectedBy === 'axis-perturbation') &&
+        (await takeLandingProbe({ ...view, retryNearby: true }))
+      ) {
+        if (await confirm()) return success('precise');
+        best = errorFromCenter(view);
+        withoutProgress = 0;
+        continue;
+      }
       throw failed(
         'The stylus did not move closer to the selected screen.',
         landing,

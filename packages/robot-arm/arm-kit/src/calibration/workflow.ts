@@ -43,6 +43,7 @@ import {
   type CalibrationProfile,
   type CameraCorrection,
   type CartesianPose,
+  type InstallationCameraProbe,
   type InstallationEnvelope,
   RobotArmError,
   type ScreenMotionSettings,
@@ -80,6 +81,7 @@ import {
   sameLayout,
   sameLayoutGeometry,
 } from './phone/session.js';
+import { probeReferenceApproach } from './probe-derivation.js';
 import { runCameraProbe } from './probe-session.js';
 import { knownScreenTravelHeight, pageOrderedQuad } from './screen-position.js';
 import { CalibrationSetup, calibrationGeometryKey } from './setup.js';
@@ -135,6 +137,10 @@ function trailingRecoveryCount(
  */
 const BOOTSTRAP_LIFT_STEP_MM = 10;
 const BOOTSTRAP_MAX_LIFT_MM = 60;
+const SAVED_PROBE_ALIGNMENT_STEP_MM = 6;
+const SAVED_PROBE_ALIGNMENT_MAX_MM = 18;
+const SAVED_PROBE_PROJECTION_TOLERANCE = 25;
+const SAVED_PROBE_HEIGHT_TOLERANCE_MM = 3;
 /**
  * An "unknown" height answer gets a tighter budget than a measured "too-low":
  * one or two steps usually turn a marginal gap into a visible one.
@@ -216,6 +222,12 @@ export interface ReferenceClearanceCheck {
   detail: boolean;
   sideTip?: WebPoint;
   tipZMm?: number;
+  /** The measured projection puts the tip at the overhead frame edge. */
+  overheadReentry?: true;
+  /** Controller readback of the preceding lift at the same XY. */
+  liftedMm?: number;
+  /** A confirmed reading in this probe and the measured change in tip height. */
+  previousClearance?: { capturedAt: number; deltaZMm: number };
 }
 
 export interface ReferenceLandingCheck {
@@ -237,6 +249,8 @@ export interface ReferenceInspection {
   sideTip?: WebPoint;
   landing?: ReferenceLandingDebug;
   timing?: ReferenceObservationTiming;
+  usedPreviousClearance?: boolean;
+  cameraFrames?: Pick<InstallationCameraProbe, 'overheadSize' | 'sideSize'>;
 }
 
 export interface ReferencePositioningOptions {
@@ -2877,13 +2891,14 @@ export class CalibrationWorkflow {
   private async probeCameraEnvelope(args: {
     host: AutomaticCaptureHost &
       Required<Pick<AutomaticCaptureHost, 'preflight'>>;
-    inspect: () => Promise<ReferenceInspection>;
+    inspect: (pose: CartesianPose) => Promise<ReferenceInspection>;
     move: AutomaticCaptureHost['move'];
     tool: ToolProfile;
     motion: Pick<ScreenMotionSettings, 'actionSpeed' | 'actionAcceleration'>;
     signal: AbortSignal;
     check: () => void;
     sideCameraId?: string;
+    preferredCenter?: WebPoint;
   }) {
     const input = this.input!;
     const correction = this.options.vision.getCorrection?.();
@@ -2907,6 +2922,10 @@ export class CalibrationWorkflow {
         return id && fingerprint ? [[id, fingerprint] as const] : [];
       }),
     );
+    const probeStarted = performance.now();
+    let cameraFrames: ReferenceInspection['cameraFrames'];
+    let orientation: CartesianPose['orientation'] | undefined;
+    let consistentCapture = true;
     const probe = await runCameraProbe({
       host: {
         read: () => args.host.read(),
@@ -2934,8 +2953,20 @@ export class CalibrationWorkflow {
         overhead: input.cameraId,
         ...(args.sideCameraId ? { side: args.sideCameraId } : {}),
       },
-      observe: async () => {
-        const view = await args.inspect();
+      preferredCenter: args.preferredCenter,
+      observe: async (pose) => {
+        const view = await args.inspect(pose);
+        if (
+          !view.cameraFrames ||
+          (cameraFrames &&
+            semanticJson(cameraFrames) !== semanticJson(view.cameraFrames)) ||
+          (orientation &&
+            quaternionDistance(pose.orientation, orientation) >
+              REFERENCE_ORIENTATION_TOLERANCE_RAD)
+        )
+          consistentCapture = false;
+        cameraFrames ??= view.cameraFrames;
+        orientation ??= pose.orientation;
         return {
           overheadTip: view.overheadTip,
           sideTip: view.sideTip,
@@ -3026,19 +3057,40 @@ export class CalibrationWorkflow {
     };
     // The surrounding collection already owns the runtime's motion lease.
     args.check();
-    await store.saveInstallationEnvelope(envelope);
+    const cameraProbe: InstallationCameraProbe | undefined =
+      side && args.sideCameraId && consistentCapture && cameraFrames
+        ? {
+            robotProfileId: input.robotProfileId,
+            toolProfileId: input.toolProfileId,
+            robotGeometryRevision: robot.geometryRevision,
+            toolGeometryRevision: args.tool.geometryRevision,
+            cameraId: input.cameraId,
+            sideCameraId: args.sideCameraId,
+            ...cameraFrames,
+            sampledAt: envelope.derivedAt,
+            planeZmm: probe.planeZmm,
+            orientation: probe.orientation,
+            samples: probe.observations.flatMap(({ tip, overhead, side }) =>
+              overhead && side ? [{ tip, overhead, side }] : [],
+            ),
+          }
+        : undefined;
+    await store.saveInstallationEnvelope(envelope, cameraProbe);
     args.check();
     debug(
       `Camera-side envelope measured ${JSON.stringify({
         attemptId: input.cameraId,
         planeZmm: probe.planeZmm,
         attempts: probe.attempts,
+        moves: probe.poses.length,
+        durationMs: Math.round(performance.now() - probeStarted),
         boundaries: probe.derivation.boundaries.map(({ role, offsetMm }) => ({
           role,
           offsetMm,
         })),
       })}`,
     );
+    return envelope;
   }
   private async capturePoints(
     checkpoint?: FastSamplingCheckpoint,
@@ -3889,7 +3941,6 @@ export class CalibrationWorkflow {
   ) {
     const { onPhase } = options;
     const bootstrap = options.bootstrap === true;
-    const assertedClearance = options.assertedClearance === true;
     const s = this.require(id);
     if (
       s.stage !== 'ready' ||
@@ -4014,7 +4065,6 @@ export class CalibrationWorkflow {
     let markerWaitMs = 0;
     let referenceFailure: { code: string; message: string } | undefined;
     let referenceQuality: ReferenceQuality | undefined;
-    let probePublished = false;
     let bootstrapLiftedMm = 0;
     const timeReference = (event: string, ms: number) => {
       const entry = referenceTiming.get(event) ?? { count: 0, ms: 0 };
@@ -4066,14 +4116,27 @@ export class CalibrationWorkflow {
         ) => {
           assertMarkers();
           const started = performance.now();
-          const inspection = await observe(
-            mapping,
-            centered,
-            observationSignal,
-            tipOnly,
-            clearanceCheck,
-            landingCheck,
-          );
+          const observeCurrent = () =>
+            observe(
+              mapping,
+              centered,
+              observationSignal,
+              tipOnly,
+              clearanceCheck,
+              landingCheck,
+            );
+          const inspection = await observeCurrent().catch((error: unknown) => {
+            if (
+              !isRobotArmError(error) ||
+              error.details?.referenceObservationExpired !== true
+            )
+              throw error;
+            assertMarkers();
+            debug(
+              `Reference observation expired; recapturing at rest for ${s.id}`,
+            );
+            return observeCurrent();
+          });
           timeReference('observe', performance.now() - started);
           if (inspection.timing) {
             timeReference('capture', inspection.timing.captureMs);
@@ -4151,38 +4214,139 @@ export class CalibrationWorkflow {
             maximumPositionErrorMm: REFERENCE_POSITION_TOLERANCE_MM,
           });
         let searchStart = start;
+        let measuredApproach: ReturnType<typeof probeReferenceApproach>;
         if (bootstrap) {
           const observeClearance = async (
             pose: CartesianPose,
-            reportDetail = false,
+            preparing = false,
+            liftedMm?: number,
+            previousClearance?: ReferenceClearanceCheck['previousClearance'],
+            overheadReentry?: true,
           ) => {
             const tipZMm = contactPoint(pose, tool.offsetMm).z;
-            const full = await inspect(false, false, { detail: false, tipZMm });
-            if (full.travelClearance && full.travelClearance !== 'unknown')
+            const full = await inspect(false, false, {
+              detail: false,
+              tipZMm,
+              overheadReentry,
+            });
+            if (
+              (full.travelClearance === 'clear' &&
+                full.sideTip &&
+                (full.overheadTip || overheadReentry)) ||
+              (!preparing && full.travelClearance === 'too-low')
+            )
               return full;
-            if (reportDetail) onPhase?.('rechecking-height');
+            if (preparing) onPhase?.('rechecking-height');
             const detail = await inspect(false, false, {
               detail: true,
               sideTip: full.sideTip,
               tipZMm,
+              liftedMm,
+              previousClearance,
+              overheadReentry,
             });
-            // Both observations were captured at the same stopped pose. A
-            // side-focused detail pass may omit an otherwise visible top tip.
+            // Only two low readings justify the larger recovery lift budget.
+            // Opposing readings do not confirm clearance either.
+            const disagreeOnLow =
+              (full.travelClearance === 'too-low') !==
+              (detail.travelClearance === 'too-low');
+            let currentFull: ReferenceInspection | undefined = full;
+            try {
+              full.check();
+            } catch (error) {
+              if (
+                !isRobotArmError(error) ||
+                error.details?.referenceObservationExpired !== true
+              )
+                throw error;
+              currentFull = undefined;
+            }
+            // A comparison includes the tip at an older XY. Prefer tip
+            // coordinates read from the unambiguous, current-only images.
+            const [primaryTip, fallbackTip] =
+              detail.usedPreviousClearance && currentFull
+                ? [currentFull, detail]
+                : [detail, currentFull];
             return {
               ...detail,
-              overheadTip: detail.overheadTip ?? full.overheadTip,
-              sideTip: detail.sideTip ?? full.sideTip,
+              travelClearance:
+                preparing && disagreeOnLow
+                  ? ('unknown' as const)
+                  : detail.travelClearance,
+              overheadTip: primaryTip.overheadTip ?? fallbackTip?.overheadTip,
+              sideTip: primaryTip.sideTip ?? fallbackTip?.sideTip,
             };
           };
 
-          const prepareClearance = async (allowAssertion: boolean) => {
-            const liftOptions = {
-              speed: motion.actionSpeed,
-              acceleration: motion.actionAcceleration,
+          const travelOptions = {
+            speed: motion.actionSpeed,
+            acceleration: motion.actionAcceleration,
+          };
+          const assertSearchPose = async () => {
+            if (!near(await host.read(), searchStart))
+              throw new RobotArmError(
+                'NOT_READY',
+                'The robot moved after the reference positioning check.',
+                409,
+              );
+          };
+          const liftReferenceTip = async (mm: number) => {
+            const before = searchStart;
+            const target = {
+              ...before,
+              positionMm: {
+                ...before.positionMm,
+                z: before.positionMm.z + mm,
+              },
             };
+            if (workspace && !within(target.positionMm, workspace))
+              throw new RobotArmError(
+                'NOT_READY',
+                'The visible start leaves no room to lift clear of the screens.',
+                409,
+              );
+            await assertSearchPose();
+            await host.preflight([target], travelOptions);
+            onPhase?.('lifting');
+            const actual = await move(target, {
+              ...travelOptions,
+              referenceTravel: {
+                attemptId: s.id,
+                direction: 'approach',
+                leg: 'lift',
+              },
+            });
+            if (!actual)
+              throw new RobotArmError(
+                'NOT_READY',
+                'The robot did not settle after lifting from the visible start.',
+                409,
+              );
+            searchStart = actual;
+            bootstrapLiftedMm += mm;
+            const beforeTip = contactPoint(before, tool.offsetMm);
+            const afterTip = contactPoint(actual, tool.offsetMm);
+            if (
+              afterTip.z > beforeTip.z &&
+              Math.hypot(afterTip.x - beforeTip.x, afterTip.y - beforeTip.y) <=
+                REFERENCE_POSITION_TOLERANCE_MM &&
+              quaternionDistance(actual.orientation, before.orientation) <=
+                REFERENCE_ORIENTATION_TOLERANCE_RAD
+            )
+              return afterTip.z - beforeTip.z;
+          };
+          const prepareClearance = async (
+            firstReading?: ReferenceInspection,
+            targetZ?: number,
+          ) => {
+            let measuredLiftMm: number | undefined;
+            let priorReading = firstReading;
             for (;;) {
               onPhase?.('checking-height');
-              const view = await observeClearance(searchStart, true);
+              const view =
+                priorReading ??
+                (await observeClearance(searchStart, true, measuredLiftMm));
+              priorReading = undefined;
               const travelClearance = view.travelClearance ?? 'unknown';
               debug(
                 `Reference travel clearance ${JSON.stringify({
@@ -4194,7 +4358,14 @@ export class CalibrationWorkflow {
                 })}`,
               );
               const uncertain = travelClearance === 'unknown';
-              if (travelClearance === 'clear' || (uncertain && allowAssertion))
+              if (travelClearance === 'clear') return view;
+              const remainingToTarget =
+                targetZ === undefined
+                  ? Number.POSITIVE_INFINITY
+                  : targetZ - contactPoint(searchStart, tool.offsetMm).z;
+              // Read the saved plane before lifting past it. The ordinary
+              // probe can continue its clearance search if this is unknown.
+              if (remainingToTarget <= REFERENCE_POSITION_TOLERANCE_MM)
                 return view;
 
               const liftLimit = uncertain
@@ -4213,57 +4384,344 @@ export class CalibrationWorkflow {
                   409,
                   { travelClearance, liftedMm: bootstrapLiftedMm },
                 );
-              const lifted = {
-                ...searchStart,
-                positionMm: {
-                  ...searchStart.positionMm,
-                  z: searchStart.positionMm.z + BOOTSTRAP_LIFT_STEP_MM,
-                },
-              };
-              if (workspace && !within(lifted.positionMm, workspace))
-                throw new RobotArmError(
-                  'NOT_READY',
-                  'The visible start leaves no room to lift clear of the screens.',
-                  409,
-                );
-              await host.preflight([lifted], liftOptions);
-              onPhase?.('lifting');
-              const actual = await move(lifted, {
-                ...liftOptions,
-                referenceTravel: {
-                  attemptId: s.id,
-                  direction: 'approach',
-                  leg: 'lift',
-                },
-              });
-              if (!actual)
-                throw new RobotArmError(
-                  'NOT_READY',
-                  'The robot did not settle after lifting from the visible start.',
-                  409,
-                );
-              searchStart = actual;
-              bootstrapLiftedMm += BOOTSTRAP_LIFT_STEP_MM;
+              const edgeMargin = Math.min(
+                ...[view.overheadTip, view.sideTip].flatMap(({ x, y }) => [
+                  x,
+                  y,
+                  1000 - x,
+                  1000 - y,
+                ]),
+              );
+              const liftMm =
+                edgeMargin < SAVED_PROBE_PROJECTION_TOLERANCE
+                  ? BOOTSTRAP_LIFT_STEP_MM / 2
+                  : BOOTSTRAP_LIFT_STEP_MM;
+              measuredLiftMm = await liftReferenceTip(
+                Math.min(
+                  liftMm,
+                  liftLimit - bootstrapLiftedMm,
+                  remainingToTarget,
+                ),
+              );
             }
           };
 
-          if (probePublished) {
-            await prepareClearance(assertedClearance);
-          } else {
-            await this.runtime.withProbeWindow(async () => {
+          const correction = this.options.vision.getCorrection?.();
+          const savedProbe = store.installationEnvelope(input);
+          const approach = probeReferenceApproach(
+            savedProbe,
+            correction,
+            options.sideCameraId,
+          );
+          const independentlyCleared = (
+            pose: CartesianPose,
+            view: ReferenceInspection,
+          ) => {
+            const capturedAt = view.timing?.capturedAt;
+            if (
+              view.travelClearance === 'clear' &&
+              !view.usedPreviousClearance &&
+              view.overheadTip &&
+              view.sideTip &&
+              capturedAt !== undefined
+            )
+              return {
+                tipZMm: contactPoint(pose, tool.offsetMm).z,
+                orientation: pose.orientation,
+                capturedAt,
+              };
+          };
+          await this.runtime.withProbeWindow(async () => {
+            if (
+              savedProbe?.screenIds?.length &&
+              savedProbe.screenIds.every(
+                (id) => savedProbe.screenMappingFingerprints?.[id],
+              ) &&
+              approach
+            ) {
+              const origin = contactPoint(searchStart, tool.offsetMm);
+              const dz = approach.planeZmm - origin.z;
+              const frameMargin = ({ x, y }: WebPoint) =>
+                Math.min(x, y, 1000 - x, 1000 - y);
+              const accepts = (point: typeof origin, margin = 0) => {
+                const result = approach.project(point);
+                return (
+                  boundaryExcessMm(point, approach.boundaries) <= 0 &&
+                  !!result &&
+                  [result.overhead, result.side].every(
+                    (image) => frameMargin(image) >= margin,
+                  )
+                );
+              };
+              const cleared = (
+                view: ReferenceInspection,
+              ): view is ReferenceInspection &
+                Required<
+                  Pick<ReferenceInspection, 'overheadTip' | 'sideTip'>
+                > =>
+                view.travelClearance === 'clear' &&
+                !!view.overheadTip &&
+                !!view.sideTip;
+              let target = origin;
+              if (
+                !accepts(origin, SAVED_PROBE_PROJECTION_TOLERANCE) &&
+                dz > REFERENCE_POSITION_TOLERANCE_MM
+              ) {
+                // Find a short move toward the projected screen that will also
+                // leave room for reprojection error when lifting into the view.
+                const dx = approach.center.x - origin.x;
+                const dy = approach.center.y - origin.y;
+                const distance = Math.hypot(dx, dy);
+                if (distance >= 1) {
+                  for (
+                    let mm = SAVED_PROBE_ALIGNMENT_STEP_MM;
+                    mm <= SAVED_PROBE_ALIGNMENT_MAX_MM;
+                    mm += SAVED_PROBE_ALIGNMENT_STEP_MM
+                  ) {
+                    const factor = Math.min(1, mm / distance);
+                    const candidate = {
+                      ...origin,
+                      x: origin.x + dx * factor,
+                      y: origin.y + dy * factor,
+                    };
+                    if (accepts(candidate, SAVED_PROBE_PROJECTION_TOLERANCE)) {
+                      target = candidate;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (
+                dz >= -SAVED_PROBE_HEIGHT_TOLERANCE_MM &&
+                dz <= BOOTSTRAP_MAX_LIFT_MM &&
+                boundaryExcessMm(origin, approach.boundaries) <= 0 &&
+                accepts(
+                  target,
+                  target === origin && dz >= -REFERENCE_POSITION_TOLERANCE_MM
+                    ? 0
+                    : SAVED_PROBE_PROJECTION_TOLERANCE,
+                )
+              ) {
+                const reentering =
+                  target !== origin &&
+                  Math.abs(dz) <= SAVED_PROBE_HEIGHT_TOLERANCE_MM;
+                const nearOverheadEdge = (
+                  projected: NonNullable<ReturnType<typeof approach.project>>,
+                ) =>
+                  frameMargin(projected.overhead) <
+                    SAVED_PROBE_PROJECTION_TOLERANCE &&
+                  frameMargin(projected.side) >= 0;
+                let alignmentClearance: ReturnType<typeof independentlyCleared>;
+                const alignmentView = async (liftedMm?: number) => {
+                  const tip = contactPoint(searchStart, tool.offsetMm);
+                  const predicted = approach.project(tip);
+                  const anchor = alignmentClearance;
+                  const deltaZMm = anchor
+                    ? tip.z - anchor.tipZMm
+                    : Number.POSITIVE_INFINITY;
+                  const comparison =
+                    anchor &&
+                    deltaZMm >= -REFERENCE_POSITION_TOLERANCE_MM &&
+                    deltaZMm <= BOOTSTRAP_MAX_LIFT_MM &&
+                    quaternionDistance(
+                      searchStart.orientation,
+                      anchor.orientation,
+                    ) <= REFERENCE_ORIENTATION_TOLERANCE_RAD
+                      ? { capturedAt: anchor.capturedAt, deltaZMm }
+                      : undefined;
+                  const observed = await observeClearance(
+                    searchStart,
+                    true,
+                    liftedMm,
+                    comparison,
+                    (reentering && predicted && nearOverheadEdge(predicted)) ||
+                      undefined,
+                  );
+                  alignmentClearance =
+                    independentlyCleared(searchStart, observed) ?? anchor;
+                  return observed;
+                };
+                const alignmentClear = (view: ReferenceInspection) => {
+                  if (!reentering) return cleared(view);
+                  if (view.travelClearance !== 'clear' || !view.sideTip)
+                    return false;
+                  const tip = contactPoint(searchStart, tool.offsetMm);
+                  const predicted = approach.project(tip);
+                  return (
+                    !!predicted &&
+                    boundaryExcessMm(tip, approach.boundaries) <= 0 &&
+                    pointDistance(view.sideTip, predicted.side) <=
+                      SAVED_PROBE_PROJECTION_TOLERANCE &&
+                    (view.overheadTip
+                      ? pointDistance(view.overheadTip, predicted.overhead) <=
+                        SAVED_PROBE_PROJECTION_TOLERANCE
+                      : nearOverheadEdge(predicted))
+                  );
+                };
+                const stepAllowed = async (pose: CartesianPose) => {
+                  if (workspace && !within(pose.positionMm, workspace))
+                    return false;
+                  try {
+                    await host.preflight([pose], travelOptions);
+                    return true;
+                  } catch (error) {
+                    if (
+                      !isRobotArmError(error) ||
+                      ![
+                        'UNREACHABLE_TARGET',
+                        'OUT_OF_RANGE',
+                        'CAMERA_BOUNDARY_EXCEEDED',
+                      ].includes(error.code)
+                    )
+                      throw error;
+                    return false;
+                  }
+                };
+                onPhase?.('checking-height');
+                let view = await alignmentView();
+                if (
+                  accepts(origin) &&
+                  dz > REFERENCE_POSITION_TOLERANCE_MM &&
+                  view.overheadTip &&
+                  view.sideTip &&
+                  !cleared(view)
+                )
+                  view = await prepareClearance(view, approach.planeZmm);
+                alignmentClearance =
+                  independentlyCleared(searchStart, view) ?? alignmentClearance;
+                const dx = target.x - origin.x;
+                const dy = target.y - origin.y;
+                const steps = Math.ceil(
+                  (Math.hypot(dx, dy) - 1e-6) / SAVED_PROBE_ALIGNMENT_STEP_MM,
+                );
+                const alignmentStart = searchStart;
+                for (
+                  let step = 1;
+                  step <= steps && alignmentClear(view);
+                  step++
+                ) {
+                  const fraction = step / steps;
+                  const pose = {
+                    ...alignmentStart,
+                    positionMm: {
+                      ...alignmentStart.positionMm,
+                      x: alignmentStart.positionMm.x + dx * fraction,
+                      y: alignmentStart.positionMm.y + dy * fraction,
+                    },
+                  };
+                  await assertSearchPose();
+                  if (!(await stepAllowed(pose))) break;
+                  onPhase?.('moving');
+                  const actual = await move(pose, travelOptions);
+                  if (!actual || !near(actual, pose))
+                    throw new RobotArmError(
+                      'NOT_READY',
+                      'The robot did not settle during reference alignment.',
+                      409,
+                    );
+                  searchStart = actual;
+                  onPhase?.('checking-height');
+                  view = await alignmentView();
+                }
+                for (let step = 0; step <= 6 && cleared(view); step++) {
+                  const tip = contactPoint(searchStart, tool.offsetMm);
+                  const remaining = approach.planeZmm - tip.z;
+                  if (!accepts(tip)) break;
+                  // At a slightly higher start the two live reprojections
+                  // can confirm the stored fit without lowering the tool.
+                  if (
+                    remaining >= -SAVED_PROBE_HEIGHT_TOLERANCE_MM &&
+                    remaining <= REFERENCE_POSITION_TOLERANCE_MM
+                  ) {
+                    const projection = approach.project(tip);
+                    if (
+                      projection &&
+                      pointDistance(view.overheadTip, projection.overhead) <=
+                        SAVED_PROBE_PROJECTION_TOLERANCE &&
+                      pointDistance(view.sideTip, projection.side) <=
+                        SAVED_PROBE_PROJECTION_TOLERANCE
+                    )
+                      measuredApproach = approach;
+                    break;
+                  }
+                  if (remaining < 0 || step === 6) break;
+                  const mm = Math.min(remaining, BOOTSTRAP_LIFT_STEP_MM);
+                  const pose = {
+                    ...searchStart,
+                    positionMm: {
+                      ...searchStart.positionMm,
+                      z: searchStart.positionMm.z + mm,
+                    },
+                  };
+                  if (!(await stepAllowed(pose))) break;
+                  const lifted = await liftReferenceTip(mm);
+                  if (lifted === undefined) break;
+                  onPhase?.('checking-height');
+                  view = await alignmentView(lifted);
+                }
+              }
+            }
+            if (measuredApproach) {
+              debug(
+                `Reused measured camera-side envelope ${JSON.stringify({
+                  attemptId: s.id,
+                  planeZmm: measuredApproach.planeZmm,
+                })}`,
+              );
+            } else {
               // Establish clearance before any XY sampling. Recovery lifts
               // vertically from the measured pose and never lowers blind.
               let initial: ReferenceInspection | undefined =
-                await prepareClearance(false);
+                await prepareClearance();
               const probeStart = searchStart;
+              let confirmed = independentlyCleared(probeStart, initial);
+              let previousSideTip = initial.sideTip;
+              let preferComparison = false;
               onPhase?.('probing-camera-sides');
-              await this.probeCameraEnvelope({
+              const envelope = await this.probeCameraEnvelope({
                 host,
-                inspect: async () => {
-                  if (!initial) return observeClearance(probeStart);
-                  const view = initial;
-                  initial = undefined;
-                  view.check();
+                inspect: async (pose) => {
+                  if (initial) {
+                    const view = initial;
+                    initial = undefined;
+                    view.check();
+                    return view;
+                  }
+                  const deltaZMm = confirmed
+                    ? contactPoint(pose, tool.offsetMm).z - confirmed.tipZMm
+                    : Number.POSITIVE_INFINITY;
+                  const comparison =
+                    confirmed &&
+                    Math.abs(deltaZMm) <= REFERENCE_POSITION_TOLERANCE_MM &&
+                    quaternionDistance(
+                      pose.orientation,
+                      confirmed.orientation,
+                    ) <= REFERENCE_ORIENTATION_TOLERANCE_RAD
+                      ? { capturedAt: confirmed.capturedAt, deltaZMm }
+                      : undefined;
+                  // Once a comparison was needed, start with the fresh
+                  // detailed frames instead of repeating the same full pass.
+                  const view =
+                    preferComparison && comparison && previousSideTip
+                      ? await inspect(false, false, {
+                          detail: true,
+                          sideTip: previousSideTip,
+                          tipZMm: contactPoint(pose, tool.offsetMm).z,
+                          previousClearance: comparison,
+                        })
+                      : await observeClearance(
+                          pose,
+                          false,
+                          undefined,
+                          comparison,
+                        );
+                  preferComparison =
+                    view.usedPreviousClearance === true &&
+                    view.travelClearance === 'clear' &&
+                    !!view.overheadTip &&
+                    !!view.sideTip;
+                  previousSideTip = view.sideTip ?? previousSideTip;
+                  confirmed = independentlyCleared(pose, view) ?? confirmed;
                   return view;
                 },
                 move,
@@ -4272,14 +4730,38 @@ export class CalibrationWorkflow {
                 signal: observationSignal,
                 check,
                 sideCameraId: options.sideCameraId,
+                preferredCenter: approach?.center,
               });
-              probePublished = true;
-            });
-            searchStart = await host.read();
-          }
+              measuredApproach = probeReferenceApproach(
+                envelope,
+                correction,
+                options.sideCameraId,
+              );
+            }
+          });
+          searchStart = await host.read();
         }
         let expected = target;
         if ('outline' in saved) {
+          const approach = measuredApproach;
+          const coarseApproach = approach && {
+            target: flangePose(
+              { ...approach.center, z: approach.planeZmm },
+              searchStart.orientation,
+              tool.offsetMm,
+            ).positionMm,
+            canSee: (pose: CartesianPose) => {
+              const tip = contactPoint(pose, tool.offsetMm);
+              const images = approach.project(tip);
+              return (
+                boundaryExcessMm(tip, approach.boundaries) <= 0 &&
+                !!images &&
+                [images.overhead, images.side].every(
+                  ({ x, y }) => x >= 0 && x <= 1000 && y >= 0 && y <= 1000,
+                )
+              );
+            },
+          };
           expected = await findVisualReference({
             start: searchStart,
             onReferenceQuality: (quality) => {
@@ -4287,6 +4769,7 @@ export class CalibrationWorkflow {
             },
             ...(bootstrap
               ? {
+                  coarseApproach,
                   observeLanding: async (check: ReferenceLandingCheck) => {
                     const { detail, confirmHover } = check;
                     onPhase?.(

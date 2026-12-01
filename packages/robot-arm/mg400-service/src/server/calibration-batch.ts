@@ -1635,7 +1635,7 @@ export class CalibrationBatch {
         'Automatic reference positioning is unavailable. Place the stylus above the screen by hand, then confirm the placement.';
       if (clearanceUnknown)
         note =
-          'The cameras could not confirm travel clearance. Move the stylus above the screen, then confirm clearance so the model can continue.';
+          'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.';
       else if (landingUnknown)
         note =
           'The model could not locate the screen reference. Place the stylus above the center of the selected screen by hand, then confirm the placement.';

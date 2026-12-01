@@ -406,10 +406,7 @@ export const CalibrationBatchPanel = forwardRef<
       });
       setPlan(undefined);
     });
-  const command = (
-    action: CalibrationBatchCommand['action'],
-    options: { assertedClearance?: boolean } = {},
-  ) => {
+  const command = (action: CalibrationBatchCommand['action']) => {
     if (!batch) return;
     void perform(() => {
       if (action === 'enter-drag') speakCalibration('beforeDrag', 2);
@@ -430,7 +427,6 @@ export const CalibrationBatchPanel = forwardRef<
         {
           action,
           revision: batch.revision,
-          ...(options.assertedClearance ? { assertedClearance: true } : {}),
         },
         batch.automaticReference && (action === 'retry' || action === 'skip')
           ? loadVlmModelSettings()
@@ -838,12 +834,6 @@ export const CalibrationBatchPanel = forwardRef<
                   )}
                 </Button>
               )}
-            {/*
-             * Two different fallbacks. A clearance failure is recovered by
-             * restarting the search with the operator's own confirmation; a
-             * reference failure is recovered by the operator placing the pen
-             * and recording that pose.
-             */}
             {batch.status === 'waiting' &&
               row?.status === 'awaiting-placement' &&
               (row.placementFallback === 'clearance' ? (
@@ -851,9 +841,9 @@ export const CalibrationBatchPanel = forwardRef<
                   type="primary"
                   className="calib-primary"
                   disabled={working}
-                  onClick={() => command('retry', { assertedClearance: true })}
+                  onClick={() => command('retry')}
                 >
-                  {t('Confirm clearance and let the model continue')}
+                  {t('Retry current screen and continue')}
                 </Button>
               ) : (
                 <Button

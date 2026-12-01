@@ -860,6 +860,8 @@ export interface ReferenceObservationDebug {
   /** The tip is clearly above every phone screen and can travel sideways. */
   aboveScreens?: boolean;
   travelClearance?: ReferenceTravelClearance;
+  /** Model judgment before applying visibility and confidence requirements. */
+  reportedTravelClearance?: ReferenceTravelClearance;
   /** Model-reported stylus tip in the full eye-level frame, 0–1000 coordinates. */
   sideTip?: WebPoint;
   confidence?: number;

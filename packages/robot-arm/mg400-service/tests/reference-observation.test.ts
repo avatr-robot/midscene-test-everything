@@ -435,6 +435,58 @@ it.each([
   },
 );
 
+it('uses the measured height and prior views for comparison while requiring current clearance', async () => {
+  const earlier = {
+    overhead: { jpeg: Buffer.from('earlier overhead') },
+    side: { jpeg: Buffer.from('earlier side') },
+    deltaZMm: -0.12,
+  };
+  let body: {
+    messages?: { content: string | { image_url: { url: string } }[] }[];
+  } = {};
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body));
+    return Response.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              ...reading,
+              sideTip: { x: 120, y: 380 },
+              travelClearance: 'unknown',
+            }),
+          },
+        },
+      ],
+    });
+  }) as typeof fetch;
+  const result = await verifyReferenceObservation(
+    {
+      ...observation,
+      clearanceCheck: { detail: true },
+      clearanceReference: earlier,
+    },
+    model,
+    undefined,
+    fetchImpl,
+  );
+
+  expect(body.messages?.[0]?.content).toContain('Images 3 and 4');
+  expect(body.messages?.[0]?.content).toContain('-0.12 mm');
+  expect(body.messages?.[1]?.content).toEqual(
+    [
+      observation.overhead,
+      observation.side,
+      earlier.overhead,
+      earlier.side,
+    ].map(({ jpeg }) => ({
+      type: 'image_url',
+      image_url: { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` },
+    })),
+  );
+  expect(result.travelClearance).toBe('unknown');
+});
+
 it('asks only for the overhead tip when the search needs a bearing', async () => {
   let body: { max_tokens?: number; messages?: { content: unknown[] }[] } = {};
   const fetchImpl = (async (_url: string, init: RequestInit) => {

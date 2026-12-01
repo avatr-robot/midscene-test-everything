@@ -6,13 +6,16 @@ import {
   destinationCorners,
   quadToArray,
 } from '@midscene/robotics-shared/camera/vision-geometry';
+import { getDebug } from '@midscene/shared/logger';
 import {
   type AssistedCalibrationInput,
   CALIBRATION_PHONE_POLICY,
+  type CalibrationPageLayout,
   type CalibrationPageUpdate,
   type ReferenceLandingMarker,
   type SideScreenRegion,
 } from '../assisted-contracts.js';
+import { fitStereoCameraModel } from '../calibration/camera-stereo.js';
 import { screenPoseMm } from '../calibration/geometry.js';
 import { project } from '../calibration/phone/geometry.js';
 import {
@@ -49,7 +52,11 @@ import {
 } from '../contracts.js';
 import { controllerRuntime } from '../controller-runtime.js';
 import type { ArmController } from '../controller.js';
-import { contactPoint, flangePose } from '../domain.js';
+import { contactPoint, flangePose, quaternionDistance } from '../domain.js';
+import {
+  cameraProbeImage,
+  observeStereoScreen,
+} from './camera-stereo-observation.js';
 import { createCalibrationHandler } from './handler.js';
 
 import { PhoneSocketServer } from './phone-socket.js';
@@ -95,6 +102,12 @@ export interface ReferenceObservation {
   trackOverheadTip: boolean;
   tipOnly: boolean;
   clearanceCheck?: ReferenceClearanceCheck;
+  clearanceLift?: { side: CameraFrame; liftedMm: number };
+  clearanceReference?: {
+    overhead: CameraFrame;
+    side: CameraFrame;
+    deltaZMm: number;
+  };
   landingCheck?: ReferenceLandingCheck & {
     markers: readonly ReferenceLandingMarker[];
   };
@@ -111,6 +124,8 @@ const REFERENCE_FRAME_MAX_SKEW_MS = 300;
 const REFERENCE_INITIAL_MARKER_WAIT_MS = 3_000;
 const REFERENCE_SCREEN_DRIFT_MM = 2;
 const REFERENCE_OBSERVATION_MAX_AGE_MS = 25_000;
+const MAX_STEREO_PROBE_ANGLE_RAD = (0.5 * Math.PI) / 180;
+const debugStereo = getDebug('robot-arm:web-calibration');
 
 /** One Device's calibration endpoints. Listening, origin checks and static assets belong to the host. */
 export class CalibrationHost {
@@ -304,6 +319,12 @@ export class CalibrationHost {
       }
     };
     let needsInitialMarkerFrame = options.bootstrap === true;
+    let lastClearanceSide: CameraFrame | undefined;
+    let beforeLiftSide: CameraFrame | undefined;
+    let confirmedClearance:
+      | { overhead: CameraFrame; side: CameraFrame }
+      | undefined;
+    let stereoChecked = false;
     return this.service.locateReference(
       id,
       source,
@@ -383,6 +404,31 @@ export class CalibrationHost {
         };
         const markerReading = await readMarkers();
         const { overhead, side, startedAt } = frames;
+        const overheadSize = cameraProbeImage(overhead);
+        const sideSize = side && cameraProbeImage(side);
+        if (
+          !stereoChecked &&
+          landingCheck &&
+          markerReading &&
+          side &&
+          overheadSize &&
+          sideSize
+        ) {
+          stereoChecked = true;
+          void this.logStereoComparison({
+            id,
+            layout: mapping.layout,
+            sideCameraId: sideCamera.camera.id,
+            overhead,
+            side,
+            overheadSize,
+            sideSize,
+            signal: observationSignal,
+          }).catch(() => {
+            if (!observationSignal.aborted)
+              debugStereo(`Stereo reference comparison unavailable for ${id}`);
+          });
+        }
         const trackOverheadTip = 'outline' in saved;
         const scaleX =
           (trackOverheadTip ? 1 : saved.widthMm) / (mapping.vision.width - 1);
@@ -453,6 +499,21 @@ export class CalibrationHost {
               };
             });
         }
+        const clearanceLift =
+          clearanceCheck?.detail &&
+          clearanceCheck.liftedMm !== undefined &&
+          beforeLiftSide &&
+          side &&
+          beforeLiftSide.capturedAt < side.capturedAt
+            ? { side: beforeLiftSide, liftedMm: clearanceCheck.liftedMm }
+            : undefined;
+        const previous = clearanceCheck?.previousClearance;
+        const clearanceReference =
+          previous &&
+          confirmedClearance?.overhead.capturedAt === previous.capturedAt &&
+          overhead.capturedAt > previous.capturedAt
+            ? { ...confirmedClearance, deltaZMm: previous.deltaZMm }
+            : undefined;
         observationSignal.throwIfAborted();
         const captureMs = performance.now() - captureStarted;
         const verifyStarted = performance.now();
@@ -464,6 +525,8 @@ export class CalibrationHost {
           trackOverheadTip,
           tipOnly,
           clearanceCheck,
+          clearanceLift,
+          clearanceReference,
           landingCheck: landingObservation,
           signal: observationSignal,
         });
@@ -476,11 +539,28 @@ export class CalibrationHost {
               'VISION_UNAVAILABLE',
               'Reference positioning waited too long for the next motion step. Retry with fresh camera frames.',
               409,
+              { referenceObservationExpired: true },
             );
         };
         checkObservation();
+        if (clearanceCheck && !clearanceCheck.detail) {
+          beforeLiftSide = lastClearanceSide;
+          lastClearanceSide = side;
+        }
+        if (
+          clearanceCheck &&
+          !clearanceReference &&
+          side &&
+          observed.travelClearance === 'clear' &&
+          observed.overheadTip &&
+          observed.sideTip
+        )
+          confirmedClearance = { overhead, side };
         return {
           ...observed,
+          usedPreviousClearance: Boolean(clearanceReference),
+          cameraFrames:
+            overheadSize && sideSize ? { overheadSize, sideSize } : undefined,
           timing: { captureMs, capturedAt: overhead.capturedAt, verifyMs },
           check: checkObservation,
         };
@@ -488,6 +568,59 @@ export class CalibrationHost {
       signal,
       batch,
       { ...options, sideCameraId: sideCamera.camera.id },
+    );
+  }
+  private async logStereoComparison(args: {
+    id: string;
+    layout: CalibrationPageLayout;
+    sideCameraId: string;
+    overhead: CameraFrame;
+    side: CameraFrame;
+    overheadSize: NonNullable<ReturnType<typeof cameraProbeImage>>;
+    sideSize: NonNullable<ReturnType<typeof cameraProbeImage>>;
+    signal: AbortSignal;
+  }) {
+    const input = this.input;
+    if (!input) return;
+    const store = controllerRuntime(this.options.arm).profileStore;
+    const probes = store.installationCameraProbes({
+      robotProfileId: input.robotProfileId,
+      toolProfileId: input.toolProfileId,
+      cameraId: input.cameraId,
+      sideCameraId: args.sideCameraId,
+      overheadSize: args.overheadSize,
+      sideSize: args.sideSize,
+    });
+    if (probes.length < 2) return;
+    const anchor = probes[0].orientation;
+    const matching = probes.filter(
+      ({ orientation }) =>
+        quaternionDistance(anchor, orientation) <= MAX_STEREO_PROBE_ANGLE_RAD,
+    );
+    if (matching.length < 2) return;
+    const model = fitStereoCameraModel(
+      matching.flatMap(({ samples }) => samples),
+    );
+    if (!model) {
+      debugStereo(`Stereo camera fit rejected for ${args.id}`);
+      return;
+    }
+    const screen = await observeStereoScreen({ ...args, model });
+    if (!screen || args.signal.aborted) return;
+    debugStereo(
+      `Stereo reference comparison ${JSON.stringify({
+        attemptId: args.id,
+        screenId: this.options.deviceId,
+        capturedAt: args.overhead.capturedAt,
+        contactFrame: store.getTool(input.toolProfileId).contactFrame,
+        planes: matching.length,
+        inliers: model.inlierCount,
+        holdoutError: {
+          overhead: model.overhead.holdoutRmsError,
+          side: model.side.holdoutRmsError,
+        },
+        ...screen,
+      })}`,
     );
   }
   private reference?: {

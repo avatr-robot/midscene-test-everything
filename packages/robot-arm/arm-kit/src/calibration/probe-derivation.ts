@@ -4,15 +4,20 @@ import {
   invertHomography,
   isConvexQuad,
 } from '../camera/vision-geometry.js';
-import type { CameraCorrection, ScreenPoint } from '../contracts.js';
+import type {
+  CameraCorrection,
+  InstallationEnvelope,
+  ScreenPoint,
+} from '../contracts.js';
 import {
   type EnvelopeBoundary,
+  MIN_PROBE_SAMPLES,
   type ProbeCameraFit,
   type ProbeObservation,
   deriveProbeEnvelope,
   fitProbeCamera,
 } from './camera-envelope.js';
-import { pageOrderedQuad } from './screen-position.js';
+import { pageOrderedQuad, quadCenter } from './screen-position.js';
 
 const MAX_SCREEN_PROJECTION_SPREAD_MM = 15;
 
@@ -29,22 +34,84 @@ export interface ProbeDerivation {
   marginMm: number;
 }
 
-/**
- * Turn a finished probe into the motion envelope. The overhead camera's
- * correction gives the page corners in its image; the probe homography sends
- * them to the bench plane, which is all the group envelope needs. The side
- * camera contributes its own measured side, never the overhead one.
- */
-export function deriveProbeEnvelopeFromProbe(input: {
+/** A search hint and tip projection at the measured travel height. */
+export function probeReferenceApproach(
+  envelope: InstallationEnvelope | undefined,
+  correction: CameraCorrection | undefined,
+  sideCameraId: string | undefined,
+) {
+  const planeZmm = envelope?.probe?.planeZmm;
+  const overhead = envelope?.cameras.find(
+    (camera) =>
+      camera.role === 'overhead' && camera.cameraId === envelope.cameraId,
+  )?.probeHomography;
+  const side = envelope?.cameras.find(
+    (camera) => camera.role === 'side' && camera.cameraId === sideCameraId,
+  )?.probeHomography;
+  if (
+    !envelope ||
+    planeZmm === undefined ||
+    !Number.isFinite(planeZmm) ||
+    !correction ||
+    !overhead ||
+    !side ||
+    [overhead, side].some(
+      (matrix) => matrix.length !== 9 || !matrix.every(Number.isFinite),
+    )
+  )
+    return;
+
+  const finiteProjection = (matrix: number[], point: ScreenPoint) => {
+    if (!(matrix[6] * point.x + matrix[7] * point.y + matrix[8] > 0.1)) return;
+    const projected = applyHomography(matrix, point);
+    if (Number.isFinite(projected.x) && Number.isFinite(projected.y))
+      return projected;
+  };
+  try {
+    const inverse = invertHomography(overhead);
+    const quad = pageOrderedQuad(correction.points, correction.rotation).map(
+      ({ x, y }) =>
+        finiteProjection(inverse, {
+          x: (x * 1000) / correction.sourceWidth,
+          y: (y * 1000) / correction.sourceHeight,
+        }),
+    );
+    if (!quad.every((point) => point !== undefined) || !isConvexQuad(quad))
+      return;
+    return {
+      planeZmm,
+      center: quadCenter(quad),
+      boundaries: envelope.boundaries,
+      project: (position: ScreenPoint) => {
+        const top = finiteProjection(overhead, position);
+        const eye = finiteProjection(side, position);
+        if (top && eye) return { overhead: top, side: eye };
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+interface ProbeEnvelopeGeometry {
   correction: CameraCorrection;
   additionalCorrections?: readonly CameraCorrection[];
-  observations: readonly ProbeObservation[];
   cameraIds: { overhead: string; side?: string };
   /** Probe plane height, mm, for the audit trail. */
   probeZmm: number;
   marginMm?: number;
   extensionMm?: number;
-}): ProbeDerivation | undefined {
+}
+
+interface ProbeCameraFits {
+  overhead: ProbeCameraFit;
+  side?: ProbeCameraFit;
+}
+
+/** Fit both cameras from the observed probe positions before placing the screens. */
+export function deriveProbeEnvelopeFromProbe(
+  input: ProbeEnvelopeGeometry & { observations: readonly ProbeObservation[] },
+): ProbeDerivation | undefined {
   const overhead = fitProbeCamera({
     role: 'overhead',
     observations: input.observations,
@@ -54,7 +121,40 @@ export function deriveProbeEnvelopeFromProbe(input: {
     ? fitProbeCamera({ role: 'side', observations: input.observations })
     : undefined;
   if (input.cameraIds.side && !side) return;
+  return projectProbeEnvelope(
+    { ...input, overhead, side },
+    { observations: input.observations },
+  );
+}
 
+/** Place the current screen group on the plane of previously validated camera fits. */
+export function deriveProbeEnvelopeFromFits(
+  input: ProbeEnvelopeGeometry & ProbeCameraFits,
+): ProbeDerivation | undefined {
+  const { overhead, side } = input;
+  if (
+    overhead.role !== 'overhead' ||
+    overhead.validationHomographies.length < MIN_PROBE_SAMPLES ||
+    Boolean(side) !== Boolean(input.cameraIds.side) ||
+    (side &&
+      (side.role !== 'side' ||
+        side.validationHomographies.length < MIN_PROBE_SAMPLES))
+  )
+    return;
+  return projectProbeEnvelope(input, { cameraFits: { overhead, side } });
+}
+
+/**
+ * The overhead fit places the current page corners on the observed bench
+ * plane. Each camera supplies its own measured near-side direction.
+ */
+function projectProbeEnvelope(
+  input: ProbeEnvelopeGeometry & ProbeCameraFits,
+  evidence:
+    | { observations: readonly ProbeObservation[] }
+    | { cameraFits: ProbeCameraFits },
+): ProbeDerivation | undefined {
+  const { overhead, side } = input;
   const corrections = [
     input.correction,
     ...(input.additionalCorrections ?? []),
@@ -129,7 +229,7 @@ export function deriveProbeEnvelopeFromProbe(input: {
         JSON.stringify({
           cameraIds: input.cameraIds,
           corrections,
-          observations: input.observations,
+          ...evidence,
           probeZmm: input.probeZmm,
           marginMm,
           extensionMm: input.extensionMm ?? 20,

@@ -18,6 +18,10 @@ const calibrationZh: Record<string, string> = {
     '未能在两路画面中定位笔尖。请将笔尖摆到两路相机都能看清的位置，再重试相机边界测量。',
   'Place the stylus where its tip is clearly visible away from both camera frame edges, then retry the probe.':
     '请把笔尖移到两路相机都能看清、且远离画面边缘的位置，再重试相机边界测量。',
+  'The robot did not advance toward the camera probe target. Retry the probe.':
+    '机械臂未向相机探测目标移动，请重试相机边界测量。',
+  'The cameras could not see enough of the probe pattern. Move the stylus slightly toward the center of the camera views and retry.':
+    '两路相机能看到的探测范围不足。请将笔尖稍向画面中心移动后重试。',
   'The probe ended outside the measured camera-side envelope. Move the stylus over the screens and retry.':
     '探针停在测得的相机边界之外。请把笔尖移到屏幕组上方再重试。',
   'The camera-side envelope could not be measured. Keep both cameras and the stylus in view and retry the probe.':
