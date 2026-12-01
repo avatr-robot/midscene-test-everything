@@ -1,4 +1,4 @@
-import { expect, it } from '@rstest/core';
+import { expect, it, rstest } from '@rstest/core';
 import type {
   AssistedCalibrationState,
   SideScreenRegion,
@@ -242,7 +242,7 @@ it('draws the derived envelope instead of a hand-taught boundary', async () => {
           foreshortening: 0.9,
         },
       ],
-      fidelity: 'probe',
+      fidelity: 'calibrated',
       fingerprint: 'probe-1',
       probe: { planeZmm: 10, spanMm: 95, samples: 5 },
     });
@@ -265,7 +265,7 @@ it('draws the derived envelope instead of a hand-taught boundary', async () => {
   }
 });
 
-it('projects both camera boundaries before any screen fit exists', async () => {
+it('projects the measured envelope only in the fitted screen plane', async () => {
   const f = await fixture();
   try {
     const selection = {
@@ -312,39 +312,54 @@ it('projects both camera boundaries before any screen fit exists', async () => {
       camera: { id: 'cam' },
       getCorrection: () => correction,
       getPerspectiveValidity: () => undefined,
+      isBindingCurrent: () => true,
     } as unknown as CameraSession;
-    const overhead = calibrationPreviewPositions(f.runtime, camera, 'new', {
-      selection,
-    });
-    const eyeLevel = calibrationPreviewPositions(f.runtime, camera, 'new', {
-      selection,
-      side: {
-        ...sideRegion,
-        sourceWidth: 1280,
-        sourceHeight: 720,
-        cameraId: 'side',
-      },
-    });
-    expect(overhead?.boundaries).toHaveLength(2);
-    expect(eyeLevel?.boundaries).toHaveLength(2);
-    for (const [index, x] of [-15, 115].entries()) {
-      const top = overhead!.boundaries![index];
-      const side = eyeLevel!.boundaries![index];
-      expect(top.start.x).toBeCloseTo(((2 * x + 300) * 640) / 1000);
-      expect(side.start.y).toBeCloseTo(((2 * x + 200) * 720) / 1000);
-      expect(top.estimated).toBe(true);
-      expect(side.estimated).toBe(true);
-    }
-    expect(overhead!.boundaries![0].allowed.x).toBeGreaterThan(
-      overhead!.boundaries![0].start.x,
-    );
-    expect(eyeLevel!.boundaries![1].allowed.y).toBeLessThan(
-      eyeLevel!.boundaries![1].start.y,
-    );
+    const side = { ...sideRegion, cameraId: 'side' };
+    expect(
+      calibrationPreviewPositions(f.runtime, camera, 'new', { selection })
+        ?.boundaries,
+    ).toBeUndefined();
     expect(
       calibrationPreviewPositions(f.runtime, camera, 'new', {
         selection,
-        side: { ...sideRegion, cameraId: 'another-side' },
+        side,
+      }),
+    ).toBeUndefined();
+
+    const workstation = f.store.list().workstation!;
+    await f.store.acceptDeviceBinding({
+      ...workstation,
+      deviceId: 'phone',
+      revision: 0,
+      vision: workstation.vision!,
+    });
+    expect(
+      calibrationPreviewPositions(f.runtime, camera, 'phone', { selection })
+        ?.boundaries,
+    ).toBeUndefined();
+    const envelope = f.store.installationEnvelope(selection)!;
+    await f.store.saveInstallationEnvelope({
+      ...envelope,
+      fidelity: 'calibrated',
+    });
+    rstest.spyOn(f.store, 'getCalibration').mockReturnValue({
+      ...f.calibration,
+      pendingParkingBatchId: 'batch',
+    });
+    const overhead = calibrationPreviewPositions(f.runtime, camera, 'phone', {
+      selection,
+    });
+    expect(overhead?.safe).toBeUndefined();
+    expect(overhead?.boundaries).toHaveLength(2);
+    for (const [index, x] of [-15, 115].entries()) {
+      const boundary = overhead!.boundaries![index];
+      expect(boundary.start.x).toBeCloseTo(overheadImage(x, -100).x);
+      expect(boundary.estimated).toBeUndefined();
+    }
+    expect(
+      calibrationPreviewPositions(f.runtime, camera, 'phone', {
+        selection,
+        side,
       }),
     ).toBeUndefined();
   } finally {

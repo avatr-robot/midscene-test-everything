@@ -14,7 +14,6 @@ import {
   applyHomography,
   computeHomography,
   destinationCorners,
-  invertHomography,
   quadToArray,
 } from '../camera/vision-geometry.js';
 import type {
@@ -22,7 +21,6 @@ import type {
   CameraCorrection,
   CameraKeepOut,
   CartesianPose,
-  InstallationCameraSide,
   InstallationTeaching,
   ProfileData,
   ScreenPoint,
@@ -198,89 +196,6 @@ function projectBoundary(
     allowed,
     ...(estimated && { estimated: true }),
   };
-}
-
-/** Represent an image line using finite points near the centre of the frame. */
-function imageLine(
-  x: number,
-  y: number,
-  constant: number,
-  centre: WebPoint,
-): CalibrationPreviewPositions['visiblePlane'] {
-  const length = Math.hypot(x, y);
-  if (!(length > 0) || !Number.isFinite(length)) return;
-  const normal = { x: x / length, y: y / length };
-  const distance =
-    normal.x * centre.x + normal.y * centre.y + constant / length;
-  if (!Number.isFinite(distance)) return;
-  const point = {
-    x: centre.x - distance * normal.x,
-    y: centre.y - distance * normal.y,
-  };
-  return {
-    start: { x: point.x - 50 * normal.y, y: point.y + 50 * normal.x },
-    end: { x: point.x + 50 * normal.y, y: point.y - 50 * normal.x },
-    allowed: { x: point.x - 20 * normal.x, y: point.y - 20 * normal.y },
-  };
-}
-
-/** Project the enforced bench half-planes onto the observed probe plane. */
-function projectProbePositions(
-  camera: InstallationCameraSide | undefined,
-  frame: Pick<CameraCorrection, 'sourceWidth' | 'sourceHeight'>,
-  boundaries: readonly PreviewBoundary[],
-): CalibrationPreviewPositions | undefined {
-  const { sourceWidth: width, sourceHeight: height } = frame;
-  const homography = camera?.probeHomography;
-  const reference = camera?.probeReference;
-  if (
-    homography?.length !== 9 ||
-    !homography.every(Number.isFinite) ||
-    !reference ||
-    ![width, height].every((size) => Number.isFinite(size) && size > 0)
-  )
-    return;
-  try {
-    const scale = [width / 1000, height / 1000, 1];
-    const raw = homography.map(
-      (value, index) => value * scale[Math.floor(index / 3)],
-    );
-    const inverse = invertHomography(raw);
-    const depth = raw[6] * reference.x + raw[7] * reference.y + raw[8];
-    if (!Number.isFinite(depth) || Math.abs(depth) < 1e-12) return;
-    const sign = Math.sign(depth);
-    const centre = { x: width / 2, y: height / 2 };
-    /*
-     * A bench line is a homogeneous covector, so it transforms by H⁻ᵀ.
-     * Multiplying by the observed depth sign preserves its allowed side.
-     */
-    const overlays = boundaries.flatMap(({ normal, point, role, cameraId }) => {
-      const offset = -normal.x * point.x - normal.y * point.y;
-      const at = (index: number) =>
-        sign *
-        (normal.x * inverse[index] +
-          normal.y * inverse[3 + index] +
-          offset * inverse[6 + index]);
-      const line = imageLine(at(0), at(1), at(2), centre);
-      return line ? [{ ...line, role, cameraId, estimated: true }] : [];
-    });
-    if (!overlays.length) return;
-    const visiblePlane = imageLine(
-      -sign * inverse[6],
-      -sign * inverse[7],
-      -sign * inverse[8],
-      centre,
-    );
-    const { start, end, allowed } = overlays[0];
-    return {
-      boundaries: overlays,
-      ...(visiblePlane && { visiblePlane }),
-      cameraBoundaryLine: { start, end, allowed },
-    };
-  } catch {
-    // Invalid probe geometry cannot describe a boundary in this camera view.
-    return undefined;
-  }
 }
 
 /**
@@ -542,38 +457,26 @@ export function calibrationPreviewPositions(
     binding && camera.isBindingCurrent(binding.vision)
       ? store.getCalibration(binding.calibrationProfileId)
       : undefined;
+  const parkingConfirmed = calibrationAccepted(saved);
   const calibration =
-    candidate ?? (calibrationAccepted(saved) ? saved : undefined);
+    candidate ??
+    (calibrationAccepted(saved, saved?.pendingParkingBatchId)
+      ? saved
+      : undefined);
   const screen = calibration && store.getScreen(calibration.screenProfileId);
   const savedTeaching = store.installationTeaching(setup);
   const teaching = savedTeaching?.invalidatedReason ? undefined : savedTeaching;
-  /*
-   * The derived envelope is the limit the robot actually enforces; a teaching
-   * only predates it. Draw whichever is authoritative here, so the preview and
-   * the motion gate can never disagree.
-   */
+  // A measured envelope supersedes teaching for this camera installation.
   const envelope = store.installationEnvelope({
     robotProfileId: setup.robotProfileId,
     toolProfileId: setup.toolProfileId,
     cameraId: setup.cameraId,
   });
-  const envelopeBoundaries =
-    envelope && previewBoundaries(envelope.boundaries, camera.camera.id);
-  const hasProbeProjection = envelope?.cameras.some(
-    ({ probeHomography }) => probeHomography !== undefined,
-  );
-  const probePositions =
-    hasProbeProjection && envelopeBoundaries
-      ? projectProbePositions(
-          envelope?.cameras.find(
-            ({ role, cameraId }) =>
-              role === (options.side ? 'side' : 'overhead') &&
-              cameraId === (options.side?.cameraId ?? camera.camera.id),
-          ),
-          options.side ?? correction,
-          envelopeBoundaries,
-        )
-      : undefined;
+  const envelopeBoundaries = envelope
+    ? envelope.fidelity === 'calibrated'
+      ? previewBoundaries(envelope.boundaries, camera.camera.id)
+      : []
+    : undefined;
   const fit =
     calibration &&
     screen &&
@@ -586,17 +489,14 @@ export function calibrationPreviewPositions(
       ? { calibration, screen, offsetMm: tool.offsetMm }
       : undefined;
   const positions = (poses: PreviewPoses, boundaries: PreviewBoundary[]) => {
-    if (options.side)
-      return hasProbeProjection
-        ? probePositions
-        : sidePreviewPositions(options.side, boundaries, fit);
-    const overhead = projectPreviewPositions(
-      correction,
-      poses,
-      fit,
-      hasProbeProjection ? [] : boundaries,
-    );
-    return probePositions ? { ...overhead, ...probePositions } : overhead;
+    if (options.side) {
+      // The visibility rectangle has no matching screen corners. The probe
+      // homography maps a different height, so neither can place this limit
+      // on the screen seen by the eye-level camera.
+      if (envelope) return;
+      return sidePreviewPositions(options.side, boundaries, fit);
+    }
+    return projectPreviewPositions(correction, poses, fit, boundaries);
   };
   const overheadCameraId = camera.camera.id;
   // A candidate can temporarily hold the starting pose as its observation pose.
@@ -634,7 +534,7 @@ export function calibrationPreviewPositions(
       teaching,
     )?.pose;
   }
-  const safe = fit?.calibration.observationPose;
+  const safe = parkingConfirmed ? fit?.calibration.observationPose : undefined;
   // A fresh teaching draft clears its previous boundary when the reference is re-recorded.
   const cameraBoundary = draft
     ? draft.poses.cameraBoundary

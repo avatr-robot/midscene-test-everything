@@ -858,17 +858,30 @@ function GuidedContent({
           })
         )
           return [];
+        let previewPositions;
+        if (entry.id === activeId && !outlineBlocked) {
+          previewPositions = activeConfig
+            ? activeConfig.previewPositions
+            : entry.previewPositions;
+          if (!previewPositions?.boundaries?.length) {
+            // A calibrated neighbour can locate the shared limit in this frame.
+            const boundaries = knownScreens.find(
+              (screen) =>
+                screen.id !== activeId &&
+                screen.correction?.sourceWidth === quad.sourceWidth &&
+                screen.correction?.sourceHeight === quad.sourceHeight &&
+                screen.previewPositions?.boundaries?.length,
+            )?.previewPositions?.boundaries;
+            if (boundaries)
+              previewPositions = { ...previewPositions, boundaries };
+          }
+        }
         return [
           {
             id: entry.id,
             name: entry.name,
             correction: quad,
-            previewPositions:
-              entry.id === activeId && !outlineBlocked
-                ? activeConfig
-                  ? activeConfig.previewPositions
-                  : entry.previewPositions
-                : undefined,
+            previewPositions,
             active: entry.id === activeId,
             validity:
               entry.id === activeId ? perspective.summary?.state : undefined,
@@ -928,12 +941,12 @@ function GuidedContent({
       : undefined;
   const overheadCorrection =
     activeConfig?.correction ?? activeScreen?.correction;
-  const sideCorrection = sideOutlines.find(
-    ({ id }) => id === activeId,
-  )?.correction;
-  const unlabeledSideEstimate = sideOutlines
-    .find(({ id }) => id === activeId)
-    ?.previewPositions?.boundaries?.some(({ estimated }) => !estimated);
+  const activeSideOutline = sideOutlines.find(({ id }) => id === activeId);
+  const sideCorrection = activeSideOutline?.correction;
+  const sideBoundaries = activeSideOutline?.previewPositions?.boundaries;
+  const unlabeledSideEstimate = sideBoundaries?.some(
+    ({ estimated }) => !estimated,
+  );
   const landing = liveObservation?.landing;
   const showLandingPoint = Boolean(landing?.point && !landing.issue);
   const overheadReference = {
