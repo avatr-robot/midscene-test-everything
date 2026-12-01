@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { supportsFlangeContact } from '@midscene/robotics-shared/setup-contracts';
-import type { MotionTarget } from './application/context.js';
+import type {
+  MotionTarget,
+  VerificationEnvelope,
+} from './application/context.js';
 import {
   assertBoundaries,
   assertCameraBoundary,
@@ -1720,11 +1723,14 @@ export class RobotArmRuntime extends RobotKernel {
     );
   }
   /** The fresh camera-side limits for this installation, if any exist. */
-  private envelopeLimits(input: {
-    robotProfileId: string;
-    toolProfileId: string;
-    cameraId?: string;
-  }) {
+  private envelopeLimits(
+    input: {
+      robotProfileId: string;
+      toolProfileId: string;
+      cameraId?: string;
+    },
+    verificationEnvelope?: VerificationEnvelope,
+  ) {
     const envelopes = input.cameraId
       ? [
           this.profileStore.installationEnvelope({
@@ -1737,12 +1743,63 @@ export class RobotArmRuntime extends RobotKernel {
           input.robotProfileId,
           input.toolProfileId,
         );
+    const provisional = verificationEnvelope
+      ? envelopes.find(
+          ({ cameraId }) => cameraId === verificationEnvelope.cameraId,
+        )
+      : undefined;
+    if (
+      verificationEnvelope &&
+      (!provisional ||
+        provisional.id !== verificationEnvelope.id ||
+        provisional.fingerprint !== verificationEnvelope.fingerprint ||
+        provisional.fidelity !== 'probe')
+    )
+      throw new RobotArmError(
+        'STALE_CONTEXT',
+        'The provisional camera boundary changed during automatic verification.',
+        409,
+      );
+    if (
+      provisional &&
+      verificationEnvelope &&
+      (!provisional.boundaries.length ||
+        provisional.boundaries.length !==
+          verificationEnvelope.boundaries.length ||
+        provisional.boundaries.some((base, index) => {
+          const boundary = verificationEnvelope.boundaries[index];
+          return (
+            boundary.cameraId !== base.cameraId ||
+            base.source !== 'derived-probe' ||
+            boundary.source !== base.source ||
+            ![
+              boundary.point.x,
+              boundary.point.y,
+              boundary.normal.x,
+              boundary.normal.y,
+            ].every(Number.isFinite) ||
+            Math.hypot(
+              boundary.normal.x - base.normal.x,
+              boundary.normal.y - base.normal.y,
+            ) > 1e-6
+          );
+        }))
+    )
+      throw new RobotArmError(
+        'INVALID_ARGUMENT',
+        'Automatic verification requires the measured camera directions.',
+        409,
+      );
     if (!envelopes.length) return;
     return {
       key: JSON.stringify(
         envelopes.map(({ id, fingerprint }) => [id, fingerprint]),
       ),
-      boundaries: envelopes.flatMap((entry) => entry.boundaries),
+      boundaries: envelopes.flatMap((entry) =>
+        verificationEnvelope && entry === provisional
+          ? verificationEnvelope.boundaries
+          : entry.boundaries,
+      ),
     };
   }
   private readonly probeWindows = new Map<string, number>();
@@ -2039,10 +2096,10 @@ export class RobotArmRuntime extends RobotKernel {
     return this.exclusive(work, true);
   }
   private target(p: CartesianPose, ctx: Context): void {
-    const envelope = this.envelopeLimits({
-      robotProfileId: ctx.robot.id,
-      toolProfileId: ctx.tool.id,
-    });
+    const envelope = this.envelopeLimits(
+      { robotProfileId: ctx.robot.id, toolProfileId: ctx.tool.id },
+      ctx.verificationEnvelope,
+    );
     if (envelope) assertBoundaries(p, envelope.boundaries, ctx);
     else if (ctx.installationTeaching)
       assertCameraBoundary(p, ctx.installationTeaching, ctx);
@@ -2132,7 +2189,12 @@ export class RobotArmRuntime extends RobotKernel {
       },
       ctx.screen.motionTimeoutMs,
       {
-        check,
+        check: ctx.verificationEnvelope
+          ? () => {
+              check();
+              this.target(p, ctx);
+            }
+          : check,
         signal: this.abort?.signal,
         preflight,
         accepting: (promise) => {
@@ -4682,6 +4744,7 @@ export class RobotArmRuntime extends RobotKernel {
     verifyCameraVisibility?: (
       signal: AbortSignal,
     ) => Promise<ScreenVisibilityEvidence>,
+    verificationEnvelope?: VerificationEnvelope,
   ): Promise<CalibrationSession> {
     if (
       !command ||
@@ -4760,6 +4823,31 @@ export class RobotArmRuntime extends RobotKernel {
         409,
       );
     const ctx = this.context(s);
+    if (verificationEnvelope) {
+      if (
+        command.type !== 'verify-automatic-boundary' ||
+        command.accepted !== true ||
+        s.stage !== 'verification' ||
+        !s.auto ||
+        s.candidate?.acceptanceStatus !== 'pending'
+      )
+        throw new RobotArmError(
+          'INVALID_STAGE',
+          'A provisional camera boundary can only be checked during automatic verification.',
+          409,
+        );
+      if (
+        this.profileStore.list().workstation?.cameraId !==
+        verificationEnvelope.cameraId
+      )
+        throw new RobotArmError(
+          'STALE_CONTEXT',
+          'The verification camera changed during automatic calibration.',
+          409,
+        );
+      ctx.verificationEnvelope = structuredClone(verificationEnvelope);
+      this.envelopeLimits(s, ctx.verificationEnvelope);
+    }
     const stageBefore = s.stage;
     this.commandBusy = true;
     this.motionSubmitted = false;

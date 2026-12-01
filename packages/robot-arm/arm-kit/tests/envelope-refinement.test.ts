@@ -1,5 +1,8 @@
 import { expect, it } from '@rstest/core';
-import { refineEnvelopeWithQuads } from '../src/calibration/envelope-refinement.js';
+import {
+  refineEnvelopeWithQuads,
+  verificationBoundariesForScreen,
+} from '../src/calibration/envelope-refinement.js';
 import type { InstallationEnvelope } from '../src/contracts.js';
 
 const envelope: InstallationEnvelope = {
@@ -75,5 +78,31 @@ it('refuses to refine without quads or without a measured camera side', () => {
       envelope: { ...envelope, cameras: [] },
       quads: [quad(50, 25)],
     }),
+  ).toBeUndefined();
+});
+
+it('places a first screen hover corner inside the measured glass limit', () => {
+  const input = {
+    envelope: {
+      ...envelope,
+      screenIds: ['first', 'other'],
+      screenMappingFingerprints: { first: 'a', other: 'b' },
+    },
+    screenId: 'first',
+    geometry: {
+      origin: { x: -65, y: 45, z: 0 },
+      xAxis: { x: 1, y: 0, z: 0 },
+      yAxis: { x: 0, y: 1, z: 0 },
+      physicalWidthMm: 130,
+      physicalHeightMm: 70,
+    },
+  };
+  const refined = verificationBoundariesForScreen(input);
+  const nearSide = refined?.find(({ cameraId }) => cameraId === 'front-cam');
+  expect(nearSide?.point.y).toBeCloseTo(45 + 70 + 15);
+  expect(nearSide?.normal).toEqual(envelope.boundaries[1].normal);
+  expect(refined?.[0]).toEqual(envelope.boundaries[0]);
+  expect(
+    verificationBoundariesForScreen({ ...input, screenId: 'unmapped' }),
   ).toBeUndefined();
 });

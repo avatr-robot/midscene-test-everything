@@ -252,6 +252,89 @@ it('uses the envelope published by the probe and rejects a later change', async 
   }
 });
 
+it('uses the provisional refinement only while the automatic verification envelope is current', async () => {
+  const f = await fixture();
+  const initialBoundary = { ...strip[0], point: { x: 0, y: -60 } };
+  const original = envelope(f, { boundaries: [initialBoundary] });
+  const verification = {
+    cameraId: original.cameraId,
+    id: original.id,
+    fingerprint: original.fingerprint,
+    boundaries: [{ ...initialBoundary, point: { x: 0, y: -120 } }],
+  };
+  try {
+    await f.store.saveInstallationEnvelope(original);
+    const session = await f.runtime.startCalibration(
+      f.binding,
+      f.calibration.id,
+      {
+        reuseObservation: true,
+        auto: {
+          startPose: f.calibration.observationPose,
+          fast: false,
+          evidence: {
+            planeRmseMm: 0,
+            gridRmsPx: 0,
+            gridRmsMm: 0,
+            validationRmsPx: 0,
+            validationMaxPx: 0,
+            validationMaxMm: 0,
+            coverage: 1,
+            samples: [],
+          },
+        },
+      },
+    );
+    const run = (
+      replacement?: typeof verification,
+      beforeMove?: () => Promise<void>,
+    ) =>
+      f.runtime.calibrationCommand(
+        session.id,
+        {
+          type: 'verify-automatic-boundary',
+          boundaryStep: 'hover',
+          accepted: true,
+          commandId: crypto.randomUUID(),
+          expectedRevision: session.revision,
+        },
+        beforeMove,
+        undefined,
+        undefined,
+        replacement,
+      );
+    await expect(run()).rejects.toMatchObject({
+      code: 'CAMERA_BOUNDARY_EXCEEDED',
+      details: { cameraBoundary: { cameraId: 'cam' } },
+    });
+
+    const additional = {
+      ...original,
+      id: 'additional',
+      cameraId: 'other',
+      boundaries: [{ ...initialBoundary, cameraId: 'other' }],
+    };
+    await f.store.saveInstallationEnvelope(additional);
+    await expect(run(verification)).rejects.toMatchObject({
+      code: 'CAMERA_BOUNDARY_EXCEEDED',
+      details: { cameraBoundary: { cameraId: 'other' } },
+    });
+    await f.store.clearInstallationEnvelope(additional);
+
+    await expect(
+      run(verification, () =>
+        f.store.saveInstallationEnvelope({
+          ...original,
+          fingerprint: 'changed',
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'STALE_CONTEXT' });
+    expect(f.adapter.movements).toHaveLength(0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 it('treats an envelope from another camera mapping or screen set as absent', async () => {
   const f = await fixture();
   const lookup = () =>

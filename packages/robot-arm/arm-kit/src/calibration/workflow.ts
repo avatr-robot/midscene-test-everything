@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getDebug } from '@midscene/shared/logger';
+import type { VerificationEnvelope } from '../application/context.js';
 import {
   boundaryExcessMm,
   taughtCameraBoundary,
@@ -71,6 +72,7 @@ import {
   CALIBRATION_LOGO_STROKE_COUNT,
   type LogoCanvasSession,
 } from './draw-logo.js';
+import { verificationBoundariesForScreen } from './envelope-refinement.js';
 import { AutomaticCapture } from './exploration/capture.js';
 import { fitExploration } from './exploration/fit.js';
 import type { FastSamplingCheckpoint } from './exploration/sampler.js';
@@ -3357,6 +3359,30 @@ export class CalibrationWorkflow {
     this.runtime.assertStopRevision(this.captureStopRevision!);
     s.stage = 'returning';
     this.changed();
+    const input = this.input!;
+    const screenId = this.options.deviceId;
+    const envelope = this.runtime.profileStore.installationEnvelope(input);
+    let verificationEnvelope: VerificationEnvelope | undefined;
+    if (
+      screenId &&
+      envelope?.fidelity === 'probe' &&
+      this.automaticEvidence &&
+      s.explorationQuality?.warnings?.length === 0
+    ) {
+      await this.assertMechanicalFrame(true);
+      const boundaries = verificationBoundariesForScreen({
+        envelope,
+        screenId,
+        geometry: this.fittedGeometry!,
+      });
+      if (boundaries)
+        verificationEnvelope = {
+          cameraId: envelope.cameraId,
+          id: envelope.id,
+          fingerprint: envelope.fingerprint,
+          boundaries,
+        };
+    }
     await this.adopt(this.fittedGeometry!, s.referencePosition!, false);
     if (s.stage !== 'returning') return;
     s.stage = 'safety';
@@ -3390,6 +3416,7 @@ export class CalibrationWorkflow {
         assertBoundaryFrame,
         this.changed,
         this.visibilityVerifier(),
+        verificationEnvelope,
       );
     };
     if (s.explorationMode === 'slide') {
