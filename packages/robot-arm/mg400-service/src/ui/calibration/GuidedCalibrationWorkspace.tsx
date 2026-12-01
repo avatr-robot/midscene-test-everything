@@ -887,6 +887,11 @@ function GuidedContent({
           id: screen.id,
           name: screen.name,
           active: screen.id === activeId,
+          // Both boundaries use the same camera view as this associated screen.
+          previewPositions:
+            screen.id === activeId && !outlineBlocked
+              ? match.previewPositions
+              : undefined,
           correction: {
             sourceWidth,
             sourceHeight,
@@ -926,6 +931,9 @@ function GuidedContent({
   const sideCorrection = sideOutlines.find(
     ({ id }) => id === activeId,
   )?.correction;
+  const unlabeledSideEstimate = sideOutlines
+    .find(({ id }) => id === activeId)
+    ?.previewPositions?.boundaries?.some(({ estimated }) => !estimated);
   const landing = liveObservation?.landing;
   const showLandingPoint = Boolean(landing?.point && !landing.issue);
   const overheadReference = {
@@ -1743,7 +1751,11 @@ function GuidedContent({
           hideReferenceMarker
             ? asideOutlines.map((outline) => ({
                 ...outline,
-                previewPositions: undefined,
+                previewPositions: outline.previewPositions && {
+                  ...outline.previewPositions,
+                  reference: undefined,
+                  safe: undefined,
+                },
               }))
             : asideOutlines
         }
@@ -1767,7 +1779,18 @@ function GuidedContent({
         src={sideScreenPreviewUrl(cameraId, sideCamera.id)}
         alt={sideCamera.name}
       />
-      <ScreenOutlines outlines={sideOutlines} labelMode="center" />
+      <ScreenOutlines
+        outlines={sideOutlines}
+        labelMode="center"
+        view="eye-level"
+      />
+      {unlabeledSideEstimate && (
+        <span className="guided-preview-note">
+          {t(
+            'Eye-level boundary is estimated; the overhead preview is authoritative.',
+          )}
+        </span>
+      )}
       {showReferenceTargets && sideCorrection && (
         <ReferencePreviewMarkers
           correction={sideCorrection}

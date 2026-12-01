@@ -16,6 +16,12 @@ export const assistedCalibrationZh: Record<string, string> = {
     '保存的安装起点由该相机下的所有屏幕共用。',
   'Measuring the camera-side envelope': '正在测量相机侧边界',
   'Safe Parking Position': '安全避让位',
+  'Camera-side Boundary': '相机侧边界',
+  'Camera-side Boundary · overhead camera': '相机侧边界 · 俯视相机',
+  'Camera-side Boundary · eye-level camera': '相机侧边界 · 平视相机',
+  '{0} · estimated': '{0} · 估算',
+  'Eye-level boundary is estimated; the overhead preview is authoritative.':
+    '平视边界为估算位置，以俯视预览为准。',
   '{0} · outside frame': '{0} · 画面外',
   'Check camera mapping before starting calibration':
     '开始标定前需要重新检查相机映射。',

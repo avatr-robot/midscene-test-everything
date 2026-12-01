@@ -1024,6 +1024,25 @@
   border-radius: 8px;
 }
 
+/* Says out loud that an eye-level overlay is fitted, not measured. */
+.guided-preview-note {
+  position: absolute;
+  inset-block-end: 8px;
+  inset-inline-start: 8px;
+  z-index: 4;
+  box-sizing: border-box;
+  max-inline-size: calc(100% - 16px);
+  padding: 4px 8px;
+  color: #fde68a;
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  background: rgb(18 25 33 / 82%);
+  border: 1px solid rgb(234 176 255 / 35%);
+  border-radius: 6px;
+}
+
 .camera-mapping-applied {
   display: flex;
   flex-wrap: wrap;

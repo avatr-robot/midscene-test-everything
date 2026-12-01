@@ -113,14 +113,29 @@ export class DualCameraScreens {
     const previous = await this.readSaved(overheadId, key);
     return {
       sideCamera,
-      screens: screens.map(
-        ({ id }) =>
+      screens: screens.map(({ id }) =>
+        this.withPreview(
           previous.find(({ screenId }) => screenId === id) ?? {
             screenId: id,
             status: 'pending',
           },
+          sideCamera?.id,
+        ),
       ),
     };
+  }
+
+  private withPreview(
+    row: ScreenAssociationResult,
+    sideCameraId?: string,
+  ): ScreenAssociationResult {
+    if (row.status !== 'associated' || !sideCameraId) return row;
+    const previewPositions = this.devices.sidePreviewPositions(
+      row.screenId,
+      row.region,
+      sideCameraId,
+    );
+    return previewPositions ? { ...row, previewPositions } : row;
   }
 
   /**
@@ -306,7 +321,10 @@ export class DualCameraScreens {
           } finally {
             await rm(tmp, { force: true });
           }
-          return { sideCamera, screens: unique };
+          return {
+            sideCamera,
+            screens: unique.map((row) => this.withPreview(row, sideCamera.id)),
+          };
         } finally {
           await cameras.release(sideCamera.id, owner);
         }

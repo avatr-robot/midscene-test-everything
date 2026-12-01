@@ -77,10 +77,12 @@ function ScreenOutline({
   outline,
   screenCorners,
   labelMode,
+  view,
 }: {
   outline: ScreenOutlineEntry;
   screenCorners?: readonly { x: number; y: number }[];
   labelMode: ScreenOutlineLabelMode;
+  view: 'overhead' | 'eye-level';
 }) {
   const { name, correction, active, validity } = outline;
   const { sourceWidth: width, sourceHeight: height, points } = correction;
@@ -132,6 +134,7 @@ function ScreenOutline({
         correction={correction}
         positions={outline.previewPositions}
         screenCorners={screenCorners}
+        view={view}
       />
       {name && (
         <span
@@ -161,9 +164,12 @@ function ScreenOutline({
 export function ScreenOutlines({
   outlines,
   labelMode = 'edge',
+  view = 'overhead',
 }: {
   outlines: readonly ScreenOutlineEntry[];
   labelMode?: ScreenOutlineLabelMode;
+  /** The eye-level frame only draws the camera-side boundaries. */
+  view?: 'overhead' | 'eye-level';
 }) {
   return (
     <>
@@ -173,8 +179,10 @@ export function ScreenOutlines({
             key={outline.id}
             outline={outline}
             labelMode={labelMode}
+            view={view}
             screenCorners={
-              outline.previewPositions?.cameraBoundaryLine
+              outline.previewPositions?.cameraBoundaryLine ||
+              outline.previewPositions?.boundaries?.length
                 ? outlines.flatMap(({ correction, validity }) =>
                     validity !== 'invalid' &&
                     correction.sourceWidth === outline.correction.sourceWidth &&

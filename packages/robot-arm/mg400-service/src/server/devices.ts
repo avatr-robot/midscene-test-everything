@@ -9,6 +9,7 @@ import { CalibrationHost } from '@midscene/arm-kit/internal/calibration-server/h
 import { calibrationPreviewPositions } from '@midscene/arm-kit/internal/calibration-server/preview-positions';
 import { controllerRuntime } from '@midscene/arm-kit/internal/controller-runtime';
 import { RobotArmDevice } from '@midscene/arm-kit/internal/device';
+import type { SideScreenRegion } from '@midscene/robotics-shared/assisted-contracts';
 import { CalibrationBatch } from './calibration-batch.js';
 import { DualCameraScreens } from './dual-camera-screens.js';
 import type { PhonePairings } from './phone-pairings.js';
@@ -166,6 +167,21 @@ export class PlaygroundDevices {
           : {}),
       };
     });
+  }
+  /** Camera-side boundaries in the currently associated eye-level view. */
+  sidePreviewPositions(
+    screenId: string,
+    region: SideScreenRegion,
+    sideCameraId: string,
+  ) {
+    const entry = this.entries.get(screenId);
+    if (!entry?.host || !entry.camera.getCorrection()) return;
+    try {
+      return entry.host.sidePreviewPositions(region, sideCameraId);
+    } catch {
+      // A preview overlay never fails the association that carries it.
+      return undefined;
+    }
   }
   markerSlot(id: string) {
     const targets =

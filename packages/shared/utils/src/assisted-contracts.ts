@@ -364,12 +364,33 @@ export interface WebCalibrationMapping {
   markerErrorPx: number;
   accuracy: CameraMappingAccuracy;
 }
+/** One camera-side half-plane drawn in a preview, in that view's source pixels. */
+export interface CalibrationBoundaryOverlay {
+  /** Camera whose side of the line is forbidden, when the teaching names it. */
+  cameraId?: string;
+  /** The legacy primary boundary is `overhead`; the far camera is `side`. */
+  role?: 'overhead' | 'side';
+  /** Two distinct points on the boundary line. */
+  start: WebPoint;
+  end: WebPoint;
+  /** A point on the allowed side of the line. */
+  allowed: WebPoint;
+  /** True for an approximate screen quad or a projection at probe height. */
+  estimated?: boolean;
+}
 /** Approximate stylus footprints in the original camera image, in source pixels. */
 export interface CalibrationPreviewPositions {
   reference?: WebPoint;
   cameraBoundary?: WebPoint;
   cameraBoundaryEnd?: WebPoint;
   cameraBoundaryLine?: { start: WebPoint; end: WebPoint; allowed: WebPoint };
+  /**
+   * Every camera-side boundary this view can draw, primary first. The legacy
+   * `cameraBoundaryLine` stays for readers that predate the two-camera strip.
+   */
+  boundaries?: CalibrationBoundaryOverlay[];
+  /** Image horizon of the projected plane. Only its allowed side is visible. */
+  visiblePlane?: Pick<CalibrationBoundaryOverlay, 'start' | 'end' | 'allowed'>;
   safe?: WebPoint;
 }
 export interface SideScreenRegion {
@@ -379,9 +400,19 @@ export interface SideScreenRegion {
   top: number;
   right: number;
   bottom: number;
+  /**
+   * Visible screen corners in the raw frame, clockwise from the top-left-most
+   * corner. Absent when the association could only bound the region.
+   */
+  quad?: [WebPoint, WebPoint, WebPoint, WebPoint];
 }
 export type ScreenAssociationResult = { screenId: string } & (
-  | { status: 'associated'; region: SideScreenRegion }
+  | {
+      status: 'associated';
+      region: SideScreenRegion;
+      /** Camera-side boundaries projected into the eye-level frame. */
+      previewPositions?: CalibrationPreviewPositions;
+    }
   | { status: 'overhead-mismatch'; patternMatch?: number }
   | {
       status: 'pending' | 'phone-offline' | 'side-not-visible' | 'ambiguous';

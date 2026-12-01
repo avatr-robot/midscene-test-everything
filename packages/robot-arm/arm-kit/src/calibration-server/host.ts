@@ -11,6 +11,7 @@ import {
   CALIBRATION_PHONE_POLICY,
   type CalibrationPageUpdate,
   type ReferenceLandingMarker,
+  type SideScreenRegion,
 } from '../assisted-contracts.js';
 import { screenPoseMm } from '../calibration/geometry.js';
 import { project } from '../calibration/phone/geometry.js';
@@ -778,7 +779,10 @@ export class CalibrationHost {
     return { width: bounded(screen.width), height: bounded(screen.height) };
   }
 
-  previewPositions(teachingView = false) {
+  previewPositions(
+    teachingView = false,
+    side?: SideScreenRegion & { cameraId: string },
+  ) {
     const { arm, camera, deviceId } = this.options;
     if (!camera.getCorrection()) return;
     return calibrationPreviewPositions(
@@ -789,8 +793,13 @@ export class CalibrationHost {
         selection: this.input,
         session: this.service.status(),
         teachingView,
+        ...(side && { side }),
       },
     );
+  }
+  /** The same boundaries, seen by the current eye-level camera. */
+  sidePreviewPositions(region: SideScreenRegion, cameraId: string) {
+    return this.previewPositions(false, { ...region, cameraId });
   }
   async configuration(teachingView = false) {
     await this.prepare(false);

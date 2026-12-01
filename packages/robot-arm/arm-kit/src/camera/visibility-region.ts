@@ -5,6 +5,105 @@ import { visibilityPixelResponse } from './screen-visibility.js';
 
 const CELL_SIZE = 5;
 
+type Point = { x: number; y: number };
+
+function convexHull(points: readonly Point[]): Point[] {
+  if (points.length < 3) return [...points];
+  const sorted = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  const cross = (o: Point, a: Point, b: Point) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const build = (list: Point[]) => {
+    const stack: Point[] = [];
+    for (const point of list) {
+      while (
+        stack.length >= 2 &&
+        cross(stack[stack.length - 2], stack[stack.length - 1], point) <= 0
+      )
+        stack.pop();
+      stack.push(point);
+    }
+    stack.pop();
+    return stack;
+  };
+  return [...build(sorted), ...build([...sorted].reverse())];
+}
+
+/**
+ * Smallest enclosing rectangle of a filled region. A screen seen at an angle
+ * projects to a slanted quadrilateral, so an axis-aligned bounding box would
+ * rotate any overlay derived from it; the rectangle keeps the screen's own
+ * edges. Corners come back clockwise from the top-left-most one.
+ */
+function minimumAreaRectangle(
+  points: readonly Point[],
+  padding: number,
+): [Point, Point, Point, Point] | undefined {
+  const hull = convexHull(points);
+  if (hull.length < 3) return undefined;
+  let best:
+    | {
+        area: number;
+        u: Point;
+        v: Point;
+        minU: number;
+        maxU: number;
+        minV: number;
+        maxV: number;
+      }
+    | undefined;
+  for (let index = 0; index < hull.length; index += 1) {
+    const a = hull[index];
+    const b = hull[(index + 1) % hull.length];
+    const length = Math.hypot(b.x - a.x, b.y - a.y);
+    if (length < 1e-9) continue;
+    const u = { x: (b.x - a.x) / length, y: (b.y - a.y) / length };
+    const v = { x: -u.y, y: u.x };
+    let minU = Number.POSITIVE_INFINITY;
+    let maxU = Number.NEGATIVE_INFINITY;
+    let minV = Number.POSITIVE_INFINITY;
+    let maxV = Number.NEGATIVE_INFINITY;
+    for (const point of hull) {
+      const alongU = point.x * u.x + point.y * u.y;
+      const alongV = point.x * v.x + point.y * v.y;
+      minU = Math.min(minU, alongU);
+      maxU = Math.max(maxU, alongU);
+      minV = Math.min(minV, alongV);
+      maxV = Math.max(maxV, alongV);
+    }
+    const area = (maxU - minU) * (maxV - minV);
+    if (!best || area < best.area) {
+      best = { area, u, v, minU, maxU, minV, maxV };
+    }
+  }
+  if (!best || !Number.isFinite(best.area) || best.area <= 0) return undefined;
+  const { u, v, minU, maxU, minV, maxV } = best;
+  const lowU = minU - padding;
+  const highU = maxU + padding;
+  const lowV = minV - padding;
+  const highV = maxV + padding;
+  const at = (alongU: number, alongV: number): Point => ({
+    x: alongU * u.x + alongV * v.x,
+    y: alongU * u.y + alongV * v.y,
+  });
+  const corners: Point[] = [
+    at(lowU, lowV),
+    at(highU, lowV),
+    at(highU, highV),
+    at(lowU, highV),
+  ];
+  // Clockwise on screen, starting at the top-left-most corner.
+  const top = corners.reduce((a, b) =>
+    b.y < a.y || (b.y === a.y && b.x < a.x) ? b : a,
+  );
+  const start = corners.indexOf(top);
+  return [
+    corners[start],
+    corners[(start + 1) % 4],
+    corners[(start + 2) % 4],
+    corners[(start + 3) % 4],
+  ];
+}
+
 export async function markVisibilityRegion(
   jpeg: Buffer,
   region: SideScreenRegion,
@@ -167,6 +266,23 @@ export async function findVisibilityRegion(
       boxCells > visited.length * 0.55
     )
       continue;
+    // Cell centres feed the slanted outline; the box alone cannot say how the
+    // screen is turned in this frame.
+    const centres = cells.map((cell) => ({
+      x: ((cell % columns) + 0.5) * CELL_SIZE,
+      y: (Math.floor(cell / columns) + 0.5) * CELL_SIZE,
+    }));
+    const rect = minimumAreaRectangle(centres, CELL_SIZE / 2);
+    const inside = (point: Point): Point => ({
+      x: Math.min(width - 1, Math.max(0, point.x)),
+      y: Math.min(height - 1, Math.max(0, point.y)),
+    });
+    const quad: SideScreenRegion['quad'] = rect && [
+      inside(rect[0]),
+      inside(rect[1]),
+      inside(rect[2]),
+      inside(rect[3]),
+    ];
     candidates.push({
       score,
       region: {
@@ -176,6 +292,7 @@ export async function findVisibilityRegion(
         top: minY * CELL_SIZE,
         right: Math.min(width - 1, (maxX + 1) * CELL_SIZE),
         bottom: Math.min(height - 1, (maxY + 1) * CELL_SIZE),
+        ...(quad && { quad }),
       },
     });
   }
