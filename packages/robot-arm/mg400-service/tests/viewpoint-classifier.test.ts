@@ -98,6 +98,40 @@ it('uses the Responses endpoint for a direct GPT model', async () => {
   expect(endpoint).toBe('https://api.openai.com/v1/responses');
 });
 
+it('reuses the supported low effort after a Responses endpoint rejects none', async () => {
+  const requests: { effort: string | undefined; tokens: number }[] = [];
+  const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const { reasoning, max_output_tokens } = JSON.parse(String(init?.body));
+    requests.push({ effort: reasoning?.effort, tokens: max_output_tokens });
+    if (reasoning?.effort === 'none')
+      return Response.json(
+        {
+          error: {
+            message:
+              "Unsupported value: 'none'. Supported values are: 'low', 'medium', and 'high'.",
+            param: 'reasoning.effort',
+          },
+        },
+        { status: 400 },
+      );
+    return Response.json({ output_text: JSON.stringify(result) });
+  }) as typeof fetch;
+  const input = {
+    frames,
+    model: {
+      ...model,
+      provider: 'OpenAI',
+      modelName: 'gpt-test-rejects-none',
+      modelFamily: 'gpt-6',
+    },
+    fetchImpl,
+  };
+  expect(await classifyCameraViewpoints(input)).toEqual(result);
+  expect(await classifyCameraViewpoints(input)).toEqual(result);
+  expect(requests.map(({ effort }) => effort)).toEqual(['none', 'low', 'low']);
+  expect(requests[1].tokens).toBeGreaterThan(requests[0].tokens);
+});
+
 it('rejects mappings that do not contain two distinct input cameras', () => {
   expect(() =>
     parseViewpointClassification(
