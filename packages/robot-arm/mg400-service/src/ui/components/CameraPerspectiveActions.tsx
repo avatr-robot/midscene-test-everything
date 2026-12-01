@@ -7,6 +7,7 @@ import { ScreenCalibClient } from '../calibration/marker-client';
 import type { CameraView } from '../camera-preview';
 import { type CameraScreen, focusEyeLevelCamera } from '../cameras';
 import { useLanguage, useT } from '../i18n';
+import type { CameraPerspectiveClearTarget } from '../workspace-eye-level-outlines';
 import {
   PerspectiveCorrectionDialog,
   type PerspectiveDraft,
@@ -16,12 +17,18 @@ import { ScreenMarkerPreview } from './ScreenMarkerPreview';
 export function CameraPerspectiveActions({
   cameraId,
   screen,
+  showEditPerspective = true,
+  showClearPerspective = Boolean(screen.hasCorrection),
+  clearTarget,
   robot,
   disabled,
   onChanged,
 }: {
   cameraId: string;
   screen: CameraScreen;
+  showEditPerspective?: boolean;
+  showClearPerspective?: boolean;
+  clearTarget?: CameraPerspectiveClearTarget;
   robot?: { session: string; detect(): void };
   disabled: boolean;
   onChanged(view: CameraView): Promise<void>;
@@ -192,15 +199,17 @@ export function CameraPerspectiveActions({
           onDetected={setDraft}
         />
       )}
-      <Button
-        disabled={disabled}
-        loading={loading}
-        icon={<SlidersHorizontal size={16} />}
-        onClick={() => void edit()}
-      >
-        {zh ? '编辑透视' : 'Edit perspective'}
-      </Button>
-      {screen.hasCorrection && (
+      {showEditPerspective && (
+        <Button
+          disabled={disabled}
+          loading={loading}
+          icon={<SlidersHorizontal size={16} />}
+          onClick={() => void edit()}
+        >
+          {zh ? '编辑透视' : 'Edit perspective'}
+        </Button>
+      )}
+      {showClearPerspective && (
         <Button
           disabled={disabled}
           danger
@@ -208,11 +217,15 @@ export function CameraPerspectiveActions({
           onClick={() =>
             modal.confirm({
               title: t('clearCorrectionTitle'),
-              content: robot
+              content: clearTarget?.screenIds
                 ? zh
-                  ? '清除这台相机下所有屏幕的透视校正和页面映射，屏幕本身会保留。'
-                  : 'Clear perspective correction and page mapping for every screen on this camera. The screens themselves are kept.'
-                : t('clearCorrectionBody'),
+                  ? `清除“${clearTarget.screenName}”的透视校正和页面映射，屏幕本身会保留。`
+                  : `Clear perspective correction and page mapping for “${clearTarget.screenName}”. The screen itself is kept.`
+                : robot
+                  ? zh
+                    ? '清除这台相机下所有屏幕的透视校正和页面映射，屏幕本身会保留。'
+                    : 'Clear perspective correction and page mapping for every screen on this camera. The screens themselves are kept.'
+                  : t('clearCorrectionBody'),
               okText: t('clearCorrection'),
               okButtonProps: { danger: true },
               cancelText: zh ? '取消' : 'Cancel',
@@ -221,8 +234,11 @@ export function CameraPerspectiveActions({
                 try {
                   if (robot) {
                     await new ScreenCalibClient(
-                      cameraId,
-                    ).clearCameraPerspectives(cameraId);
+                      clearTarget?.cameraId ?? cameraId,
+                    ).clearCameraPerspectives(
+                      clearTarget?.cameraId ?? cameraId,
+                      clearTarget?.screenIds,
+                    );
                   } else {
                     const response = await fetch(
                       `/api/cameras/correction?${new URLSearchParams(identity)}`,
@@ -236,7 +252,10 @@ export function CameraPerspectiveActions({
                   message.error(String(error));
                   throw error;
                 }
-                if (!scope.current.signal.aborted) await onChanged('raw');
+                if (!scope.current.signal.aborted) {
+                  setDraft(undefined);
+                  await onChanged('raw');
+                }
               },
             })
           }

@@ -41,6 +41,7 @@ import {
   identifyScreen,
   usePerspectiveValidity,
 } from '../calibration';
+import { useDualCameraScreens } from '../calibration/hooks/useDualCameraScreens';
 import {
   type CameraView,
   cameraPreviewContext,
@@ -77,6 +78,12 @@ import { usePreferences, useT } from '../i18n';
 import { PreviewControl } from '../preview/PreviewControl';
 import type { PreviewScreenGeometry } from '../preview/projection';
 import { depthFusionResolutionMismatch } from '../utils/depth-fusion';
+import {
+  cameraClearPerspectiveAvailable,
+  cameraPerspectiveControlsAvailable,
+  workspaceEyeLevelOutlines,
+  workspacePerspectiveClearTarget,
+} from '../workspace-eye-level-outlines';
 import { CameraPerspectiveActions } from './CameraPerspectiveActions';
 import { CameraProfileEditor } from './CameraProfileEditor';
 import { CameraRail } from './CameraRail';
@@ -276,6 +283,33 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
       calibrationCamera?.id,
     ],
   );
+  const perspectiveClearTarget =
+    activeScreen && selected
+      ? workspacePerspectiveClearTarget({
+          viewpoint: selectedViewpoint,
+          selectedCamera: selected,
+          activeScreen,
+          calibrationCamera,
+          calibrationScreen,
+        })
+      : undefined;
+  const eyeLevelAssociations = useDualCameraScreens({
+    cameraId: calibrationCamera?.id ?? '',
+    active:
+      selectedViewpoint === 'front' &&
+      calibrationCamera?.stream?.state === 'running',
+    ready: robotReady,
+    screenRevision: JSON.stringify(
+      (calibrationCamera?.screens ?? []).map(({ id, name, hasCorrection }) => [
+        id,
+        name,
+        hasCorrection,
+      ]),
+    ),
+    readyScreenIds: [],
+    readOnly: true,
+    pollMs: 1500,
+  });
   const deviceId =
     !depthCamera && robotReady && streamState === 'running'
       ? (activeScreen?.id ?? selectedId ?? undefined)
@@ -336,7 +370,12 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
     return () => abort.abort();
   }, [standalone, selectedId, pausedCamera]);
   const previewTarget = activeScreen?.perspectiveTarget;
-  const cameraView = previewTarget ? preferredView : 'raw';
+  const cameraView =
+    selectedViewpoint === 'front'
+      ? 'raw'
+      : previewTarget
+        ? preferredView
+        : 'raw';
   const { previewId, previewKey, controlContext } = cameraPreviewContext({
     cameraId: selectedId,
     screenId: activeScreen?.id,
@@ -683,6 +722,14 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
               },
             ];
           },
+        )
+      : [];
+  const eyeLevelOutlines =
+    selectedViewpoint === 'front'
+      ? workspaceEyeLevelOutlines(
+          calibrationCamera?.screens ?? [],
+          eyeLevelAssociations.data,
+          calibrationScreen?.id,
         )
       : [];
   return (
@@ -1069,9 +1116,21 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                     activeScreen.id,
                     standalone,
                     setupSession,
+                    perspectiveClearTarget?.cameraId,
+                    perspectiveClearTarget?.screenId,
                   ])}
                   cameraId={selected.id}
                   screen={activeScreen}
+                  showEditPerspective={cameraPerspectiveControlsAvailable(
+                    selectedViewpoint,
+                  )}
+                  showClearPerspective={
+                    cameraClearPerspectiveAvailable(
+                      selectedViewpoint,
+                      Boolean(activeScreen.hasCorrection),
+                    ) && Boolean(perspectiveClearTarget)
+                  }
+                  clearTarget={perspectiveClearTarget}
                   robot={
                     connected && setupSession
                       ? {
@@ -1088,10 +1147,11 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                   }}
                 />
               )}
-              {previewTarget && (
+              {cameraPerspectiveControlsAvailable(selectedViewpoint) && (
                 <Segmented
                   className="rv-segmented"
                   aria-label={language === 'zh' ? '画面类型' : 'Camera view'}
+                  disabled={!previewTarget}
                   value={cameraView}
                   onChange={(value) => setCameraView(value as CameraView)}
                   options={[
@@ -1196,7 +1256,14 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                   available={Boolean(
                     previewEnabled && previewError !== previewKey,
                   )}
-                  outlines={stageOutlines}
+                  outlines={
+                    selectedViewpoint === 'front'
+                      ? eyeLevelOutlines
+                      : stageOutlines
+                  }
+                  outlineLabelMode={
+                    selectedViewpoint === 'front' ? 'center' : 'edge'
+                  }
                   frameSize={
                     depthCamera &&
                     selected.stream?.width &&
