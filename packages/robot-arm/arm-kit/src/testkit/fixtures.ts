@@ -168,6 +168,43 @@ export async function fixture(
     },
     workstation.revision,
   );
+  /*
+   * Motion needs a camera-side limit. The fixture is a deliberately wide one:
+   * tests that exercise the limit replace or clear it; the rest never see it.
+   */
+  await store.saveInstallationEnvelope({
+    id: 'fixture-envelope',
+    derivedAt: new Date().toISOString(),
+    robotProfileId: robot.id,
+    toolProfileId: tool.id,
+    cameraId: 'cam',
+    robotGeometryRevision: robot.geometryRevision,
+    toolGeometryRevision: tool.geometryRevision,
+    boundaries: [
+      {
+        cameraId: 'cam',
+        point: { x: 0, y: -1000 },
+        normal: { x: 0, y: -1 },
+        source: 'derived-probe',
+      },
+      {
+        cameraId: 'cam',
+        point: { x: 0, y: 1000 },
+        normal: { x: 0, y: 1 },
+        source: 'derived-probe',
+      },
+    ],
+    cameras: [
+      {
+        cameraId: 'cam',
+        role: 'overhead',
+        towardCamera: { x: 0, y: -1 },
+        foreshortening: 0.9,
+      },
+    ],
+    fidelity: 'probe',
+    fingerprint: 'fixture-envelope',
+  });
 
   // The fixture owns a temp audit file for the same reason it owns the Profile
   // store: nothing in a test run may write into the repository.

@@ -10,6 +10,20 @@ const calibrationZh: Record<string, string> = {
     '首屏标定需要已映射的屏幕轮廓。',
   'Start the first-screen calibration inside the robot workspace.':
     '请在机械臂工作空间内开始首屏标定。',
+  'The stylus is too low for the camera probe. Raise it above the screens, then retry.':
+    '笔尖高度不足。请把笔尖抬到所有屏幕上方，再重试相机边界测量。',
+  'The cameras could not confirm travel clearance for the probe. Check that the stylus is above the screens, then retry.':
+    '双相机无法确认探针的横移净空。请确认笔尖高于所有屏幕后重试。',
+  'The cameras could not locate the stylus tip for the probe. Make the tip visible in both views, then retry.':
+    '未能在两路画面中定位笔尖。请将笔尖摆到两路相机都能看清的位置，再重试相机边界测量。',
+  'Place the stylus where its tip is clearly visible away from both camera frame edges, then retry the probe.':
+    '请把笔尖移到两路相机都能看清、且远离画面边缘的位置，再重试相机边界测量。',
+  'The probe ended outside the measured camera-side envelope. Move the stylus over the screens and retry.':
+    '探针停在测得的相机边界之外。请把笔尖移到屏幕组上方再重试。',
+  'The camera-side envelope could not be measured. Keep both cameras and the stylus in view and retry the probe.':
+    '双相机侧边界未能稳定测出。请确保两路相机都能看清笔尖后重试。',
+  'A screen outline changed while the camera-side envelope was measured. Retry the probe.':
+    '测量相机边界时屏幕轮廓发生变化，请重新测量。',
   'The visible start leaves no room to lift clear of the screens.':
     '当前可见起点没有足够空间抬升越过屏幕。',
   'The robot did not settle after lifting from the visible start.':

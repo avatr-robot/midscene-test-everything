@@ -3,6 +3,7 @@ import type {
   MotionTarget,
 } from '../../application/context.js';
 import { cameraBoundaryExcessMm } from '../../application/teaching-constraints.js';
+import { teachingBoundaries } from '../../application/teaching-constraints.js';
 import type { AutomaticCaptureHost } from '../../assisted-contracts.js';
 import {
   type CalibrationSession,
@@ -28,11 +29,11 @@ import { sampleTransferRoute } from '../../screen-interaction/transfer.js';
 import {
   assertParkingCorridor,
   cameraAvoidanceTargets,
+  cameraSideFromBoundaries,
   insideCameraParkingFootprint,
   parkingFootprintClearance,
   screenReferenceDistanceSum,
   sharedParkingPoints,
-  taughtCameraSide,
 } from '../camera-avoidance.js';
 import { screenContactMm } from '../geometry.js';
 import { calibrationQuad } from '../screen-position.js';
@@ -981,11 +982,19 @@ export async function avoidCamera(
       obstacles,
       progress,
     );
+  const teachingBoundariesHere = teachingBoundaries(ctx.installationTeaching);
+  // A teaching from the probe era carries no plane; the envelope's boundaries
+  // are the camera sides then.
+  const escapeBoundaries = teachingBoundariesHere.length
+    ? teachingBoundariesHere
+    : host.profileStore
+        .installationEnvelopes(ctx.robot.id, ctx.tool.id)
+        .flatMap((envelope) => envelope.boundaries);
   const targets = cameraAvoidanceTargets(
     candidate,
     ctx.screen,
     ctx.tool,
-    taughtCameraSide(candidate, ctx.screen, ctx.installationTeaching),
+    cameraSideFromBoundaries(candidate, ctx.screen, escapeBoundaries),
     obstacles,
   );
   const options = {

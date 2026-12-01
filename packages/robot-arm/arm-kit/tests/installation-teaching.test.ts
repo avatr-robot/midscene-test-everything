@@ -285,6 +285,13 @@ it('persists mounting per camera, reuses it across screens and invalidates chang
 it('rejects probe routes crossing a taught camera boundary before submitting movement', async () => {
   const f = await fixture();
   try {
+    // This test covers the legacy taught boundary, which a derived envelope
+    // supersedes; the fixture's wide test envelope has to go.
+    await f.store.clearInstallationEnvelope({
+      robotProfileId: f.robot.id,
+      toolProfileId: f.tool.id,
+      cameraId: 'cam',
+    });
     await f.store.saveInstallationTeaching({
       id: 'mount',
       recordedAt: new Date().toISOString(),
@@ -316,55 +323,47 @@ it('rejects probe routes crossing a taught camera boundary before submitting mov
   }
 });
 
-it('keeps drag mode while capturing a persistent reference and two boundary points and saves only the current confirmed draft', async () => {
+it('keeps drag mode while recording the installation start and saves only the current confirmed draft', async () => {
   const f = await fixture();
   try {
     const binding = { ...f.binding, cameraId: 'cam' };
     await f.runtime.enterDragMode(binding);
-    const reference = await f.runtime.captureInstallationPoint(
+    const draft = await f.runtime.captureInstallationPoint(
       binding,
       'reference',
     );
     expect((await f.runtime.state()).state.dragMode).toBe(true);
-    expect(reference.poses.reference?.positionMm).toEqual({
+    expect(draft.poses.reference?.positionMm).toEqual({
       x: 100,
       y: -50,
       z: 100,
     });
-    f.adapter.setPoseForTesting(pose(120, 20, 100));
-    await f.runtime.captureInstallationPoint(binding, 'cameraBoundary');
-    f.adapter.setPoseForTesting(pose(160, 20, 100));
-    const boundary = await f.runtime.captureInstallationPoint(
-      binding,
-      'cameraBoundaryEnd',
-    );
-    expect((await f.runtime.state()).state.dragMode).toBe(true);
     const reloaded = new ProfileStore(f.store.filePath);
     await reloaded.load();
-    expect(reloaded.list().installationTeachingDrafts?.[0].id).toBe(
-      boundary.id,
-    );
+    expect(reloaded.list().installationTeachingDrafts?.[0].id).toBe(draft.id);
     await f.runtime.exitDragMode();
     await expect(
       f.runtime.teachInstallation({
         binding,
-        draftId: reference.id,
+        draftId: 'stale',
         corridorConfirmed: true,
       }),
     ).rejects.toMatchObject({ code: 'STALE_CONTEXT' });
     await expect(
       f.runtime.teachInstallation({
         binding,
-        draftId: boundary.id,
+        draftId: draft.id,
         corridorConfirmed: false,
       }),
     ).rejects.toMatchObject({ code: 'CONFIRMATION_REQUIRED' });
     const saved = await f.runtime.teachInstallation({
       binding,
-      draftId: boundary.id,
+      draftId: draft.id,
       corridorConfirmed: true,
     });
-    expect(saved.cameraBoundary.normal).toEqual({ x: 0, y: 1 });
+    // The camera side is measured by the probe; the teaching is the start.
+    expect(saved.poses.cameraBoundary).toBeUndefined();
+    expect(saved.cameraBoundary).toBeUndefined();
     expect(saved.referenceDeviceId).toBe(f.screen.id);
     expect(f.adapter.movements).toHaveLength(0);
   } finally {
@@ -372,7 +371,7 @@ it('keeps drag mode while capturing a persistent reference and two boundary poin
   }
 });
 
-it('simulates a valid installed corridor when every mock capture is stationary', async () => {
+it('records an installation start on a mock adapter without inventing a boundary', async () => {
   const adapter = new TestRobotAdapter({
     jointCount: 4,
     motionDurationMs: 10,
@@ -383,69 +382,40 @@ it('simulates a valid installed corridor when every mock capture is stationary',
   try {
     const binding = { ...f.binding, cameraId: 'cam' };
     await f.runtime.enterDragMode(binding);
-    const reference = await f.runtime.captureInstallationPoint(
+    const draft = await f.runtime.captureInstallationPoint(
       binding,
       'reference',
     );
-    await f.runtime.captureInstallationPoint(binding, 'cameraBoundary');
-    const boundary = await f.runtime.captureInstallationPoint(
-      binding,
-      'cameraBoundaryEnd',
-    );
-
-    expect(reference.poses.reference?.positionMm).toEqual({
+    expect(draft.poses.reference?.positionMm).toEqual({
       x: 100,
       y: -50,
       z: 100,
     });
-    expect(boundary.poses.cameraBoundary?.positionMm).toEqual({
-      x: 130,
-      y: -50,
-      z: 100,
-    });
-    expect(boundary.poses.cameraBoundaryEnd?.positionMm).toEqual({
-      x: 130,
-      y: -10,
-      z: 100,
-    });
-
     await f.runtime.exitDragMode();
     const saved = await f.runtime.teachInstallation({
       binding,
-      draftId: boundary.id,
+      draftId: draft.id,
       corridorConfirmed: true,
     });
-    expect(saved.cameraBoundary).toEqual({
-      point: { x: 130, y: -50 },
-      normal: { x: 1, y: 0 },
-    });
+    expect(saved.poses.cameraBoundary).toBeUndefined();
+    expect(saved.cameraBoundary).toBeUndefined();
   } finally {
     await f.cleanup();
   }
 });
 
-it('keeps the A/B separation check for non-mock adapters', async () => {
+it('refuses to record the camera-side boundary by hand', async () => {
   const f = await fixture();
   try {
     const binding = { ...f.binding, cameraId: 'cam' };
     await f.runtime.enterDragMode(binding);
     await f.runtime.captureInstallationPoint(binding, 'reference');
-    await f.runtime.captureInstallationPoint(binding, 'cameraBoundary');
-    const boundary = await f.runtime.captureInstallationPoint(
-      binding,
-      'cameraBoundaryEnd',
-    );
-    await f.runtime.exitDragMode();
-
     await expect(
-      f.runtime.teachInstallation({
-        binding,
-        draftId: boundary.id,
-        corridorConfirmed: true,
-      }),
+      f.runtime.captureInstallationPoint(binding, 'cameraBoundary' as never),
     ).rejects.toMatchObject({
       code: 'INVALID_ARGUMENT',
-      message: 'Record boundary points A and B at least 20 mm apart in XY',
+      message:
+        'The camera-side boundary is measured by the probe, not recorded by hand.',
     });
   } finally {
     await f.cleanup();

@@ -9,6 +9,12 @@ export const assistedCalibrationZh: Record<string, string> = {
   'Phone contact changed while the robot was stationary. This position could not be measured.':
     '机械臂静止期间，手机回报的触点未稳定，本次位置未计入测量。',
   'Calibration positions': '标定位置',
+  'Save Installation Start': '保存安装起点',
+  'The camera-side boundary is measured automatically before the calibration starts.':
+    '相机侧边界会在标定开始前自动测量。',
+  'Saved installation start is shared by the screens on this camera.':
+    '保存的安装起点由该相机下的所有屏幕共用。',
+  'Measuring the camera-side envelope': '正在测量相机侧边界',
   'Safe Parking Position': '安全避让位',
   '{0} · outside frame': '{0} · 画面外',
   'Check camera mapping before starting calibration':

@@ -19,6 +19,7 @@ import {
   type CalibrationSession,
   type CartesianPose,
   type DeviceBinding,
+  type InstallationEnvelope,
   type ProfileBinding,
   type ProfileData,
   type ProfileInput,
@@ -340,24 +341,64 @@ export class ProfileStore {
     for (const t of parsed.installationTeachings ?? []) {
       assertPose(t.referencePose);
       assertPose(t.poses?.reference);
-      assertPose(t.poses?.cameraBoundary);
-      if (t.poses.cameraBoundaryEnd !== undefined)
+      if (t.poses?.cameraBoundary !== undefined)
+        assertPose(t.poses.cameraBoundary);
+      if (t.poses?.cameraBoundaryEnd !== undefined)
         assertPose(t.poses.cameraBoundaryEnd);
-      const n = t.cameraBoundary?.normal;
-      const p = t.cameraBoundary?.point;
-      if (
-        !t.id ||
-        !t.cameraId ||
-        t.corridorConfirmed !== true ||
-        !n ||
-        !p ||
-        ![n.x, n.y, p.x, p.y].every(Number.isFinite) ||
-        Math.abs(Math.hypot(n.x, n.y) - 1) > 1e-6
-      )
+      if (t.cameraBoundary !== undefined) {
+        const n = t.cameraBoundary.normal;
+        const p = t.cameraBoundary.point;
+        if (
+          !n ||
+          !p ||
+          ![n.x, n.y, p.x, p.y].every(Number.isFinite) ||
+          Math.abs(Math.hypot(n.x, n.y) - 1) > 1e-6
+        )
+          throw new RobotArmError(
+            'INVALID_PROFILE_FILE',
+            'Invalid installation teaching boundary',
+          );
+      }
+      if (!t.id || !t.cameraId || t.corridorConfirmed !== true)
         throw new RobotArmError(
           'INVALID_PROFILE_FILE',
           'Invalid installation teaching',
         );
+    }
+    if (
+      parsed.installationEnvelopes !== undefined &&
+      !Array.isArray(parsed.installationEnvelopes)
+    )
+      throw new RobotArmError(
+        'INVALID_PROFILE_FILE',
+        'Invalid installation envelope list',
+      );
+    for (const envelope of parsed.installationEnvelopes ?? []) {
+      if (
+        !envelope.id ||
+        !envelope.cameraId ||
+        !Array.isArray(envelope.boundaries) ||
+        !envelope.boundaries.length ||
+        !Array.isArray(envelope.cameras) ||
+        !envelope.fingerprint
+      )
+        throw new RobotArmError(
+          'INVALID_PROFILE_FILE',
+          'Invalid installation envelope',
+        );
+      for (const boundary of envelope.boundaries) {
+        const { point, normal } = boundary;
+        if (
+          !point ||
+          !normal ||
+          ![point.x, point.y, normal.x, normal.y].every(Number.isFinite) ||
+          Math.abs(Math.hypot(normal.x, normal.y) - 1) > 1e-3
+        )
+          throw new RobotArmError(
+            'INVALID_PROFILE_FILE',
+            'Invalid installation envelope boundary',
+          );
+      }
     }
     for (const p of [...parsed.robots, ...parsed.tools, ...parsed.screens])
       if (!Number.isInteger(p.geometryRevision) || p.geometryRevision < 1)
@@ -991,11 +1032,35 @@ export class ProfileStore {
     );
     return teaching && structuredClone(teaching);
   }
+  /**
+   * Any current teaching for this installation, whatever its camera. The
+   * action gate only needs to know whether a limit exists.
+   */
+  installationTeachingForScreen(
+    robotProfileId: string,
+    toolProfileId: string,
+  ): import('../contracts.js').InstallationTeaching | undefined {
+    const robot = this.getRobot(robotProfileId);
+    const tool = this.getTool(toolProfileId);
+    const teaching = this.data.installationTeachings?.find(
+      (t) =>
+        t.robotProfileId === robot.id &&
+        t.toolProfileId === tool.id &&
+        t.robotGeometryRevision === robot.geometryRevision &&
+        t.toolGeometryRevision === tool.geometryRevision &&
+        t.corridorConfirmed === true &&
+        !t.invalidatedReason,
+    );
+    return teaching && structuredClone(teaching);
+  }
   saveInstallationTeaching(
     teaching: import('../contracts.js').InstallationTeaching,
   ) {
     assertPose(teaching.referencePose);
-    assertPose(teaching.poses.cameraBoundary);
+    if (teaching.poses.cameraBoundary !== undefined)
+      assertPose(teaching.poses.cameraBoundary);
+    if (teaching.poses.cameraBoundaryEnd !== undefined)
+      assertPose(teaching.poses.cameraBoundaryEnd);
     return this.transaction((draft) => {
       if (
         this.getRobot(teaching.robotProfileId).geometryRevision !==
@@ -1017,6 +1082,138 @@ export class ProfileStore {
         ),
         structuredClone(teaching),
       ];
+    });
+  }
+  /**
+   * The envelope that fences this camera. It supersedes the hand-taught
+   * boundary; a teaching from an older profile stays readable.
+   */
+  installationEnvelope(input: {
+    robotProfileId: string;
+    toolProfileId: string;
+    cameraId: string;
+  }): InstallationEnvelope | undefined {
+    const robot = this.getRobot(input.robotProfileId);
+    const tool = this.getTool(input.toolProfileId);
+    const envelope = this.data.installationEnvelopes?.find(
+      (entry) =>
+        entry.robotProfileId === robot.id &&
+        entry.toolProfileId === tool.id &&
+        entry.cameraId === input.cameraId &&
+        entry.robotGeometryRevision === robot.geometryRevision &&
+        entry.toolGeometryRevision === tool.geometryRevision,
+    );
+    if (!envelope || this.envelopeStale(envelope)) return;
+    return structuredClone(envelope);
+  }
+  /**
+   * An envelope measured against a different camera mapping or screen set no
+   * longer describes this installation. Reporting it as absent is the safe
+   * answer: the motion gate then refuses until a probe refreshes it.
+   */
+  private envelopeStale(envelope: InstallationEnvelope) {
+    const fingerprint = this.data.workstation?.vision?.fingerprint;
+    if (
+      envelope.visionFingerprint !== undefined &&
+      envelope.visionFingerprint !== fingerprint
+    )
+      return true;
+    if (
+      Object.entries(envelope.screenMappingFingerprints ?? {}).some(
+        ([id, saved]) =>
+          this.data.calibrationMappings?.[id]?.mapping.vision.fingerprint !==
+          saved,
+      )
+    )
+      return true;
+    if (!envelope.screenIds) return false;
+    const current = (this.data.screenTargets ?? [])
+      .filter(
+        (target) =>
+          target.cameraId === envelope.cameraId &&
+          !target.archived &&
+          !target.pending,
+      )
+      .map((target) => target.id)
+      .sort();
+    const saved = [...envelope.screenIds].sort();
+    return (
+      current.length !== saved.length ||
+      current.some((id, index) => id !== saved[index])
+    );
+  }
+  /** Every fresh envelope this installation has, over all of its cameras. */
+  installationEnvelopes(
+    robotProfileId: string,
+    toolProfileId: string,
+  ): InstallationEnvelope[] {
+    const robot = this.getRobot(robotProfileId);
+    const tool = this.getTool(toolProfileId);
+    return (this.data.installationEnvelopes ?? [])
+      .filter(
+        (entry) =>
+          entry.robotProfileId === robot.id &&
+          entry.toolProfileId === tool.id &&
+          entry.robotGeometryRevision === robot.geometryRevision &&
+          entry.toolGeometryRevision === tool.geometryRevision &&
+          !this.envelopeStale(entry),
+      )
+      .map((entry) => structuredClone(entry));
+  }
+  saveInstallationEnvelope(envelope: InstallationEnvelope) {
+    return this.transaction((draft) => {
+      if (!envelope.boundaries.length)
+        throw new RobotArmError(
+          'INVALID_ARGUMENT',
+          'An installation envelope must contain a camera-side boundary',
+        );
+      for (const boundary of envelope.boundaries) {
+        const { point, normal } = boundary;
+        if (
+          !point ||
+          !normal ||
+          ![point.x, point.y, normal.x, normal.y].every(Number.isFinite) ||
+          Math.abs(Math.hypot(normal.x, normal.y) - 1) > 1e-3
+        )
+          throw new RobotArmError(
+            'INVALID_ARGUMENT',
+            'Envelope boundaries need finite points and unit normals',
+          );
+      }
+      if (
+        this.getRobot(envelope.robotProfileId).geometryRevision !==
+          envelope.robotGeometryRevision ||
+        this.getTool(envelope.toolProfileId).geometryRevision !==
+          envelope.toolGeometryRevision
+      )
+        throw new RobotArmError(
+          'CALIBRATION_INVALID',
+          'Envelope geometry changed',
+          409,
+        );
+      draft.installationEnvelopes = [
+        ...(draft.installationEnvelopes ?? []).filter(
+          (entry) =>
+            entry.robotProfileId !== envelope.robotProfileId ||
+            entry.toolProfileId !== envelope.toolProfileId ||
+            entry.cameraId !== envelope.cameraId,
+        ),
+        structuredClone(envelope),
+      ];
+    });
+  }
+  clearInstallationEnvelope(input: {
+    robotProfileId: string;
+    toolProfileId: string;
+    cameraId: string;
+  }) {
+    return this.transaction((draft) => {
+      draft.installationEnvelopes = (draft.installationEnvelopes ?? []).filter(
+        (entry) =>
+          entry.robotProfileId !== input.robotProfileId ||
+          entry.toolProfileId !== input.toolProfileId ||
+          entry.cameraId !== input.cameraId,
+      );
     });
   }
   calibrationSetup(deviceId: string) {

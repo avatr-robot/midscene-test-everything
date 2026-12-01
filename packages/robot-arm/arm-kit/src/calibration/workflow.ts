@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getDebug } from '@midscene/shared/logger';
-import { taughtCameraBoundary } from '../application/teaching-constraints.js';
+import {
+  boundaryExcessMm,
+  taughtCameraBoundary,
+} from '../application/teaching-constraints.js';
 import type {
   AssistedCalibrationAction,
   AssistedCalibrationInput,
@@ -32,9 +35,13 @@ import {
 import {
   type CalibrationCommand,
   type CalibrationProfile,
+  type CameraCorrection,
   type CartesianPose,
+  type InstallationEnvelope,
   RobotArmError,
+  type ScreenMotionSettings,
   type ScreenVisibilityProbePattern,
+  type ToolProfile,
   isRobotArmError,
   sameVisionMapping,
   semanticJson,
@@ -50,6 +57,7 @@ import {
   within,
 } from '../domain.js';
 import type { RobotArmRuntime } from '../runtime.js';
+import { envelopeKeepOuts } from './camera-envelope.js';
 import { verifyScreenVisibility } from './camera/visibility.js';
 import type { CalibrationVision } from './camera/vision.js';
 import {
@@ -65,6 +73,7 @@ import {
   sameLayout,
   sameLayoutGeometry,
 } from './phone/session.js';
+import { runCameraProbe } from './probe-session.js';
 import { knownScreenTravelHeight, pageOrderedQuad } from './screen-position.js';
 import { CalibrationSetup, calibrationGeometryKey } from './setup.js';
 import { SAMPLED_SURFACE_LIMIT_MM } from './surface.js';
@@ -111,10 +120,6 @@ const BOOTSTRAP_MAX_LIFT_MM = 60;
  * one or two steps usually turn a marginal gap into a visible one.
  */
 const UNCERTAIN_LIFT_MAX_MM = 20;
-/** Throwaway vertical round trip that absorbs a swallowed first command. */
-const BOOTSTRAP_WAKE_MM = 1;
-/** Waits between warm-up attempts: the adapter reconnects in 0.5–5 s. */
-const WARM_UP_RETRY_DELAYS_MS = [2_500, 5_000] as const;
 
 type Fit = Pick<
   CalibrationProfile,
@@ -155,6 +160,11 @@ export interface AssistedCalibrationOptions {
   onPhoneObservation?: (update?: CalibrationPageUpdate) => void;
   phoneLinks?: () => { name: string; url: string }[];
   referencePosition?: () => CartesianPose | undefined;
+  /** Other current screen outlines in the same overhead camera frame. */
+  probeScreenCorrections?: () => readonly {
+    screenId: string;
+    correction: CameraCorrection;
+  }[];
   markerCodes?: readonly number[];
   /** Shows or clears the test pattern on every screen owned by this camera. */
   onImagingPattern?: (request?: string) => Promise<void>;
@@ -208,6 +218,8 @@ export interface ReferenceInspection {
 export interface ReferencePositioningOptions {
   bootstrap?: boolean;
   onPhase?: (phase: CalibrationReferencePhase) => void;
+  /** The eye-level camera, used to name its half-plane in the probe envelope. */
+  sideCameraId?: string;
   /**
    * The operator vouched for travel clearance before this search. It replaces
    * an uncertain eye-level answer so the search can continue, and never
@@ -1809,67 +1821,25 @@ export class CalibrationWorkflow {
           : undefined;
         if (action === 'retry-standard')
           await this.startCollection(this.state!, 'standard', true, confirmed);
-      } else if (action === 'position-boundary') {
-        if (
-          !confirmed ||
-          s.stage !== 'ready' ||
-          !s.referencePosition ||
-          this.capture
-        )
-          throw new RobotArmError(
-            'INVALID_STAGE',
-            'Record the reference position first',
-            409,
-          );
-        await this.assertMechanicalFrame();
-        this.recordPositionRequested = false;
-        if (s.teachingId || s.cameraBoundaryEndPosition) {
-          s.cameraBoundaryPosition = undefined;
-          s.cameraBoundaryEndPosition = undefined;
-        }
-        s.teachingId = undefined;
-        s.stage = 'positioning-boundary';
-        this.capture = this.recordPosition(false, true)
-          .catch((e) => {
-            if (s.stage === 'positioning-boundary') s.stage = 'ready';
-            s.error = errorText(e);
-          })
-          .finally(() => {
-            this.capture = undefined;
-            this.changed();
-          });
-      } else if (action === 'record-boundary') {
-        if (!confirmed || s.stage !== 'positioning-boundary' || !this.capture)
-          throw new RobotArmError(
-            'INVALID_STAGE',
-            'Position the arm at the camera-side boundary first',
-            409,
-          );
-        const recordingEnd = Boolean(s.cameraBoundaryPosition);
-        this.recordPositionRequested = true;
-        await this.capture;
-        if (
-          !(recordingEnd
-            ? s.cameraBoundaryEndPosition
-            : s.cameraBoundaryPosition)
-        )
-          throw new RobotArmError(
-            'NOT_READY',
-            s.error ?? 'Boundary was not recorded',
-            409,
-          );
+      } else if (
+        action === 'position-boundary' ||
+        action === 'record-boundary'
+      ) {
+        throw new RobotArmError(
+          'INVALID_COMMAND',
+          'The camera-side boundary is measured by the probe; teaching it by hand is no longer supported.',
+          409,
+        );
       } else if (action === 'save-teaching') {
         if (
           !confirmed ||
           s.stage !== 'ready' ||
           !s.referencePosition ||
-          !s.cameraBoundaryPosition ||
-          !s.cameraBoundaryEndPosition ||
           this.capture
         )
           throw new RobotArmError(
             'CONFIRMATION_REQUIRED',
-            'Record the reference and both boundary points, then confirm the clear arm corridor',
+            'Record the installation reference, then confirm the clear arm corridor',
             409,
           );
         await this.assertMechanicalFrame();
@@ -1879,12 +1849,11 @@ export class CalibrationWorkflow {
         const reference = s.referencePosition;
         const boundary = s.cameraBoundaryPosition;
         const boundaryEnd = s.cameraBoundaryEndPosition;
-        const cameraBoundary = taughtCameraBoundary(
-          reference,
-          boundary,
-          boundaryEnd,
-          tool,
-        );
+        // Only a legacy A/B draft still carries a hand-taught plane.
+        const cameraBoundary =
+          boundary && boundaryEnd
+            ? taughtCameraBoundary(reference, boundary, boundaryEnd, tool)
+            : undefined;
         const teaching = {
           id: randomUUID(),
           recordedAt: new Date().toISOString(),
@@ -1899,10 +1868,12 @@ export class CalibrationWorkflow {
           referencePose: reference,
           poses: {
             reference,
-            cameraBoundary: boundary,
-            cameraBoundaryEnd: boundaryEnd,
+            ...(cameraBoundary && {
+              cameraBoundary: boundary,
+              cameraBoundaryEnd: boundaryEnd,
+            }),
           },
-          cameraBoundary,
+          ...(cameraBoundary && { cameraBoundary }),
           corridorConfirmed: true as const,
         };
         await this.runtime.configure(() =>
@@ -2633,6 +2604,177 @@ export class CalibrationWorkflow {
     });
     this.captureOperationId = this.runtime.current()?.requestId;
     await task;
+  }
+  /**
+   * Measure the camera-side envelope before the search runs. The pattern is
+   * small and slow, stays inside a box around the operator's start, and the
+   * result becomes the hard motion limit recorded as an installation envelope.
+   */
+  private async probeCameraEnvelope(args: {
+    host: AutomaticCaptureHost &
+      Required<Pick<AutomaticCaptureHost, 'preflight'>>;
+    inspect: () => Promise<ReferenceInspection>;
+    move: AutomaticCaptureHost['move'];
+    tool: ToolProfile;
+    motion: Pick<ScreenMotionSettings, 'actionSpeed' | 'actionAcceleration'>;
+    signal: AbortSignal;
+    check: () => void;
+    sideCameraId?: string;
+  }) {
+    const input = this.input!;
+    const correction = this.options.vision.getCorrection?.();
+    if (!correction)
+      throw new RobotArmError(
+        'MAPPING_REQUIRED',
+        'Check the camera mapping before measuring the camera-side envelope.',
+        409,
+      );
+    const store = this.runtime.profileStore;
+    const screenCorrections = this.options.probeScreenCorrections?.() ?? [];
+    const correctionsKey = semanticJson(screenCorrections);
+    const profiles = store.list();
+    const screenMappingFingerprints = Object.fromEntries(
+      [
+        this.options.deviceId,
+        ...screenCorrections.map(({ screenId }) => screenId),
+      ].flatMap((id) => {
+        const fingerprint =
+          id && profiles.calibrationMappings?.[id]?.mapping.vision.fingerprint;
+        return id && fingerprint ? [[id, fingerprint] as const] : [];
+      }),
+    );
+    const probe = await runCameraProbe({
+      host: {
+        read: () => args.host.read(),
+        preflight: async (poses, motion) => {
+          await args.host.preflight!([...poses], {
+            speed: motion.actionSpeed,
+            acceleration: motion.actionAcceleration,
+          });
+        },
+        move: async (pose, motion) => {
+          await args.move(pose, {
+            speed: motion.actionSpeed,
+            acceleration: motion.actionAcceleration,
+          });
+        },
+        check: args.check,
+      },
+      tool: args.tool,
+      motion: args.motion,
+      correction,
+      additionalCorrections: screenCorrections.map(
+        ({ correction }) => correction,
+      ),
+      cameraIds: {
+        overhead: input.cameraId,
+        ...(args.sideCameraId ? { side: args.sideCameraId } : {}),
+      },
+      observe: async () => {
+        const view = await args.inspect();
+        return {
+          overheadTip: view.overheadTip,
+          sideTip: view.sideTip,
+          clearance: view.travelClearance,
+        };
+      },
+      signal: args.signal,
+    });
+    args.check();
+    if (
+      semanticJson(this.options.vision.getCorrection?.()) !==
+        semanticJson(correction) ||
+      semanticJson(this.options.probeScreenCorrections?.() ?? []) !==
+        correctionsKey
+    )
+      throw new RobotArmError(
+        'MAPPING_REQUIRED',
+        'A screen outline changed while the camera-side envelope was measured. Retry the probe.',
+        409,
+      );
+    const boundaries = envelopeKeepOuts(probe.derivation.boundaries);
+    // Publish only after confirming the arm is on the allowed side.
+    const tip = contactPoint(await args.host.read(), args.tool.offsetMm);
+    if (boundaryExcessMm(tip, boundaries) > 0)
+      throw new RobotArmError(
+        'PROBE_INCOMPLETE',
+        'The probe ended outside the measured camera-side envelope. Move the stylus over the screens and retry.',
+        409,
+        { probeReason: 'start-outside-envelope' },
+      );
+    const robot = store.getRobot(input.robotProfileId);
+    const side = probe.derivation.side;
+    const envelope: InstallationEnvelope = {
+      id: randomUUID(),
+      derivedAt: new Date().toISOString(),
+      robotProfileId: input.robotProfileId,
+      toolProfileId: input.toolProfileId,
+      cameraId: input.cameraId,
+      robotGeometryRevision: robot.geometryRevision,
+      toolGeometryRevision: args.tool.geometryRevision,
+      boundaries,
+      cameras: [
+        {
+          cameraId: input.cameraId,
+          role: 'overhead',
+          towardCamera: probe.derivation.overhead.towardCamera,
+          foreshortening: probe.derivation.overhead.foreshortening,
+          residualPx: probe.derivation.overhead.residualPx,
+          samples: probe.derivation.overhead.samples,
+          probeHomography: probe.derivation.overhead.homography,
+          probeReference: probe.derivation.overhead.reference,
+        },
+        ...(side && args.sideCameraId
+          ? [
+              {
+                cameraId: args.sideCameraId,
+                role: 'side' as const,
+                towardCamera: side.towardCamera,
+                foreshortening: side.foreshortening,
+                residualPx: side.residualPx,
+                samples: side.samples,
+                probeHomography: side.homography,
+                probeReference: side.reference,
+              },
+            ]
+          : []),
+      ],
+      fidelity: 'probe',
+      fingerprint: probe.derivation.fingerprint,
+      probe: {
+        planeZmm: probe.planeZmm,
+        spanMm: probe.derivation.overhead.spanMm,
+        samples: probe.derivation.overhead.samples,
+      },
+      // Staleness: a different lens mapping or screen set needs a new probe.
+      ...(profiles.workstation?.vision?.fingerprint && {
+        visionFingerprint: profiles.workstation.vision.fingerprint,
+      }),
+      screenIds: (profiles.screenTargets ?? [])
+        .filter(
+          (target) =>
+            target.cameraId === input.cameraId &&
+            !target.archived &&
+            !target.pending,
+        )
+        .map((target) => target.id),
+      screenMappingFingerprints,
+    };
+    // The surrounding collection already owns the runtime's motion lease.
+    args.check();
+    await store.saveInstallationEnvelope(envelope);
+    args.check();
+    debug(
+      `Camera-side envelope measured ${JSON.stringify({
+        attemptId: input.cameraId,
+        planeZmm: probe.planeZmm,
+        attempts: probe.attempts,
+        boundaries: probe.derivation.boundaries.map(({ role, offsetMm }) => ({
+          role,
+          offsetMm,
+        })),
+      })}`,
+    );
   }
   private async capturePoints(
     checkpoint?: FastSamplingCheckpoint,
@@ -3502,6 +3644,15 @@ export class CalibrationWorkflow {
     const input = this.input!;
     const store = this.runtime.profileStore;
     const tool = store.getTool(input.toolProfileId);
+    if (
+      bootstrap &&
+      (!options.sideCameraId || options.sideCameraId === input.cameraId)
+    )
+      throw new RobotArmError(
+        'INVALID_MAPPING',
+        'Select two distinct cameras for reference positioning.',
+        409,
+      );
     const teaching = bootstrap ? undefined : store.installationTeaching(input);
     const saved = source();
     if (
@@ -3599,6 +3750,8 @@ export class CalibrationWorkflow {
     let markerWaitMs = 0;
     let referenceFailure: { code: string; message: string } | undefined;
     let referenceQuality: ReferenceQuality | undefined;
+    let probePublished = false;
+    let bootstrapLiftedMm = 0;
     const timeReference = (event: string, ms: number) => {
       const entry = referenceTiming.get(event) ?? { count: 0, ms: 0 };
       entry.count += 1;
@@ -3735,207 +3888,130 @@ export class CalibrationWorkflow {
           });
         let searchStart = start;
         if (bootstrap) {
-          /*
-           * The first command after the phone page settles can be swallowed by
-           * the controller; the stalled-approach protection then stops and
-           * retries it. Absorb that once with a throwaway vertical round trip at
-           * travel height, before an observation is spent on that pose.
-           */
-          const wakeMotion = {
-            actionSpeed: { kind: 'ratio' as const, value: 0.2 },
-            actionAcceleration: { kind: 'ratio' as const, value: 0.2 },
-          };
-          const wakeOptions = {
-            speed: wakeMotion.actionSpeed,
-            acceleration: wakeMotion.actionAcceleration,
-          };
-          const warmUp = async (from: CartesianPose) => {
-            const up = {
-              ...from,
-              positionMm: {
-                ...from.positionMm,
-                z: from.positionMm.z + BOOTSTRAP_WAKE_MM,
-              },
-            };
-            assertMarkers();
-            await host.preflight([up], wakeOptions);
-            await move(up, {
-              ...wakeOptions,
-              referenceTravel: {
-                attemptId: s.id,
-                direction: 'approach',
-                leg: 'lift',
-              },
-            });
-            await move(from, {
-              ...wakeOptions,
-              referenceTravel: {
-                attemptId: s.id,
-                direction: 'approach',
-                leg: 'lift',
-              },
-            });
-          };
-          /*
-           * A session's first command can be acknowledged without the arm
-           * moving; the adapter then drops both command channels and reconnects
-           * within a couple of seconds. Retry across that reconnect instead of
-           * continuing on a dead channel, where the next command fails as
-           * "belongs to an isolated channel" only after a timeout.
-           */
-          let warmed = false;
-          let wakeFailure: unknown;
-          for (const [attempt, pauseMs] of [
-            0,
-            ...WARM_UP_RETRY_DELAYS_MS,
-          ].entries()) {
-            if (pauseMs) await delay(pauseMs, undefined, { signal });
-            try {
-              // Re-read the pose: a failed attempt may have left the arm
-              // slightly off, and a repeated target would be deduplicated.
-              if (attempt > 0)
-                searchStart = await this.runtime.assertCalibrationMotionReady(
-                  input.toolProfileId,
-                );
-              await warmUp(searchStart);
-              warmed = true;
-              break;
-            } catch (error) {
-              wakeFailure = error;
-              log(
-                `Reference warm-up attempt ${attempt + 1} failed:`,
-                errorText(error),
-              );
-              // Only a lost or stalled channel is worth retrying.
-              if (!(error instanceof RobotArmError)) throw error;
-              if (
-                ![
-                  'CALIBRATION_MOTION_NOT_STARTED',
-                  'MOTION_INTERRUPTED',
-                  'QUERY_INTERRUPTED',
-                  'DISCONNECTED',
-                ].includes(error.code)
-              )
-                throw error;
-            }
-          }
-          if (!warmed)
-            throw new RobotArmError(
-              'NOT_READY',
-              'The first motion command was acknowledged but the arm did not move, and it still does not respond. Reconnect the robot arm, confirm it is idle, then retry this screen.',
-              409,
-              { warmUp: errorText(wakeFailure).slice(0, 300) },
-            );
-          searchStart = await this.runtime.assertCalibrationMotionReady(
-            input.toolProfileId,
-          );
-          const liftMotion = {
-            actionSpeed: { kind: 'ratio' as const, value: 0.2 },
-            actionAcceleration: { kind: 'ratio' as const, value: 0.2 },
-          };
-          let liftedMm = 0;
-          let clearanceCheck: ReferenceClearanceCheck = { detail: false };
-          // The assertion is a property of this search, not of the session.
-          let asserted = assertedClearance;
-          for (;;) {
-            onPhase?.(
-              clearanceCheck.detail ? 'rechecking-height' : 'checking-height',
-            );
-            const tipZMm = contactPoint(searchStart, tool.offsetMm).z;
-            const view = await inspect(false, false, {
-              ...clearanceCheck,
+          const observeClearance = async (
+            pose: CartesianPose,
+            reportDetail = false,
+          ) => {
+            const tipZMm = contactPoint(pose, tool.offsetMm).z;
+            const full = await inspect(false, false, { detail: false, tipZMm });
+            if (full.travelClearance && full.travelClearance !== 'unknown')
+              return full;
+            if (reportDetail) onPhase?.('rechecking-height');
+            const detail = await inspect(false, false, {
+              detail: true,
+              sideTip: full.sideTip,
               tipZMm,
             });
-            const travelClearance = view.travelClearance ?? 'unknown';
-            debug(
-              `Reference travel clearance ${JSON.stringify({
-                attemptId: s.id,
-                capturedAt: view.timing?.capturedAt,
-                tipZMm,
-                liftedMm,
-                detail: clearanceCheck.detail,
-                travelClearance,
-                asserted,
-              })}`,
-            );
-            if (travelClearance === 'clear') break;
-            /*
-             * The operator can assert what the eye-level model cannot resolve:
-             * a tip above every screen but too close to the glass for a
-             * confident answer. The assertion replaces an uncertain reading,
-             * never a positive "too-low" one.
-             */
-            if (travelClearance === 'unknown' && asserted) {
+            // Both observations were captured at the same stopped pose. A
+            // side-focused detail pass may omit an otherwise visible top tip.
+            return {
+              ...detail,
+              overheadTip: detail.overheadTip ?? full.overheadTip,
+              sideTip: detail.sideTip ?? full.sideTip,
+            };
+          };
+
+          const prepareClearance = async (allowAssertion: boolean) => {
+            const liftOptions = {
+              speed: motion.actionSpeed,
+              acceleration: motion.actionAcceleration,
+            };
+            for (;;) {
+              onPhase?.('checking-height');
+              const view = await observeClearance(searchStart, true);
+              const travelClearance = view.travelClearance ?? 'unknown';
               debug(
-                `Reference travel clearance asserted by the operator ${JSON.stringify(
-                  {
-                    attemptId: s.id,
-                    capturedAt: view.timing?.capturedAt,
-                    tipZMm,
-                    liftedMm,
-                  },
-                )}`,
+                `Reference travel clearance ${JSON.stringify({
+                  attemptId: s.id,
+                  capturedAt: view.timing?.capturedAt,
+                  tipZMm: contactPoint(searchStart, tool.offsetMm).z,
+                  liftedMm: bootstrapLiftedMm,
+                  travelClearance,
+                })}`,
               );
-              asserted = false;
-              break;
-            }
-            const uncertain = travelClearance !== 'too-low';
-            if (uncertain && !clearanceCheck.detail) {
-              clearanceCheck = { detail: true, sideTip: view.sideTip };
-              continue;
-            }
-            const liftLimit = uncertain
-              ? UNCERTAIN_LIFT_MAX_MM
-              : BOOTSTRAP_MAX_LIFT_MM;
-            if (liftedMm >= liftLimit)
-              throw new RobotArmError(
-                'VISION_UNAVAILABLE',
-                uncertain
-                  ? `The cameras could not confirm travel clearance after lifting ${liftedMm} mm. Move the stylus above the screen and retry.`
-                  : 'The eye-level model could not confirm the tip above the screens. Move the tip above the screens and retry.',
-                409,
-                {
-                  travelClearance: uncertain ? 'unknown' : 'too-low',
-                  liftedMm,
+              const uncertain = travelClearance === 'unknown';
+              if (travelClearance === 'clear' || (uncertain && allowAssertion))
+                return view;
+
+              const liftLimit = uncertain
+                ? UNCERTAIN_LIFT_MAX_MM
+                : BOOTSTRAP_MAX_LIFT_MM;
+              if (
+                !view.overheadTip ||
+                !view.sideTip ||
+                bootstrapLiftedMm >= liftLimit
+              )
+                throw new RobotArmError(
+                  'VISION_UNAVAILABLE',
+                  uncertain
+                    ? 'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.'
+                    : 'The eye-level model could not confirm the tip above the screens. Move the tip above the screens and retry.',
+                  409,
+                  { travelClearance, liftedMm: bootstrapLiftedMm },
+                );
+              const lifted = {
+                ...searchStart,
+                positionMm: {
+                  ...searchStart.positionMm,
+                  z: searchStart.positionMm.z + BOOTSTRAP_LIFT_STEP_MM,
                 },
-              );
-            const lifted = {
-              ...searchStart,
-              positionMm: {
-                ...searchStart.positionMm,
-                z: searchStart.positionMm.z + BOOTSTRAP_LIFT_STEP_MM,
-              },
-            };
-            if (workspace && !within(lifted.positionMm, workspace))
-              throw new RobotArmError(
-                'NOT_READY',
-                'The visible start leaves no room to lift clear of the screens.',
-                409,
-              );
-            const options = {
-              speed: liftMotion.actionSpeed,
-              acceleration: liftMotion.actionAcceleration,
-            };
-            assertMarkers();
-            await host.preflight([lifted], options);
-            onPhase?.('lifting');
-            const actual = await move(lifted, {
-              ...options,
-              referenceTravel: {
-                attemptId: s.id,
-                direction: 'approach',
-                leg: 'lift',
-              },
+              };
+              if (workspace && !within(lifted.positionMm, workspace))
+                throw new RobotArmError(
+                  'NOT_READY',
+                  'The visible start leaves no room to lift clear of the screens.',
+                  409,
+                );
+              await host.preflight([lifted], liftOptions);
+              onPhase?.('lifting');
+              const actual = await move(lifted, {
+                ...liftOptions,
+                referenceTravel: {
+                  attemptId: s.id,
+                  direction: 'approach',
+                  leg: 'lift',
+                },
+              });
+              if (!actual)
+                throw new RobotArmError(
+                  'NOT_READY',
+                  'The robot did not settle after lifting from the visible start.',
+                  409,
+                );
+              searchStart = actual;
+              bootstrapLiftedMm += BOOTSTRAP_LIFT_STEP_MM;
+            }
+          };
+
+          if (probePublished) {
+            await prepareClearance(assertedClearance);
+          } else {
+            await this.runtime.withProbeWindow(async () => {
+              // Establish clearance before any XY sampling. Recovery lifts
+              // vertically from the measured pose and never lowers blind.
+              let initial: ReferenceInspection | undefined =
+                await prepareClearance(false);
+              const probeStart = searchStart;
+              onPhase?.('probing-camera-sides');
+              await this.probeCameraEnvelope({
+                host,
+                inspect: async () => {
+                  if (!initial) return observeClearance(probeStart);
+                  const view = initial;
+                  initial = undefined;
+                  view.check();
+                  return view;
+                },
+                move,
+                tool,
+                motion,
+                signal: observationSignal,
+                check,
+                sideCameraId: options.sideCameraId,
+              });
+              probePublished = true;
             });
-            if (!actual)
-              throw new RobotArmError(
-                'NOT_READY',
-                'The robot did not settle after lifting from the visible start.',
-                409,
-              );
-            searchStart = actual;
-            liftedMm += BOOTSTRAP_LIFT_STEP_MM;
-            clearanceCheck = { detail: false };
+            searchStart = await host.read();
           }
         }
         let expected = target;

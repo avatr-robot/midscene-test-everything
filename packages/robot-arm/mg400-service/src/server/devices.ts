@@ -426,6 +426,16 @@ export class PlaygroundDevices {
         deviceId: id,
         sharedTool: true,
         markerCodes: this.markerCodes(id),
+        probeScreenCorrections: () =>
+          this.screens().flatMap((screen) =>
+            screen.id !== id &&
+            screen.cameraId === entry.cameraId &&
+            screen.correction &&
+            this.entries.get(screen.id)?.camera.getPerspectiveValidity()
+              ?.state !== 'invalid'
+              ? [{ screenId: screen.id, correction: screen.correction }]
+              : [],
+          ),
         onImagingPattern: async (request) => {
           await this.setCameraImagingPattern(entry.cameraId, request, [id]);
         },

@@ -21,6 +21,7 @@ import {
 import { sameLayout } from '../calibration/phone/session.js';
 import { pageOrderedQuad } from '../calibration/screen-position.js';
 import {
+  type AssistedCalibrationOptions,
   type CalibrationReferenceSource,
   CalibrationWorkflow,
   type ReferenceClearanceCheck,
@@ -81,6 +82,7 @@ export interface CalibrationHostOptions {
   basePath?: string;
   phoneLinks?: () => { name: string; url: string }[];
   onImagingPattern?: (request?: string) => Promise<void>;
+  probeScreenCorrections?: AssistedCalibrationOptions['probeScreenCorrections'];
 }
 
 export interface ReferenceObservation {
@@ -98,8 +100,14 @@ export interface ReferenceObservation {
   signal: AbortSignal;
 }
 
+export type HostReferenceOptions = Omit<
+  ReferencePositioningOptions,
+  'sideCameraId'
+>;
+
 const REFERENCE_FRAME_MAX_AGE_MS = 1_000;
 const REFERENCE_FRAME_MAX_SKEW_MS = 300;
+const REFERENCE_INITIAL_MARKER_WAIT_MS = 3_000;
 const REFERENCE_SCREEN_DRIFT_MM = 2;
 const REFERENCE_OBSERVATION_MAX_AGE_MS = 25_000;
 
@@ -127,6 +135,7 @@ export class CalibrationHost {
       phoneLinks: options.phoneLinks,
       markerCodes: options.markerCodes,
       onImagingPattern: options.onImagingPattern,
+      probeScreenCorrections: options.probeScreenCorrections,
       onPhoneObservation: (update) => this.observePhone(update),
       referencePosition: () => {
         const saved = this.currentScreenCalibration();
@@ -185,7 +194,7 @@ export class CalibrationHost {
     ) => Promise<Omit<ReferenceInspection, 'check'>>,
     signal: AbortSignal,
     batchSource?: () => CalibrationReferenceSource | undefined,
-    options: ReferencePositioningOptions = {},
+    options: HostReferenceOptions = {},
   ) {
     const source =
       batchSource ??
@@ -230,6 +239,7 @@ export class CalibrationHost {
       observation: ReferenceObservation,
     ) => Promise<Omit<ReferenceInspection, 'check'>>,
     signal: AbortSignal,
+    options: HostReferenceOptions = {},
   ) {
     const overheadCamera = this.options.camera;
     const source = () => {
@@ -256,7 +266,7 @@ export class CalibrationHost {
       signal,
       source,
       false,
-      { bootstrap: true },
+      { ...options, bootstrap: true },
     );
   }
   private runReferencePositioning(
@@ -268,7 +278,7 @@ export class CalibrationHost {
     signal: AbortSignal,
     source: () => CalibrationReferenceSource | undefined,
     batch: boolean,
-    options: ReferencePositioningOptions,
+    options: HostReferenceOptions,
   ) {
     const overheadCamera = this.options.camera;
     if (sideCamera.camera.id === overheadCamera.camera.id)
@@ -292,6 +302,7 @@ export class CalibrationHost {
           );
       }
     };
+    let needsInitialMarkerFrame = options.bootstrap === true;
     return this.service.locateReference(
       id,
       source,
@@ -305,33 +316,36 @@ export class CalibrationHost {
       ) => {
         const tipOnly = overheadOnly ?? false;
         const captureStarted = performance.now();
-        const startedAt = Date.now();
-        const [overhead, side] = await Promise.all([
-          overheadCamera.stream.getFrame({ fresh: true, timeoutMs: 3_000 }),
-          tipOnly
-            ? Promise.resolve(undefined)
-            : sideCamera.stream.getFrame({ fresh: true, timeoutMs: 3_000 }),
-        ]);
-        observationSignal.throwIfAborted();
-        const stale = side
-          ? Math.min(overhead.capturedAt, side.capturedAt) < startedAt
-          : overhead.capturedAt < startedAt;
-        if (
-          stale ||
-          (side &&
-            Math.abs(overhead.capturedAt - side.capturedAt) >
-              REFERENCE_FRAME_MAX_SKEW_MS)
-        ) {
-          if (landingCheck) checkCameras();
-          throw new RobotArmError(
-            'VISION_UNAVAILABLE',
-            'The two cameras did not produce matching fresh frames.',
-            409,
-            landingCheck
-              ? { referenceLandingFrame: 'unsynchronized' }
-              : undefined,
-          );
-        }
+        const capture = async () => {
+          const startedAt = Date.now();
+          const [overhead, side] = await Promise.all([
+            overheadCamera.stream.getFrame({ fresh: true, timeoutMs: 3_000 }),
+            tipOnly
+              ? Promise.resolve(undefined)
+              : sideCamera.stream.getFrame({ fresh: true, timeoutMs: 3_000 }),
+          ]);
+          observationSignal.throwIfAborted();
+          const stale = side
+            ? Math.min(overhead.capturedAt, side.capturedAt) < startedAt
+            : overhead.capturedAt < startedAt;
+          if (
+            stale ||
+            (side &&
+              Math.abs(overhead.capturedAt - side.capturedAt) >
+                REFERENCE_FRAME_MAX_SKEW_MS)
+          ) {
+            if (landingCheck) checkCameras();
+            throw new RobotArmError(
+              'VISION_UNAVAILABLE',
+              'The two cameras did not produce matching fresh frames.',
+              409,
+              landingCheck
+                ? { referenceLandingFrame: 'unsynchronized' }
+                : undefined,
+            );
+          }
+          return { overhead, side, startedAt };
+        };
         const correction = overheadCamera.getCorrection();
         const saved = source();
         if (!correction || !saved)
@@ -340,17 +354,34 @@ export class CalibrationHost {
             'Check camera mapping before starting calibration',
             409,
           );
-        const markerReading = await overheadCamera
-          .detectMarkersInSource(mapping.vision, mapping.layout, overhead.jpeg)
-          .catch((error: unknown) => {
-            if (
-              landingCheck &&
-              error instanceof RobotVisionError &&
-              error.code === 'NO_SCREEN_DETECTED'
-            )
-              return undefined;
-            throw error;
-          });
+        const deadline = Date.now() + REFERENCE_INITIAL_MARKER_WAIT_MS;
+        let frames = await capture();
+        const readMarkers = async () => {
+          for (;;) {
+            try {
+              return await overheadCamera.detectMarkersInSource(
+                mapping.vision,
+                mapping.layout,
+                frames.overhead.jpeg,
+              );
+            } catch (error) {
+              if (
+                !(error instanceof RobotVisionError) ||
+                error.code !== 'NO_SCREEN_DETECTED'
+              )
+                throw error;
+              if (landingCheck) return undefined;
+              if (!needsInitialMarkerFrame || Date.now() >= deadline)
+                throw error;
+              // The phone's paint acknowledgement can arrive before the
+              // camera sees the pattern. Recheck while the arm is stationary.
+              await delay(250, undefined, { signal: observationSignal });
+              frames = await capture();
+            }
+          }
+        };
+        const markerReading = await readMarkers();
+        const { overhead, side, startedAt } = frames;
         const trackOverheadTip = 'outline' in saved;
         const scaleX =
           (trackOverheadTip ? 1 : saved.widthMm) / (mapping.vision.width - 1);
@@ -373,6 +404,7 @@ export class CalibrationHost {
               );
           }
         }
+        if (markerReading) needsInitialMarkerFrame = false;
         const landingObservation: ReferenceObservation['landingCheck'] =
           landingCheck && { ...landingCheck, markers: [] };
         if (landingObservation) {
@@ -454,7 +486,7 @@ export class CalibrationHost {
       },
       signal,
       batch,
-      options,
+      { ...options, sideCameraId: sideCamera.camera.id },
     );
   }
   private reference?: {

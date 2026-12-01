@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { supportsFlangeContact } from '@midscene/robotics-shared/setup-contracts';
 import type { MotionTarget } from './application/context.js';
 import {
+  assertBoundaries,
   assertCameraBoundary,
   cameraBoundaryExcessMm,
+  hasTaughtBoundary,
   taughtCameraBoundary,
 } from './application/teaching-constraints.js';
 import type {
@@ -48,6 +50,7 @@ import {
   type CurrentOperation,
   type DeviceBinding,
   type EnableRequest,
+  type InstallationEnvelope,
   type InstallationTeachingDraft,
   type InstallationTeachingPoint,
   type MotionOptions,
@@ -286,6 +289,8 @@ export class RobotArmRuntime extends RobotKernel {
       : undefined;
     const initialTeaching =
       teachingInput && this.profileStore.installationTeaching(teachingInput);
+    let pinnedEnvelope: ReturnType<RobotArmRuntime['envelopeLimits']>;
+    let limitsLocked = false;
     const check = () => {
       if (
         teachingInput &&
@@ -295,6 +300,15 @@ export class RobotArmRuntime extends RobotKernel {
         throw new RobotArmError(
           'CALIBRATION_INVALID',
           'Installation teaching changed during collection',
+          409,
+        );
+      if (
+        limitsLocked &&
+        this.envelopeLimits(input)?.key !== pinnedEnvelope?.key
+      )
+        throw new RobotArmError(
+          'CALIBRATION_INVALID',
+          'Installation envelope changed during collection',
           409,
         );
       signal.throwIfAborted();
@@ -322,6 +336,26 @@ export class RobotArmRuntime extends RobotKernel {
         if (!isRobotArmError(error) || !payloadEvidenceGap(error)) throw error;
       }
     };
+    const assertCollectionTarget = (pose: CartesianPose) => {
+      const envelope = limitsLocked
+        ? pinnedEnvelope
+        : this.envelopeLimits(input);
+      const probing = this.probeWindows.has(operationId);
+      // The probe can publish a replacement before ordinary motion is checked.
+      if (!limitsLocked && !probing) {
+        pinnedEnvelope = envelope;
+        limitsLocked = true;
+      }
+      if (envelope) assertBoundaries(pose, envelope.boundaries, { tool });
+      else if (initialTeaching && hasTaughtBoundary(initialTeaching))
+        assertCameraBoundary(pose, initialTeaching, { tool });
+      else if (!probing)
+        throw new RobotArmError(
+          'CAMERA_ENVELOPE_REQUIRED',
+          'Measure the camera-side envelope before moving the robot.',
+          409,
+        );
+    };
     let recheckingPayload = false;
     const setPayloadRecheck = (waiting: boolean) => {
       if (recheckingPayload === waiting) return;
@@ -344,8 +378,7 @@ export class RobotArmRuntime extends RobotKernel {
             check();
             assertPose(pose);
             assertOrientation(pose, this.capabilities);
-            if (initialTeaching)
-              assertCameraBoundary(pose, initialTeaching, { tool });
+            assertCollectionTarget(pose);
             await this.adapter.preflightCartesian(
               'linear',
               pose,
@@ -373,14 +406,9 @@ export class RobotArmRuntime extends RobotKernel {
           };
           checkSubmission();
           await this.ready(tool, setPayloadRecheck);
+          check();
           assertPose(pose);
-          const teaching =
-            input.cameraId &&
-            this.profileStore.installationTeaching({
-              ...input,
-              cameraId: input.cameraId,
-            });
-          if (teaching) assertCameraBoundary(pose, teaching, { tool });
+          assertCollectionTarget(pose);
           assertOrientation(pose, this.capabilities);
           const options = captureMotion(probeOptions);
           const travel = probeOptions?.referenceTravel;
@@ -1671,6 +1699,75 @@ export class RobotArmRuntime extends RobotKernel {
   current() {
     return this.operation ? { ...this.operation } : null;
   }
+  /**
+   * Automatic screen motion needs a camera-side limit. Without an envelope (or
+   * a legacy taught plane) the robot must not move at all.
+   */
+  private assertMotionLimit(binding: {
+    robotProfileId: string;
+    toolProfileId: string;
+  }) {
+    if (this.envelopeLimits(binding)) return;
+    const teaching = this.profileStore.installationTeachingForScreen(
+      binding.robotProfileId,
+      binding.toolProfileId,
+    );
+    if (teaching && hasTaughtBoundary(teaching)) return;
+    throw new RobotArmError(
+      'CAMERA_ENVELOPE_REQUIRED',
+      'Measure the camera-side envelope before moving the robot.',
+      409,
+    );
+  }
+  /** The fresh camera-side limits for this installation, if any exist. */
+  private envelopeLimits(input: {
+    robotProfileId: string;
+    toolProfileId: string;
+    cameraId?: string;
+  }) {
+    const envelopes = input.cameraId
+      ? [
+          this.profileStore.installationEnvelope({
+            robotProfileId: input.robotProfileId,
+            toolProfileId: input.toolProfileId,
+            cameraId: input.cameraId,
+          }),
+        ].filter((entry): entry is InstallationEnvelope => Boolean(entry))
+      : this.profileStore.installationEnvelopes(
+          input.robotProfileId,
+          input.toolProfileId,
+        );
+    if (!envelopes.length) return;
+    return {
+      key: JSON.stringify(
+        envelopes.map(({ id, fingerprint }) => [id, fingerprint]),
+      ),
+      boundaries: envelopes.flatMap((entry) => entry.boundaries),
+    };
+  }
+  private readonly probeWindows = new Map<string, number>();
+  /**
+   * Run the camera-side probe while the limit is still being measured. The
+   * window is scoped to the active calibration operation and closes on any
+   * exit; every other move needs an envelope or a legacy taught boundary.
+   */
+  async withProbeWindow<T>(run: () => Promise<T>): Promise<T> {
+    if (!this.leased || this.operation?.kind !== 'calibration')
+      throw new RobotArmError(
+        'NO_ACTIVE_OPERATION',
+        'Measure the camera-side envelope from an active calibration operation.',
+        409,
+      );
+    const id = this.operation.requestId;
+    this.probeWindows.set(id, (this.probeWindows.get(id) ?? 0) + 1);
+    try {
+      return await run();
+    } finally {
+      const remaining = this.probeWindows.get(id)! - 1;
+      if (remaining) this.probeWindows.set(id, remaining);
+      else this.probeWindows.delete(id);
+    }
+  }
   /** A startup error does not prove that no connection was established. */
   get hasEstablishedConnection(): boolean {
     return this.connectionEstablished;
@@ -1941,9 +2038,14 @@ export class RobotArmRuntime extends RobotKernel {
   configure<T>(work: () => Promise<T>): Promise<T> {
     return this.exclusive(work, true);
   }
-  private target(p: CartesianPose, _ctx: Context): void {
-    if (_ctx.installationTeaching)
-      assertCameraBoundary(p, _ctx.installationTeaching, _ctx);
+  private target(p: CartesianPose, ctx: Context): void {
+    const envelope = this.envelopeLimits({
+      robotProfileId: ctx.robot.id,
+      toolProfileId: ctx.tool.id,
+    });
+    if (envelope) assertBoundaries(p, envelope.boundaries, ctx);
+    else if (ctx.installationTeaching)
+      assertCameraBoundary(p, ctx.installationTeaching, ctx);
     assertOrientation(p, this.adapter.capabilities);
     if (this.adapter.capabilities.workspace)
       assertTarget(p, this.adapter.capabilities.workspace);
@@ -2713,6 +2815,7 @@ export class RobotArmRuntime extends RobotKernel {
     try {
       await this.screenActionGuard?.(request);
       const resolved = this.resolveScreenMotion(request, deviceVision);
+      this.assertMotionLimit(request);
       ctx = resolved.ctx;
       c = resolved.calibration;
       await this.ready();
@@ -3819,19 +3922,9 @@ export class RobotArmRuntime extends RobotKernel {
   private installationTeachingSavePoses(
     poses: InstallationTeachingDraft['poses'],
   ) {
-    if (!this.connectionIdentity.startsWith('mock://') || !poses.reference)
-      return poses;
-    return {
-      reference: poses.reference,
-      cameraBoundary: this.simulatedInstallationTeachingPose(
-        poses.reference,
-        'cameraBoundary',
-      ),
-      cameraBoundaryEnd: this.simulatedInstallationTeachingPose(
-        poses.reference,
-        'cameraBoundaryEnd',
-      ),
-    };
+    // The camera side is measured, not recorded: the saved poses are only the
+    // installation start.
+    return poses;
   }
   private teachingCaptureBusy = false;
   async captureInstallationPoint(
@@ -3841,12 +3934,12 @@ export class RobotArmRuntime extends RobotKernel {
       cameraId: string;
       screenProfileId: string;
     },
-    point: import('./contracts.js').InstallationTeachingPoint,
+    point: 'reference',
   ) {
-    if (!['reference', 'cameraBoundary', 'cameraBoundaryEnd'].includes(point))
+    if (point !== 'reference')
       throw new RobotArmError(
         'INVALID_ARGUMENT',
-        'Unknown installation position',
+        'The camera-side boundary is measured by the probe, not recorded by hand.',
       );
     if (this.teachingCaptureBusy)
       throw new RobotArmError(
@@ -3908,23 +4001,8 @@ export class RobotArmRuntime extends RobotKernel {
       const draft: import('./contracts.js').InstallationTeachingDraft = previous
         ? structuredClone(previous)
         : { ...input, id: randomUUID(), context, poses: {} };
-      if (point === 'reference') draft.poses = {};
-      else if (!draft.poses.reference)
-        throw new RobotArmError(
-          'NOT_READY',
-          'Record the reference position first',
-          409,
-        );
-      if (point === 'cameraBoundaryEnd' && !draft.poses.cameraBoundary)
-        throw new RobotArmError(
-          'NOT_READY',
-          'Record boundary point A first',
-          409,
-        );
-      if (point === 'cameraBoundary') {
-        const { cameraBoundaryEnd: _previousEnd, ...poses } = draft.poses;
-        draft.poses = poses;
-      }
+      // A new reference invalidates whatever boundary poses an old draft kept.
+      draft.poses = {};
       draft.id = randomUUID();
       draft.poses[point] = structuredClone(
         this.installationTeachingCapturePose(point, measured, draft.poses),
@@ -3985,20 +4063,28 @@ export class RobotArmRuntime extends RobotKernel {
         );
       const poses = this.installationTeachingSavePoses(draft.poses);
       const { reference, cameraBoundary, cameraBoundaryEnd } = poses;
-      if (!reference || !cameraBoundary || !cameraBoundaryEnd)
+      if (!reference)
         throw new RobotArmError(
           'NOT_READY',
-          'Record the reference and both camera-side boundary points',
+          'Record the installation reference position first',
           409,
         );
       const tool = this.profileStore.getTool(binding.toolProfileId);
       this.assertAppliedPayload(tool);
-      const boundary = taughtCameraBoundary(
-        reference,
-        cameraBoundary,
-        cameraBoundaryEnd,
-        tool,
-      );
+      /*
+       * The camera side is measured by the probe. A teaching recorded from an
+       * old draft may still carry A/B poses; keep deriving its plane so the
+       * legacy profile stays constrained, but never require it.
+       */
+      const boundary =
+        cameraBoundary && cameraBoundaryEnd
+          ? taughtCameraBoundary(
+              reference,
+              cameraBoundary,
+              cameraBoundaryEnd,
+              tool,
+            )
+          : undefined;
       const teaching: import('./contracts.js').InstallationTeaching = {
         ...binding,
         id: randomUUID(),
@@ -4011,8 +4097,11 @@ export class RobotArmRuntime extends RobotKernel {
         ).geometryRevision,
         toolGeometryRevision: tool.geometryRevision,
         referencePose: reference,
-        poses: { reference, cameraBoundary, cameraBoundaryEnd },
-        cameraBoundary: boundary,
+        poses: {
+          reference,
+          ...(boundary && { cameraBoundary, cameraBoundaryEnd }),
+        },
+        ...(boundary && { cameraBoundary: boundary }),
         corridorConfirmed: true,
       };
       await this.profileStore.saveInstallationTeaching(teaching);
@@ -4041,6 +4130,7 @@ export class RobotArmRuntime extends RobotKernel {
     } = {},
   ): Promise<{ pose: CartesianPose; visibility: SharedParkingEvidence }> {
     const { operatorConfirmed, debug, contextVersion, recheck } = options;
+    this.assertMotionLimit(binding);
     const mode = recheck ? 'history-recheck' : debug ? 'debug' : 'automatic';
     const profile = this.profileStore.getCalibration(calibrationId);
     const screens = options.clearanceProfileIds?.map((id) => {

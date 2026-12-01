@@ -48,6 +48,42 @@ async function setup(
     revision: 0,
     vision: originalBinding.vision!,
   });
+  /*
+   * Motion needs a camera-side limit. These tests exercise the workflow, not
+   * the probe, so give the fixture a deliberately wide envelope: every pose
+   * they command stays well inside it.
+   */
+  await f.store.saveInstallationEnvelope({
+    id: 'test-envelope',
+    derivedAt: new Date().toISOString(),
+    robotProfileId: f.robot.id,
+    toolProfileId: f.tool.id,
+    cameraId: 'cam',
+    robotGeometryRevision: f.robot.geometryRevision,
+    toolGeometryRevision: f.tool.geometryRevision,
+    boundaries: [
+      {
+        point: { x: 0, y: -1000 },
+        normal: { x: 0, y: -1 },
+        source: 'derived-probe',
+      },
+      {
+        point: { x: 0, y: 1000 },
+        normal: { x: 0, y: 1 },
+        source: 'derived-probe',
+      },
+    ],
+    cameras: [
+      {
+        cameraId: 'cam',
+        role: 'overhead',
+        towardCamera: { x: 0, y: -1 },
+        foreshortening: 0.9,
+      },
+    ],
+    fidelity: 'probe',
+    fingerprint: 'test-envelope',
+  });
   const jpg = Buffer.from([
     255, 216, 255, 192, 0, 17, 8, 1, 244, 3, 232, 3, 1, 17, 0, 2, 17, 0, 3, 17,
     0,
@@ -1235,19 +1271,16 @@ describe('phone-assisted calibration coordinator', () => {
           cameraId: 'cam',
           screenProfileId: 'taught-screen',
         };
-        await f.runtime.captureInstallationPoint(binding, 'reference');
-        f.adapter.setPoseForTesting(pose(100, 20, 100));
-        await f.runtime.captureInstallationPoint(binding, 'cameraBoundary');
-        f.adapter.setPoseForTesting(pose(140, 20, 100));
         const draft = await f.runtime.captureInstallationPoint(
           binding,
-          'cameraBoundaryEnd',
+          'reference',
         );
         const teaching = await f.runtime.teachInstallation({
           binding,
           draftId: draft.id,
           corridorConfirmed: true,
         });
+        expect(teaching.poses.cameraBoundary).toBeUndefined();
         const session = await f.service.create();
         expect(session.teachingId).toBe(teaching.id);
         if (screenId === 'taught-screen') {
@@ -1272,7 +1305,7 @@ describe('phone-assisted calibration coordinator', () => {
             stage: 'ready',
             referencePosition: start,
             teachingId: teaching.id,
-            cameraBoundaryPosition: teaching.poses.cameraBoundary,
+            cameraBoundaryPosition: undefined,
           });
           expect(f.store.installationTeaching(binding)).toEqual(teaching);
         }
@@ -1743,45 +1776,19 @@ it.each([1.875, 3.5])(
   20000,
 );
 
-it('records measured installation reference and camera boundary, requires corridor confirmation and reuses teaching', async () => {
+it('records the installation start, requires corridor confirmation and reuses the teaching', async () => {
   const f = await setup();
   try {
     await f.recordReference();
     const reference = f.service.status()!.referencePosition!;
-    await f.service.command(f.state.id, 'position-boundary', true);
-    await rstest.waitFor(async () =>
-      expect((await f.adapter.getState()).dragMode).toBe(true),
-    );
-    f.adapter.setPoseForTesting(
-      pose(
-        reference.positionMm.x,
-        reference.positionMm.y + 50,
-        reference.positionMm.z,
-      ),
-    );
-    await f.service.command(f.state.id, 'record-boundary', true);
-    await f.service.command(f.state.id, 'position-boundary', true);
-    await rstest.waitFor(async () =>
-      expect((await f.adapter.getState()).dragMode).toBe(true),
-    );
-    f.adapter.setPoseForTesting(
-      pose(
-        reference.positionMm.x + 40,
-        reference.positionMm.y + 50,
-        reference.positionMm.z,
-      ),
-    );
-    await f.service.command(f.state.id, 'record-boundary', true);
     await expect(
       f.service.command(f.state.id, 'save-teaching', false),
     ).rejects.toMatchObject({ code: 'CONFIRMATION_REQUIRED' });
     expect(f.store.list().installationTeachings).toBeUndefined();
     const saved = await f.service.command(f.state.id, 'save-teaching', true);
     expect(saved.teachingId).toBeDefined();
-    expect(f.service.setup().teaching?.cameraBoundary.normal).toEqual({
-      x: 0,
-      y: 1,
-    });
+    // The camera side comes from the probe envelope, not from a taught plane.
+    expect(f.service.setup().teaching?.cameraBoundary).toBeUndefined();
     const recreated = await f.service.create();
     expect(recreated.referencePosition).toEqual(reference);
     expect(recreated.teachingId).toBe(saved.teachingId);
@@ -1851,21 +1858,11 @@ it.each([
 
       f.adapter.setPoseForTesting(pose(100, -50, 80));
       await f.recordReference();
-      await f.service.command(f.state.id, 'position-boundary', true);
-      await rstest.waitFor(async () =>
-        expect((await f.adapter.getState()).dragMode).toBe(true),
-      );
-      f.adapter.setPoseForTesting(pose(100, 50, 80));
-      await f.service.command(f.state.id, 'record-boundary', true);
-      await f.service.command(f.state.id, 'position-boundary', true);
-      await rstest.waitFor(async () =>
-        expect((await f.adapter.getState()).dragMode).toBe(true),
-      );
-      f.adapter.setPoseForTesting(pose(140, 50, 80));
-      await f.service.command(f.state.id, 'record-boundary', true);
       await f.service.command(f.state.id, 'save-teaching', true);
+      // The camera side is the envelope's wide test limit now, so the arm
+      // starts from a clean approach pose rather than just past a taught plane.
       f.adapter.setPoseForTesting(
-        mode === 'slide' ? pose(100, 40, 95) : pose(100, 50.000008, 75),
+        mode === 'slide' ? pose(100, 40, 95) : pose(100, 50, 80),
       );
       const move = rstest.spyOn(f.adapter, 'moveLinear');
       let approachMoveCount: number | undefined;
@@ -1941,13 +1938,10 @@ it.each([
         'contact',
         'avoiding-camera',
       ]);
-      expect(approachMoveCount).toBe(mode === 'slide' ? 1 : 2);
+      // With a wide envelope the approach is one direct move to the reference.
+      expect(approachMoveCount).toBe(1);
       const approachMoves = move.mock.calls.slice(0, approachMoveCount);
-      expect(approachMoves.map(([p]) => p)).toEqual(
-        mode === 'slide'
-          ? [pose(100, -50, 80)]
-          : [pose(100, 50, 80), pose(100, -50, 80)],
-      );
+      expect(approachMoves.map(([p]) => p)).toEqual([pose(100, -50, 80)]);
       for (const [, options] of approachMoves) {
         expect(options).toMatchObject({
           speed: f.screen.actionSpeed,
@@ -2182,36 +2176,6 @@ it('calibrates a vertical MG400 stylus in flange coordinates through automatic a
       f.service.command(f.state.id, 'start-automatic', true),
     ).rejects.toMatchObject({ code: 'INSTALLATION_TEACHING_REQUIRED' });
     expect(adapter.movements).toHaveLength(0);
-    await f.service.command(f.state.id, 'position-boundary', true);
-    await rstest.waitFor(async () =>
-      expect((await f.adapter.getState()).dragMode).toBe(true),
-    );
-    f.adapter.setPoseForTesting(pose(100, 50, 60));
-    await f.service.command(f.state.id, 'record-boundary', true);
-    await f.service.command(f.state.id, 'position-boundary', true);
-    await rstest.waitFor(async () =>
-      expect((await f.adapter.getState()).dragMode).toBe(true),
-    );
-    f.adapter.setPoseForTesting(pose(140, 50, 60));
-    await f.service.command(f.state.id, 'record-boundary', true);
-    await f.service.command(f.state.id, 'save-teaching', true);
-    // The previous saved boundary cannot authorize an unconfirmed replacement.
-    await f.service.command(f.state.id, 'position-boundary', true);
-    await rstest.waitFor(async () =>
-      expect((await f.adapter.getState()).dragMode).toBe(true),
-    );
-    f.adapter.setPoseForTesting(pose(100, 50, 60));
-    await f.service.command(f.state.id, 'record-boundary', true);
-    await expect(
-      f.service.command(f.state.id, 'start-automatic', true),
-    ).rejects.toMatchObject({ code: 'INSTALLATION_TEACHING_REQUIRED' });
-    expect(adapter.movements).toHaveLength(0);
-    await f.service.command(f.state.id, 'position-boundary', true);
-    await rstest.waitFor(async () =>
-      expect((await f.adapter.getState()).dragMode).toBe(true),
-    );
-    f.adapter.setPoseForTesting(pose(140, 50, 60));
-    await f.service.command(f.state.id, 'record-boundary', true);
     await f.service.command(f.state.id, 'save-teaching', true);
     await f.service.command(f.state.id, 'start-automatic', true);
     await rstest.waitFor(

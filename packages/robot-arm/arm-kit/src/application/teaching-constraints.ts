@@ -1,7 +1,9 @@
 import {
+  type CameraKeepOut,
   type CartesianPose,
   type InstallationTeaching,
   RobotArmError,
+  type ScreenPoint,
   type ToolProfile,
   type Vector3,
 } from '../contracts.js';
@@ -15,7 +17,7 @@ export function taughtCameraBoundary(
   start: CartesianPose,
   end: CartesianPose,
   tool: Pick<ToolProfile, 'offsetMm' | 'contactDirection'>,
-): InstallationTeaching['cameraBoundary'] {
+): { point: ScreenPoint; normal: ScreenPoint } {
   const r = contactPoint(reference, tool.offsetMm);
   const a = contactPoint(start, tool.offsetMm);
   const b = contactPoint(end, tool.offsetMm);
@@ -59,13 +61,11 @@ export function taughtCameraBoundary(
   };
 }
 
-export function cameraBoundaryExcessMm(
+/** How far the tip is past the strictest keep-out, in millimetres. */
+export function boundaryExcessMm(
   tip: Vector3,
-  teaching: InstallationTeaching,
+  boundaries: readonly CameraKeepOut[],
 ) {
-  const boundaries = teaching.cameraKeepOuts?.length
-    ? teaching.cameraKeepOuts
-    : [teaching.cameraBoundary];
   return Math.max(
     ...boundaries.map(
       ({ point, normal }) =>
@@ -73,14 +73,62 @@ export function cameraBoundaryExcessMm(
     ),
   );
 }
-/** The reference side of the taught vertical plane is allowed. */
-export function assertCameraBoundary(
-  pose: CartesianPose,
+
+export function cameraBoundaryExcessMm(
+  tip: Vector3,
   teaching: InstallationTeaching,
+) {
+  return boundaryExcessMm(tip, teachingBoundaries(teaching));
+}
+
+/** The half-plane the tip is past, if any; the worst one wins. */
+export function dominantBoundary(
+  tip: Vector3,
+  boundaries: readonly CameraKeepOut[],
+): CameraKeepOut | undefined {
+  let worst: CameraKeepOut | undefined;
+  let worstExcess = Number.NEGATIVE_INFINITY;
+  for (const boundary of boundaries) {
+    const excess =
+      (tip.x - boundary.point.x) * boundary.normal.x +
+      (tip.y - boundary.point.y) * boundary.normal.y;
+    if (excess > worstExcess) {
+      worst = boundary;
+      worstExcess = excess;
+    }
+  }
+  return worst;
+}
+
+/** Whether this teaching still carries a hand-taught camera-side plane. */
+export function hasTaughtBoundary(teaching: InstallationTeaching): boolean {
+  return teachingBoundaries(teaching).length > 0;
+}
+
+/** The half-planes a teaching enforces; older teachings carry only one. */
+export function teachingBoundaries(
+  teaching: InstallationTeaching,
+): CameraKeepOut[] {
+  if (teaching.cameraKeepOuts?.length) return teaching.cameraKeepOuts;
+  // A teaching recorded after the probe carries no hand-taught plane: the
+  // envelope is the limit, and this returns nothing so the caller cannot
+  // mistake "no boundary" for "no limit".
+  return teaching.cameraBoundary
+    ? [{ ...teaching.cameraBoundary, source: 'taught' as const }]
+    : [];
+}
+
+/** Every half-plane has to allow the tip; the reference side is allowed. */
+export function assertBoundaries(
+  pose: CartesianPose,
+  boundaries: readonly CameraKeepOut[],
   ctx: Pick<ApplicationContext, 'tool'>,
 ) {
+  // Nothing taught here; whoever calls this owns the "is any limit required"
+  // gate, so an empty list must not look like a passing check.
+  if (!boundaries.length) return;
   const tip = contactPoint(pose, ctx.tool.offsetMm);
-  const excess = cameraBoundaryExcessMm(tip, teaching);
+  const excess = boundaryExcessMm(tip, boundaries);
   if (!Number.isFinite(excess) || excess > CAMERA_BOUNDARY_EPSILON_MM)
     throw new RobotArmError(
       'CAMERA_BOUNDARY_EXCEEDED',
@@ -91,7 +139,15 @@ export function assertCameraBoundary(
       {
         ...(Number.isFinite(excess) && { boundaryExcessMm: excess }),
         targetTipMm: tip,
-        cameraBoundary: teaching.cameraBoundary,
+        cameraBoundary: dominantBoundary(tip, boundaries),
       },
     );
+}
+/** The reference side of the taught vertical plane is allowed. */
+export function assertCameraBoundary(
+  pose: CartesianPose,
+  teaching: InstallationTeaching,
+  ctx: Pick<ApplicationContext, 'tool'>,
+) {
+  return assertBoundaries(pose, teachingBoundaries(teaching), ctx);
 }

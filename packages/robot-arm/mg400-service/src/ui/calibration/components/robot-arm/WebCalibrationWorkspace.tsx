@@ -1,4 +1,4 @@
-import { App, Button, Checkbox, Popconfirm, Space, Typography } from 'antd';
+import { App, Button, Checkbox, Popconfirm, Typography } from 'antd';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CalibrationRequestError } from '../../client';
@@ -318,32 +318,13 @@ export function WebCalibrationWorkspace({
     >
       {t('Enter Drag Mode')}
     </Button>
-  ) : stage === 'positioning-boundary' ? (
-    <Button
-      type="primary"
-      loading={busy}
-      onClick={() => command('record-boundary', true)}
-    >
-      {t(s?.cameraBoundaryPosition ? 'Record Boundary B' : 'Record Boundary A')}
-    </Button>
-  ) : stage === 'ready' && !s.teachingId && s.cameraBoundaryEndPosition ? (
+  ) : stage === 'ready' && !s.teachingId && s.referencePosition ? (
     <Button
       type="primary"
       disabled={busy || !confirmed}
       onClick={() => command('save-teaching', true)}
     >
-      {t('Save Installation Teaching')}
-    </Button>
-  ) : stage === 'ready' &&
-    s.referencePosition &&
-    !s.teachingId &&
-    s.bootstrap !== true ? (
-    <Button
-      type="primary"
-      disabled={busy || !readyToCapture}
-      onClick={() => command('position-boundary', true)}
-    >
-      {t(s.cameraBoundaryPosition ? 'Teach Boundary B' : 'Teach Boundary A')}
+      {t('Save Installation Start')}
     </Button>
   ) : stage === 'ready' ? (
     <Button
@@ -571,8 +552,8 @@ export function WebCalibrationWorkspace({
                 <Typography.Paragraph>
                   {t(
                     s.teachingId
-                      ? 'Saved installation teaching is shared by screens on this camera.'
-                      : 'Record two points on the intended camera-side boundary.',
+                      ? 'Saved installation start is shared by the screens on this camera.'
+                      : 'The camera-side boundary is measured automatically before the calibration starts.',
                   )}
                 </Typography.Paragraph>
                 {s.teachingId && (
@@ -583,38 +564,8 @@ export function WebCalibrationWorkspace({
                     {t('Reteach Installation')}
                   </Button>
                 )}
-                {s.cameraBoundaryEndPosition && !s.teachingId && (
-                  <Space direction="vertical">
-                    <Button
-                      disabled={busy || !readyToCapture}
-                      onClick={() => {
-                        setConfirmed(false);
-                        command('position-boundary', true);
-                      }}
-                    >
-                      {t('Teach Boundary A')}
-                    </Button>
-                    <Checkbox
-                      checked={confirmed}
-                      onChange={(e) => setConfirmed(e.target.checked)}
-                    >
-                      {t(
-                        'The phone is securely fixed, the stylus is vertical, and the full arm has camera clearance on the reference side of the boundary. There are no other obstacles.',
-                      )}
-                    </Checkbox>
-                  </Space>
-                )}
               </div>
             )}
-          {stage === 'positioning-boundary' && (
-            <Typography.Paragraph>
-              {t(
-                s?.cameraBoundaryPosition
-                  ? 'Move along the intended boundary at the reference height. Record point B at least 20 mm from A.'
-                  : 'At the reference height, place the tip at the first point on the intended boundary. Keep the whole arm clear of the camera and stand.',
-              )}
-            </Typography.Paragraph>
-          )}
           {stage === 'avoiding-camera' && (
             <Typography.Paragraph>
               {t('Moving to the camera-avoidance position')}

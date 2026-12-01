@@ -840,6 +840,7 @@ export interface ReferenceObservationDebug {
 
 export type CalibrationReferencePhase =
   | 'preparing'
+  | 'probing-camera-sides'
   | 'checking-height'
   | 'rechecking-height'
   | 'lifting'

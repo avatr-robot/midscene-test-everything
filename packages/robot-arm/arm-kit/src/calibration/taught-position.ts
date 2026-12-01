@@ -1,10 +1,14 @@
 import {
   CAMERA_BOUNDARY_EPSILON_MM,
+  boundaryExcessMm,
   cameraBoundaryExcessMm,
+  dominantBoundary,
+  teachingBoundaries,
 } from '../application/teaching-constraints.js';
 import type { AutomaticCaptureHost } from '../assisted-contracts.js';
 import { RobotArmError, isRobotArmError } from '../contracts.js';
 import type {
+  CameraKeepOut,
   CartesianPose,
   InstallationTeaching,
   ScreenMotionSettings,
@@ -28,15 +32,23 @@ export function sameTravelPose(a: CartesianPose, b: CartesianPose): boolean {
   );
 }
 
+export function insideTravelSpace(
+  tip: Vector3,
+  boundaries: readonly CameraKeepOut[],
+  minimumTipZMm: number,
+) {
+  return (
+    tip.z >= minimumTipZMm &&
+    boundaryExcessMm(tip, boundaries) <= CAMERA_BOUNDARY_EPSILON_MM
+  );
+}
+
 export function insideTaughtTravelSpace(
   tip: Vector3,
   teaching: InstallationTeaching,
   minimumTipZMm: number,
 ) {
-  return (
-    tip.z >= minimumTipZMm &&
-    cameraBoundaryExcessMm(tip, teaching) <= CAMERA_BOUNDARY_EPSILON_MM
-  );
+  return insideTravelSpace(tip, teachingBoundaries(teaching), minimumTipZMm);
 }
 
 export async function moveToTaughtPosition(
@@ -74,9 +86,12 @@ export async function moveToTaughtPosition(
     excess > 0 &&
     excess <= BOUNDARY_READBACK_NOISE_MM + CAMERA_BOUNDARY_EPSILON_MM
   ) {
-    const { normal } = teaching.cameraBoundary;
-    from.x -= excess * normal.x;
-    from.y -= excess * normal.y;
+    // Pull the start back to the boundary the readback actually crossed.
+    const boundary = dominantBoundary(from, teachingBoundaries(teaching));
+    if (boundary) {
+      from.x -= excess * boundary.normal.x;
+      from.y -= excess * boundary.normal.y;
+    }
   }
   const route = direct
     ? [target]

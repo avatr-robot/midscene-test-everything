@@ -13,6 +13,7 @@ import { t } from '../../i18n';
 
 const phaseLabels: Record<CalibrationReferencePhase, string> = {
   preparing: 'Preparing to locate the screen reference',
+  'probing-camera-sides': 'Measuring the camera-side envelope',
   'checking-height': 'Checking whether the stylus clears the screens',
   'rechecking-height': 'Rechecking stylus height without moving',
   lifting: 'Raising the stylus, then checking its height again',

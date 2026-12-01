@@ -664,10 +664,18 @@ export interface InstallationTeaching {
   robotGeometryRevision: number;
   toolGeometryRevision: number;
   referencePose: CartesianPose;
-  poses: Record<'reference' | 'cameraBoundary', CartesianPose> & {
+  /**
+   * The installation start, recorded by hand. The camera-side boundary is no
+   * longer taught: it comes from the probe envelope, so the boundary poses only
+   * appear on teachings recorded before that change.
+   */
+  poses: {
+    reference: CartesianPose;
+    cameraBoundary?: CartesianPose;
     cameraBoundaryEnd?: CartesianPose;
   };
-  cameraBoundary: { point: ScreenPoint; normal: ScreenPoint };
+  /** Legacy hand-taught half-plane; superseded by the probe envelope. */
+  cameraBoundary?: { point: ScreenPoint; normal: ScreenPoint };
   /** Two-sided keep-out derived from the calibrated screen group. */
   cameraKeepOuts?: CameraKeepOut[];
   corridorConfirmed: true;
@@ -678,7 +686,11 @@ export interface CameraKeepOut {
   cameraId?: string;
   point: ScreenPoint;
   normal: ScreenPoint;
-  source: 'taught' | 'derived-screen-group' | 'derived-camera-edge';
+  source:
+    | 'taught'
+    | 'derived-screen-group'
+    | 'derived-camera-edge'
+    | 'derived-probe';
 }
 export interface CameraAvoidanceEstimate {
   direction: ScreenPoint;
@@ -687,6 +699,53 @@ export interface CameraAvoidanceEstimate {
   verticalSkew: number;
   source: 'installation-teaching' | 'source-image-edge' | 'perspective-quad';
   nearImageEdge?: CameraImageEdge;
+}
+/** One camera's measured viewing side, from the probe pattern. */
+export interface InstallationCameraSide {
+  cameraId?: string;
+  role: 'overhead' | 'side';
+  /** Unit bench direction pointing from the screens towards this camera. */
+  towardCamera: ScreenPoint;
+  /** Smaller over larger image scale on the probe plane: ≈ sin(elevation). */
+  foreshortening: number;
+  residualPx?: number;
+  samples?: number;
+  /** Probe-plane bench XY to whole-frame image coordinates on a 0–1000 scale. */
+  probeHomography?: number[];
+  /** A bench point observed in this view, fixing the visible side of the plane. */
+  probeReference?: ScreenPoint;
+}
+/**
+ * The motion envelope: one forbidden half-plane per camera, derived from the
+ * screens and a probe rather than taught by hand.
+ */
+export interface InstallationEnvelope {
+  id: string;
+  derivedAt: string;
+  robotProfileId: string;
+  toolProfileId: string;
+  cameraId: string;
+  robotGeometryRevision: number;
+  toolGeometryRevision: number;
+  /** Half-planes in bench millimetres; each normal points at its camera. */
+  boundaries: CameraKeepOut[];
+  cameras: InstallationCameraSide[];
+  /**
+   * How the screen group was known when this envelope was derived: `probe`
+   * means only mapped outlines and a conservative standoff, `calibrated` means
+   * measured quads at the screen surface.
+   */
+  fidelity: 'probe' | 'calibrated';
+  /** Digest of every input this envelope was derived from. */
+  fingerprint: string;
+  /** Probe pattern that produced the camera sides, for audit. */
+  probe?: { planeZmm: number; spanMm: number; samples: number };
+  /** Vision binding fingerprint the probe ran against; a change makes it stale. */
+  visionFingerprint?: string;
+  /** Screen ids this envelope covers; a changed set makes it stale. */
+  screenIds?: string[];
+  /** Persisted mappings used to project the covered screen outlines. */
+  screenMappingFingerprints?: Record<string, string>;
 }
 export interface InstallationTeachingDraft {
   id: string;
@@ -708,6 +767,8 @@ export interface ProfileData {
   }[];
   installationTeachingDrafts?: InstallationTeachingDraft[];
   installationTeachings?: InstallationTeaching[];
+  /** Motion envelopes derived from the screens and a probe. */
+  installationEnvelopes?: InstallationEnvelope[];
   screenTargets?: {
     id: string;
     cameraId: string;

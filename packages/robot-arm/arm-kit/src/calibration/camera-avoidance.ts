@@ -1,9 +1,11 @@
+import { teachingBoundaries } from '../application/teaching-constraints.js';
 import {
   type CalibrationBatchState,
   type CalibrationProfile,
   type CameraAvoidanceEstimate,
   type CameraCorrection,
   type CameraImageEdge,
+  type CameraKeepOut,
   type CartesianPose,
   type InstallationTeaching,
   RobotArmError,
@@ -508,9 +510,43 @@ export function taughtCameraSide(
   screen: ScreenProfile,
   teaching: InstallationTeaching,
 ): CameraAvoidanceEstimate {
+  return cameraSideFromBoundaries(
+    calibration,
+    screen,
+    teachingBoundaries(teaching),
+  );
+}
+
+/**
+ * The camera side of the nearest half-plane, mapped into the screen's UV
+ * frame. The nearest one is the camera the arm can hit first; with a strip of
+ * two cameras, escaping away from it is still the shortest safe move.
+ */
+export function cameraSideFromBoundaries(
+  calibration: CalibrationProfile,
+  screen: ScreenProfile,
+  boundaries: readonly CameraKeepOut[],
+): CameraAvoidanceEstimate {
   assertScreenPhysicalSize(screen);
+  if (!boundaries.length)
+    throw new RobotArmError(
+      'INVALID_ARGUMENT',
+      'This installation has no camera-side boundary',
+    );
+  const origin = calibration.origin;
+  let nearest = boundaries[0];
+  let nearestExcess = Number.NEGATIVE_INFINITY;
+  for (const boundary of boundaries) {
+    const excess =
+      (origin.x - boundary.point.x) * boundary.normal.x +
+      (origin.y - boundary.point.y) * boundary.normal.y;
+    if (excess > nearestExcess) {
+      nearest = boundary;
+      nearestExcess = excess;
+    }
+  }
   const { xAxis: x, yAxis: y } = calibration;
-  const { normal } = teaching.cameraBoundary;
+  const { normal } = nearest;
   const determinant = x.x * y.y - x.y * y.x;
   const u = (-normal.x * y.y + normal.y * y.x) / determinant;
   const v = (-x.x * normal.y + x.y * normal.x) / determinant;

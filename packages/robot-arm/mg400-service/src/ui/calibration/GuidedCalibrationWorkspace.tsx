@@ -2357,7 +2357,7 @@ function GuidedContent({
                       onClick={() =>
                         modal.info({
                           title: t('Reference position illustration'),
-                          content: <TeachingDiagram stage="reference" />,
+                          content: <TeachingDiagram />,
                           width: 640,
                           icon: null,
                           okText: t('Close'),
@@ -2481,7 +2481,7 @@ function GuidedContent({
                       forceRender: true,
                       children:
                         step >= 2 ? (
-                          <TeachingDiagram stage="reference" />
+                          <TeachingDiagram />
                         ) : (
                           <SetupIllustration
                             step={step === 0 ? 'tool' : 'camera'}

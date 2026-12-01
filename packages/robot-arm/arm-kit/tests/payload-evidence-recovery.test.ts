@@ -123,6 +123,34 @@ async function setup() {
     contactDirection: { x: 0, y: 0, z: -1 },
     payload: savedPayload,
   });
+  // Motion needs a camera-side limit; this test only covers payload evidence.
+  await store.saveInstallationEnvelope({
+    id: 'test-envelope',
+    derivedAt: new Date().toISOString(),
+    robotProfileId: robot.id,
+    toolProfileId: tool.id,
+    cameraId: 'cam',
+    robotGeometryRevision: robot.geometryRevision,
+    toolGeometryRevision: tool.geometryRevision,
+    boundaries: [
+      {
+        cameraId: 'cam',
+        point: { x: 0, y: -1000 },
+        normal: { x: 0, y: -1 },
+        source: 'derived-probe',
+      },
+    ],
+    cameras: [
+      {
+        cameraId: 'cam',
+        role: 'overhead',
+        towardCamera: { x: 0, y: -1 },
+        foreshortening: 0.9,
+      },
+    ],
+    fidelity: 'probe',
+    fingerprint: 'test-envelope',
+  });
   const runtime = new RobotArmRuntime({
     adapter,
     profileStore: store,

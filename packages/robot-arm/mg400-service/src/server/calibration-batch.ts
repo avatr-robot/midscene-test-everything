@@ -16,6 +16,7 @@ import {
   confirmVisibilityPages,
   verifyScreenVisibility,
 } from '@midscene/arm-kit/internal/calibration/camera/visibility';
+import { refineEnvelopeWithQuads } from '@midscene/arm-kit/internal/calibration/envelope-refinement';
 import { screenPoseMm } from '@midscene/arm-kit/internal/calibration/geometry';
 import { deriveInstallationKeepOuts } from '@midscene/arm-kit/internal/calibration/installation-keep-out';
 import {
@@ -752,10 +753,8 @@ export class CalibrationBatch {
     });
   }
   /**
-   * The first screen is calibrated through the bootstrap flow, so no manual
-   * installation teaching exists yet. Derive the two camera-side half-planes
-   * from the calibrated screen group (calibrated quads plus eye-level mapped
-   * estimates) before the batch plan starts.
+   * Create the batch start from the first calibration. Installations that
+   * already ran the probe use its measured envelope for the horizontal limit.
    */
   private async ensureInstallationTeaching(
     cameraId: string,
@@ -778,37 +777,9 @@ export class CalibrationBatch {
         'Calibrate the first screen before starting a batch.',
         409,
       );
-    const quads = entries.flatMap((entry) => {
-      const robot =
-        entry.calibration &&
-        entry.screen &&
-        calibrationQuad(entry.calibration, entry.screen);
-      if (robot) return [robot];
-      const estimate = estimates.get(entry.target.id);
-      return estimate ? [estimate.quad] : [];
-    });
-    const side = await this.devices.dualCameraScreens.sideCamera(cameraId);
-    const derived = deriveInstallationKeepOuts({
-      quads,
-      axis: {
-        x: calibrated.calibration.xAxis.x,
-        y: calibrated.calibration.xAxis.y,
-      },
-      primaryCameraId: cameraId,
-      sideCameraId: side?.id,
-    });
-    if (!derived)
-      throw new RobotArmError(
-        'INSTALLATION_TEACHING_REQUIRED',
-        'The calibrated screen group cannot define the camera keep-out yet.',
-        409,
-      );
     const tool = store.getTool(input.toolProfileId);
     const robot = store.getRobot(input.robotProfileId);
     const reference = calibrated.calibration.observationPose;
-    const tipZ = contactPoint(reference, tool.offsetMm).z;
-    const at = (point: { x: number; y: number }) =>
-      flangePose({ ...point, z: tipZ }, reference.orientation, tool.offsetMm);
     const teaching: InstallationTeaching = {
       ...input,
       id: randomUUID(),
@@ -818,20 +789,89 @@ export class CalibrationBatch {
       robotGeometryRevision: robot.geometryRevision,
       toolGeometryRevision: tool.geometryRevision,
       referencePose: reference,
-      poses: {
-        reference,
-        cameraBoundary: at(derived.primary.start),
-        cameraBoundaryEnd: at(derived.primary.end),
-      },
-      cameraBoundary: {
-        point: derived.primary.point,
-        normal: derived.primary.normal,
-      },
-      cameraKeepOuts: derived.keepOuts,
+      poses: { reference },
       corridorConfirmed: true,
     };
+    if (!store.installationEnvelope(input)) {
+      const quads = entries.flatMap((entry) => {
+        const measured =
+          entry.calibration &&
+          entry.screen &&
+          calibrationQuad(entry.calibration, entry.screen);
+        if (measured) return [measured];
+        const estimate = estimates.get(entry.target.id);
+        return estimate ? [estimate.quad] : [];
+      });
+      const side = await this.devices.dualCameraScreens.sideCamera(cameraId);
+      const derived = deriveInstallationKeepOuts({
+        quads,
+        axis: {
+          x: calibrated.calibration.xAxis.x,
+          y: calibrated.calibration.xAxis.y,
+        },
+        primaryCameraId: cameraId,
+        sideCameraId: side?.id,
+      });
+      if (!derived)
+        throw new RobotArmError(
+          'INSTALLATION_TEACHING_REQUIRED',
+          'The calibrated screen group cannot define the camera keep-out yet.',
+          409,
+        );
+      const tipZ = contactPoint(reference, tool.offsetMm).z;
+      const at = (point: { x: number; y: number }) =>
+        flangePose({ ...point, z: tipZ }, reference.orientation, tool.offsetMm);
+      teaching.poses.cameraBoundary = at(derived.primary.start);
+      teaching.poses.cameraBoundaryEnd = at(derived.primary.end);
+      teaching.cameraBoundary = {
+        point: derived.primary.point,
+        normal: derived.primary.normal,
+      };
+      teaching.cameraKeepOuts = derived.keepOuts;
+    }
     await store.saveInstallationTeaching(teaching);
     return store.installationTeaching(input) ?? teaching;
+  }
+  /**
+   * Recompute the probe envelope from the measured screen group. Measured
+   * quads win; screens that are only mapped keep their shared-plane estimate.
+   */
+  private async refineInstallationEnvelope(
+    cameraId: string,
+    input: ReturnType<CalibrationBatch['selection']>,
+    estimates: ReturnType<CalibrationBatch['estimates']>,
+  ) {
+    const store = this.runtime.profileStore;
+    const envelope = store.installationEnvelope({
+      robotProfileId: input.robotProfileId,
+      toolProfileId: input.toolProfileId,
+      cameraId,
+    });
+    if (!envelope) return;
+    const entries = this.entries(cameraId);
+    const mappedIds = new Set(entries.map(({ target }) => target.id));
+    if (
+      Object.keys(envelope.screenMappingFingerprints ?? {}).some(
+        (id) => !mappedIds.has(id),
+      )
+    )
+      return;
+    const quads = entries.flatMap((entry) => {
+      const measured =
+        entry.calibration && entry.screen
+          ? calibrationQuad(entry.calibration, entry.screen)
+          : undefined;
+      if (measured) return [measured];
+      const estimate = estimates.get(entry.target.id);
+      return estimate ? [estimate.quad] : [];
+    });
+    if (!quads.length || quads.length !== entries.length) return;
+    const refined = refineEnvelopeWithQuads({
+      envelope,
+      quads,
+    });
+    if (!refined) return;
+    await store.saveInstallationEnvelope(refined);
   }
   async plan(
     cameraId: string,
@@ -852,6 +892,12 @@ export class CalibrationBatch {
       input,
       estimates,
     );
+    /*
+     * Once the screens have measured geometry, replace the probe-stage
+     * standoff with the real group. The camera sides stay; only the quads and
+     * the fidelity change, so the envelope can only follow the screens.
+     */
+    await this.refineInstallationEnvelope(cameraId, input, estimates);
     if (!entries.length)
       throw new RobotArmError(
         'MAPPING_REQUIRED',
