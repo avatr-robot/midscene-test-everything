@@ -13,6 +13,7 @@ import type {
   Vector3,
   VisionBinding,
 } from './contracts.js';
+export * from './calibration-recovery.js';
 export * from './calibration-quality.js';
 
 export const CALIBRATION_CLICK_RADIUS_PX = 13;

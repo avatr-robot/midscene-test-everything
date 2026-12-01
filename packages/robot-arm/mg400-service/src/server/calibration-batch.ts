@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   type CalibrationProfile,
@@ -39,6 +40,10 @@ import type {
   ReferenceObservationDebug,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
+import {
+  CalibrationRecoveryMemory,
+  createCalibrationRecoveryAdvisor,
+} from './calibration-recovery.js';
 import type { PlaygroundDevices } from './devices.js';
 import { modelFailure } from './model-failure.js';
 import type { ReferenceLandingSession } from './reference-landing.js';
@@ -101,7 +106,25 @@ export class CalibrationBatch {
     this.assertedClearance = false;
     return asserted;
   }
+  private recoveryMemory?: CalibrationRecoveryMemory;
   constructor(private readonly devices: PlaygroundDevices) {}
+  private getRecoveryMemory() {
+    if (this.recoveryMemory) return this.recoveryMemory;
+    const auditPath = controllerRuntime(this.devices.arm).auditStore?.filePath;
+    this.recoveryMemory = new CalibrationRecoveryMemory(
+      auditPath
+        ? join(dirname(auditPath), 'calibration-recovery.jsonl')
+        : undefined,
+      (error) =>
+        console.warn(
+          `calibration recovery memory failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+    );
+    void this.recoveryMemory.load();
+    return this.recoveryMemory;
+  }
   get active() {
     return Boolean(this.task || this.starting || this.stopping || this.busy);
   }
@@ -1092,6 +1115,34 @@ export class CalibrationBatch {
       trace,
     );
   }
+  private attachRecoveryAdvisor(host: CalibrationHost, deviceId: string) {
+    if (typeof host.service.setRecoveryAdvisor !== 'function') return;
+    const model = this.referenceModel;
+    if (!model) {
+      host.service.setRecoveryAdvisor();
+      return;
+    }
+    const camera = this.devices.entries.get(deviceId)?.camera;
+    host.service.setRecoveryAdvisor(
+      createCalibrationRecoveryAdvisor({
+        model,
+        memory: this.getRecoveryMemory(),
+        captureOverheadFrame: async () =>
+          camera?.rawFrame().catch(() => undefined),
+        onTrace: (trace) =>
+          logReferenceModelTrace(
+            `batch=${this.state?.id ?? '-'} screen=${deviceId} recovery`,
+            trace,
+          ),
+        onError: (error) =>
+          console.warn(
+            `calibration recovery planner failed for ${deviceId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          ),
+      }),
+    );
+  }
   private assertLaunchCurrent(revision: number) {
     if (revision !== this.launchRevision)
       throw new RobotArmError('STALE_CONTEXT', 'The batch was stopped.', 409);
@@ -1239,6 +1290,7 @@ export class CalibrationBatch {
         row.status = 'preparing';
       });
       const host = await this.devices.ensureHost(row.deviceId);
+      this.attachRecoveryAdvisor(host, row.deviceId);
       await this.waitForPhone(host, signal);
       const choice = this.choice;
       this.choice = undefined;
@@ -1787,6 +1839,7 @@ export class CalibrationBatch {
               row.note = undefined;
               row.qualityWarnings = undefined;
             });
+            this.attachRecoveryAdvisor(host, row.deviceId);
             await host.service.command(
               session.id,
               state.samplingMode === 'slide'

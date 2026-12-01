@@ -15,6 +15,12 @@
 
 [DOBOT MG400 适配器](../adapter-mg400/src/mg400.ts) 展示了位姿转换、状态读取和到位确认。[模拟适配器](./src/testkit/fake-adapter.ts) 展示了如何用模拟硬件验证同一套接口。
 
+## 自动标定恢复
+
+自动屏幕采样可以挂载 `CalibrationRecoveryAdvisor`。出现可恢复的采样异常时，标定流程会发送有界证据包，其中包含失败事实、目标进度、最近测量、恢复历史和剩余预算。Advisor 只能选择 `reobserve`、`retry-point`、`retry-height`、`retry-screen`、`switch-standard` 或 `abort`。
+
+流程会按失败类别校验策略；同一策略连续失败两次后不再接受；每个屏幕最多进行六次恢复决策。未挂载 Advisor、模型调用失败或返回非法数据时，原有固定恢复策略继续生效。触碰安全下限始终终止自动恢复，不会继续下压。
+
 ## 接入适配器
 
 每台实体机械臂创建一个 `ArmController`，由该机械臂控制的设备共用这个实例。
