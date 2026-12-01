@@ -218,7 +218,7 @@ function screenCorners(width: number, top: number, bottom: number) {
   ];
 }
 
-function screenMarkerLayout(layout: CalibrationPageLayout) {
+export function screenMarkerLayout(layout: CalibrationPageLayout) {
   const top = -(layout.topInset ?? 0);
   const bottom = top + Math.max(layout.screen.height, layout.height);
   return {

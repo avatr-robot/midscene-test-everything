@@ -106,6 +106,8 @@ Configure the touch tool once per arm. All screens use the same tool settings.
   - If automatic parking fails, record a **Safe Position** clear of the screen and camera, then check that the full screen is visible.
 - **Done when** — Hover and contact boundary checks pass and the safe position is set. Confirm the screen, camera, and tool have stayed in place, then select **Save and Use** and check for **Calibration complete**.
 
+When a batch supplies VLM settings, automatic sampling also uses the model as a recovery planner. Recoverable failures such as lost touch, invalid measured heights, or transient visual loss produce a structured evidence pack instead of immediately ending the screen. The planner can retry the current point or height segment, restart the screen, fall back to measured standard sampling, or stop. Model failures automatically use the existing fixed recovery policy, and each decision/result is appended beside the controller audit log in `calibration-recovery.jsonl`.
+
 ### Saved setups and multiple screens
 
 - Restore a saved setup if the hardware is still in place. Recheck camera mapping and controller readiness.

@@ -18,6 +18,7 @@ export function CameraStagePreview({
   available = true,
   outline,
   outlines,
+  outlineLabelMode = 'edge',
   frameSize,
 }: {
   children: ReactNode;
@@ -26,6 +27,7 @@ export function CameraStagePreview({
   outline?: CameraCorrection;
   /** Every screen of the camera, drawn at once on the raw view. */
   outlines?: readonly ScreenOutlineEntry[];
+  outlineLabelMode?: 'edge' | 'horizontal' | 'center';
   frameSize?: { width: number; height: number };
 }) {
   const frame = useRef<HTMLDivElement>(null);
@@ -85,7 +87,9 @@ export function CameraStagePreview({
       style={fittedStyle}
     >
       {children}
-      {available && !frameSize && <ScreenOutlines outlines={stageOutlines} />}
+      {available && !frameSize && (
+        <ScreenOutlines outlines={stageOutlines} labelMode={outlineLabelMode} />
+      )}
       {(actions || available || full) && (
         <div className="camera-preview-actions">
           {!full && actions}

@@ -11,7 +11,9 @@ import {
   markerSvg,
   recognizeScreenMarkers,
   screenBoundsProblem,
+  screenMarkerLayout,
 } from '../src/camera/calibration-markers.js';
+import { MarkerCalibrationDetector } from '../src/camera/screen-marker-detector.js';
 import { applyHomography } from '../src/camera/vision-geometry.js';
 
 const layout = {
@@ -37,6 +39,32 @@ async function photograph(
     .join('');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="580" height="800"><rect width="100%" height="100%" fill="#ccc"/><g transform="matrix(1,-.12,-.08,.84,${95 + offsetX},70)"><rect width="400" height="800" fill="white"/>${markers}</g></svg>`;
   return sharp(Buffer.from(svg)).jpeg().toBuffer();
+}
+
+function restrictToMarkers(
+  detector: MarkerCalibrationDetector,
+  visible: typeof layout.markers,
+) {
+  const detected = visible.map((marker) => {
+    const radius = marker.size * 0.4;
+    return {
+      id: marker.code,
+      corners: [
+        [marker.x - radius, marker.y - radius],
+        [marker.x + radius, marker.y - radius],
+        [marker.x + radius, marker.y + radius],
+        [marker.x - radius, marker.y + radius],
+      ].map(([x, y]) => ({
+        x: x - 0.08 * y + 95,
+        y: -0.12 * x + 0.84 * y + 70,
+      })),
+    };
+  });
+  (
+    detector as unknown as {
+      detector: { detect(): typeof detected };
+    }
+  ).detector = { detect: () => detected };
 }
 
 test('scores fit and independent marker errors against viewport size with measurement slack', () => {
@@ -190,6 +218,31 @@ test('recovers dim markers and still checks the independent marker positions', a
     expect.objectContaining({ label: 'Check marker maximum error' }),
   );
 });
+
+test('recovers unread markers from a three-marker layout fit', async () => {
+  const detector = new MarkerCalibrationDetector();
+  const visible = [layout.markers[0], layout.markers[1], layout.markers[3]];
+  restrictToMarkers(detector, visible);
+  const detection = await detector.detectFrame(
+    await photograph(),
+    screenMarkerLayout(layout),
+  );
+  expect(detection.markerIds).toEqual(
+    layout.markers.map((marker) => marker.code),
+  );
+});
+
+test('does not replace a missing layout marker with a different visible code', async () => {
+  const detector = new MarkerCalibrationDetector();
+  const visible = [layout.markers[0], layout.markers[1], layout.markers[3]];
+  restrictToMarkers(detector, visible);
+  const wrongCode = { ...layout.markers[2], code: 16 };
+  const frame = await photograph(false, [...visible, wrongCode]);
+  await expect(
+    detector.detectFrame(frame, screenMarkerLayout(layout)),
+  ).rejects.toThrow('Only 3 calibration markers');
+});
+
 test('recovers the outer screen from a slanted six-marker phone over eight frames', async () => {
   const frame = await photograph();
   let captures = 0;

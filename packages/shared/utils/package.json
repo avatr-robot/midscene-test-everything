@@ -40,6 +40,10 @@
       "types": "./dist/assisted-contracts.d.ts",
       "import": "./dist/assisted-contracts.js"
     },
+    "./calibration-recovery": {
+      "types": "./dist/calibration-recovery.d.ts",
+      "import": "./dist/calibration-recovery.js"
+    },
     "./setup-contracts": {
       "types": "./dist/setup-contracts.d.ts",
       "import": "./dist/setup-contracts.js"

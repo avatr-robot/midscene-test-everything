@@ -1,6 +1,13 @@
 declare module 'js-aruco2' {
   export const AR: {
-    Dictionary: new (name: string) => { generateSVG(id: number): string };
+    Dictionary: new (
+      name: string,
+    ) => {
+      codeList: string[];
+      generateSVG(id: number): string;
+      nBits: number;
+      markSize: number;
+    };
     Detector: new (options: {
       dictionaryName: string;
       maxHammingDistance: number;

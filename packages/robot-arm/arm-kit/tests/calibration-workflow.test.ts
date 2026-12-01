@@ -771,6 +771,55 @@ describe('phone-assisted calibration coordinator', () => {
       await f.dispose();
     }
   });
+  it('uses bounded model recovery and escalates a repeated strategy to standard sampling', async () => {
+    const f = await setup();
+    try {
+      const ready = await f.recordReference();
+      const decisions: string[] = [];
+      const observations: string[] = [];
+      f.service.setRecoveryAdvisor({
+        decide: async (evidence) => {
+          decisions.push(evidence.failure.code);
+          return {
+            strategy: 'switch-standard',
+            reason: 'Fast geometry did not converge; measure the screen again.',
+            confidence: 0.9,
+          };
+        },
+        observe: (outcome) => {
+          observations.push(outcome.outcome);
+        },
+      });
+      rstest
+        .spyOn(AutomaticCapture.prototype, 'run')
+        .mockImplementation(async () => {
+          throw new RobotArmError(
+            'CALIBRATION_QUALITY',
+            'The measured heights did not define a plane',
+            409,
+            { recoveryPhase: 'height' },
+          );
+        });
+
+      await f.service.command(ready.id, 'start-fast', true);
+      await rstest.waitFor(() =>
+        expect(f.service.status()).toMatchObject({
+          stage: 'interrupted',
+          errorDetails: { code: 'CALIBRATION_QUALITY' },
+        }),
+      );
+
+      expect(decisions).toEqual([
+        'CALIBRATION_QUALITY',
+        'CALIBRATION_QUALITY',
+        'CALIBRATION_QUALITY',
+      ]);
+      expect(observations).toEqual(['failure', 'failure']);
+      expect(f.service.status()?.explorationMode).toBe('standard');
+    } finally {
+      await f.dispose();
+    }
+  }, 20_000);
 
   it.each([
     { retryCause: 'PHONE_TOUCH_UNSTABLE', expectedAttempts: 2 },

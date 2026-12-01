@@ -1,6 +1,6 @@
 import { expect, it } from '@rstest/core';
 import sharp from 'sharp';
-import { refineStylusAxis } from '../src/camera/stylus-axis';
+import { refineStylusAxis } from '../src/camera/stylus-axis.js';
 
 it('uses both shaft edges to correct a model hint from the same image', async () => {
   const width = 480;

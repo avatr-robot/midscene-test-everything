@@ -18,6 +18,11 @@ import type {
   CalibrationPageReply,
   CalibrationPageUpdate,
   CalibrationPhoneStatus,
+  CalibrationRecoveryDecision,
+  CalibrationRecoveryEvidence,
+  CalibrationRecoveryHistoryEntry,
+  CalibrationRecoveryOutcome,
+  CalibrationRecoveryStrategy,
   CalibrationReferencePhase,
   ReferenceLandingAxisConstraint,
   ReferenceLandingDebug,
@@ -30,6 +35,7 @@ import type {
 } from '../assisted-contracts.js';
 import {
   CALIBRATION_PHONE_POLICY,
+  calibrationRecoveryStrategiesFor,
   mappingQualityWarnings,
 } from '../assisted-contracts.js';
 import {
@@ -67,6 +73,7 @@ import {
 import { AutomaticCapture } from './exploration/capture.js';
 import { fitExploration } from './exploration/fit.js';
 import type { FastSamplingCheckpoint } from './exploration/sampler.js';
+import type { CalibrationRecoveryAdvisor } from './exploration/types.js';
 import { invertMapping, pointDistance, project } from './phone/geometry.js';
 import {
   CalibrationPhoneSession,
@@ -109,6 +116,19 @@ const recoverableSamplingErrors = new Set([
 const SAMPLING_RECOVERY_MS = 15_000;
 const REFERENCE_POSITION_TOLERANCE_MM = 0.5;
 const REFERENCE_ORIENTATION_TOLERANCE_RAD = (0.5 * Math.PI) / 180;
+const MAX_RECOVERY_ATTEMPTS = 6;
+const MAX_SAME_RECOVERY_STRATEGY = 2;
+function trailingRecoveryCount(
+  history: readonly CalibrationRecoveryHistoryEntry[],
+  strategy: CalibrationRecoveryStrategy,
+): number {
+  let count = 0;
+  for (let index = history.length - 1; index >= 0; index--) {
+    if (history[index].strategy !== strategy) break;
+    count++;
+  }
+  return count;
+}
 /**
  * First-screen bootstrap lifts in small steps only when the eye-level model
  * can see that the tip is too low for sideways travel.
@@ -146,7 +166,11 @@ type SessionState = Omit<
 type AutomaticRun = {
   session: SessionState;
   finish: boolean;
-  retried: boolean;
+  recoveries: CalibrationRecoveryHistoryEntry[];
+  pendingRecovery?: {
+    evidence: CalibrationRecoveryEvidence;
+    decision: CalibrationRecoveryDecision;
+  };
   checkpoint: FastSamplingCheckpoint;
 };
 type SamplingRetryEvidence = {
@@ -297,6 +321,12 @@ export class CalibrationWorkflow {
   private persistedCalibrationId?: string;
   private deviceRevision = 0;
   private attemptRevision = 0;
+  private recoveryAdvisor?: CalibrationRecoveryAdvisor;
+
+  /** Replace the optional model-backed recovery planner without changing calibration ownership. */
+  setRecoveryAdvisor(advisor?: CalibrationRecoveryAdvisor): void {
+    this.recoveryAdvisor = advisor;
+  }
   private assertAttempt(revision: number) {
     if (this.attemptRevision !== revision)
       throw new RobotArmError(
@@ -1063,9 +1093,7 @@ export class CalibrationWorkflow {
         samplingTarget: this.automaticRun?.checkpoint.next,
         samplingAttempt:
           this.automaticRun?.session === s && s.stage === 'collecting'
-            ? this.automaticRun.retried
-              ? 2
-              : 1
+            ? this.automaticRun.recoveries.length + 1
             : undefined,
         explorationMode: s.explorationMode,
         phoneConnected: this.phone.connected(),
@@ -1218,7 +1246,9 @@ export class CalibrationWorkflow {
       lostSocket &&
       this.captureStopRevision === this.runtime.stopRevision &&
       (automatic
-        ? lostSocket !== 'controller' && !automatic.retried && owned
+        ? lostSocket !== 'controller' &&
+          automatic.recoveries.length === 0 &&
+          owned
         : this.batchAttempt !== s.id);
     this.socketRecovery = undefined;
     s.stage = 'interrupted';
@@ -2271,11 +2301,12 @@ export class CalibrationWorkflow {
     this.measurements = undefined;
     s.requiredReferenceZ = undefined;
     const run: AutomaticRun | undefined =
-      mode === 'slide' && (finish || this.batchAttempt === s.id)
+      this.recoveryAdvisor ||
+      (mode === 'slide' && (finish || this.batchAttempt === s.id))
         ? {
             session: s,
             finish,
-            retried: false,
+            recoveries: [],
             checkpoint: {
               direction: [],
               heights: [],
@@ -2332,15 +2363,84 @@ export class CalibrationWorkflow {
       } catch (error) {
         failure = error;
       }
-      const evidence = recovery.evidence;
-      const pending = this.socketRecovery;
-      const retry =
-        evidence && this.samplingRetryScope(checkpoint, evidence.error);
-      if (run.retried || (!pending && (!retry || s.stage !== 'collecting'))) {
-        if (failure) throw failure;
+      if (run.pendingRecovery) {
+        const error =
+          failure === undefined || isRobotArmError(failure)
+            ? failure
+            : undefined;
+        const outcome: CalibrationRecoveryOutcome = {
+          evidence: run.pendingRecovery.evidence,
+          decision: run.pendingRecovery.decision,
+          outcome: failure === undefined ? 'success' : 'failure',
+          ...(error === undefined
+            ? {}
+            : {
+                failure: {
+                  code: error.code,
+                  message: error.message,
+                  status: error.status,
+                  ...(error.details === undefined
+                    ? {}
+                    : { details: structuredClone(error.details) }),
+                },
+              }),
+        };
+        run.recoveries.push({
+          strategy: run.pendingRecovery.decision.strategy,
+          outcome: outcome.outcome,
+          ...(error === undefined ? {} : { failureCode: error.code }),
+          at: new Date().toISOString(),
+        });
+        void this.recoveryAdvisor?.observe?.(outcome);
+        this.runtime.auditStore?.record({
+          kind: 'calibration',
+          id: s.id,
+          outcome: outcome.outcome === 'success' ? 'completed' : 'failed',
+          ...(error === undefined ? {} : { error: error.message }),
+          detail: {
+            stage: 'recovery-result',
+            strategy: outcome.decision.strategy,
+            recoveryAttempt: run.recoveries.length,
+            ...(error === undefined ? {} : { failureCode: error.code }),
+          },
+        });
+        run.pendingRecovery = undefined;
+      }
+      if (failure === undefined) {
         if (run.finish) await this.finishAutomaticCollection(s, revision);
         return;
       }
+      const pending = this.socketRecovery;
+      if (!isRobotArmError(failure) && !pending) throw failure;
+      const failureError = isRobotArmError(failure)
+        ? failure
+        : new RobotArmError('SAMPLING_INTERRUPTED', errorText(failure), 409);
+      if (
+        (!pending && !recoverableSamplingErrors.has(failureError.code)) ||
+        failureError.code === 'TOUCH_SAFETY_LIMIT'
+      )
+        throw failure;
+      const evidence = recovery.evidence;
+      const selected = pending
+        ? {
+            evidence: this.recoveryEvidence(run, failureError),
+            decision: {
+              strategy: checkpoint.direction.length
+                ? ('retry-point' as const)
+                : ('retry-screen' as const),
+              reason: 'Reconnect the interrupted sampling channel and resume.',
+            },
+            scope: checkpoint.direction.length
+              ? ('point' as const)
+              : ('screen' as const),
+          }
+        : await this.chooseSamplingRecovery(run, failureError, evidence);
+      if (
+        !selected ||
+        run.recoveries.length >= MAX_RECOVERY_ATTEMPTS ||
+        (!pending && s.stage !== 'collecting')
+      )
+        throw failure;
       const stopRevision = pending?.stopRevision ?? this.captureStopRevision!;
       const originalPhone = pending?.phone ?? this.phone.update;
       const guard = () => {
@@ -2359,7 +2459,11 @@ export class CalibrationWorkflow {
           );
       };
       guard();
-      const scope = retry ?? (checkpoint.direction.length ? 'point' : 'screen');
+      const scope = selected.scope;
+      if (selected.decision.strategy === 'switch-standard') {
+        s.explorationMode = 'standard';
+        this.measurements = undefined;
+      }
       const mayReleaseLocally = scope !== 'screen' && Boolean(s.teachingId);
       const releasableContact = mayReleaseLocally
         ? (pending?.phone.contact?.id ?? evidence?.contactId)
@@ -2367,17 +2471,32 @@ export class CalibrationWorkflow {
       if (pending)
         await this.waitForSamplingReconnect(pending, guard, releasableContact);
       else {
-        this.auditFailure(evidence!.error.message);
+        this.auditFailure(failureError.message);
         s.automaticRecovery = {
           kind: 'sampling',
           scope,
           targetId: checkpoint.next?.targetId,
-          reason: evidence!.error.message,
-          attempt: 2,
+          reason: selected.decision.reason,
+          attempt: run.recoveries.length + 1,
         };
         this.changed();
       }
-      run.retried = true;
+      run.pendingRecovery = selected;
+      this.runtime.auditStore?.record({
+        kind: 'calibration',
+        id: s.id,
+        outcome: 'dispatched',
+        detail: {
+          stage: 'recovery-decision',
+          strategy: selected.decision.strategy,
+          reason: selected.decision.reason,
+          confidence: selected.decision.confidence,
+          recoveryAttempt: run.recoveries.length + 1,
+          failureCode: failureError.code,
+          targetId: checkpoint.next?.targetId,
+          scope,
+        },
+      });
       await this.configuration.assertCurrent();
       await this.assertMechanicalFrame(true);
       const pose = await this.runtime.assertCalibrationMotionReady(
@@ -2437,6 +2556,151 @@ export class CalibrationWorkflow {
       s.stage = 'collecting';
       this.changed();
     }
+  }
+
+  private async chooseSamplingRecovery(
+    run: AutomaticRun,
+    failure: RobotArmError,
+    evidence: SamplingRetryEvidence | undefined,
+  ): Promise<
+    | {
+        evidence: CalibrationRecoveryEvidence;
+        decision: CalibrationRecoveryDecision;
+        scope: 'point' | 'height' | 'screen';
+      }
+    | undefined
+  > {
+    const checkpoint = run.checkpoint;
+    const fixedScope = this.samplingRetryScope(checkpoint, failure);
+    const recoveryEvidence = this.recoveryEvidence(run, failure);
+    let decision: CalibrationRecoveryDecision | undefined;
+    if (this.recoveryAdvisor && run.recoveries.length < MAX_RECOVERY_ATTEMPTS) {
+      try {
+        const proposed = await this.recoveryAdvisor.decide(recoveryEvidence);
+        if (
+          proposed &&
+          calibrationRecoveryStrategiesFor(failure.code).includes(
+            proposed.strategy,
+          )
+        )
+          decision = proposed;
+      } catch (error) {
+        log(
+          'Recovery advisor failed; using the fixed policy:',
+          errorText(error),
+        );
+      }
+    }
+    if (!decision && fixedScope)
+      decision = {
+        strategy:
+          fixedScope === 'point'
+            ? 'retry-point'
+            : fixedScope === 'height'
+              ? 'retry-height'
+              : 'retry-screen',
+        reason: `Fixed recovery policy selected ${fixedScope}`,
+      };
+    if (!decision || decision.strategy === 'abort') return undefined;
+    const repeated = trailingRecoveryCount(run.recoveries, decision.strategy);
+    if (repeated >= MAX_SAME_RECOVERY_STRATEGY) return undefined;
+    const requestedScope =
+      decision.strategy === 'retry-height'
+        ? 'height'
+        : decision.strategy === 'retry-screen' ||
+            decision.strategy === 'switch-standard'
+          ? 'screen'
+          : 'point';
+    const scope =
+      requestedScope !== 'screen' && !checkpoint.direction.length
+        ? 'screen'
+        : requestedScope;
+    return {
+      evidence: {
+        ...recoveryEvidence,
+        budgets: {
+          ...recoveryEvidence.budgets,
+          sameStrategyAttempts: repeated,
+        },
+      },
+      decision,
+      scope,
+    };
+  }
+
+  private recoveryEvidence(
+    run: AutomaticRun,
+    failure: RobotArmError,
+  ): CalibrationRecoveryEvidence {
+    const checkpoint = run.checkpoint;
+    const state = run.session;
+    const measurements = this.measurements?.snapshot();
+    const strategyStats: Partial<
+      Record<
+        CalibrationRecoveryStrategy,
+        { successes: number; failures: number }
+      >
+    > = {};
+    for (const entry of run.recoveries) {
+      let stats = strategyStats[entry.strategy];
+      if (!stats) {
+        stats = { successes: 0, failures: 0 };
+        strategyStats[entry.strategy] = stats;
+      }
+      if (entry.outcome === 'success') stats.successes++;
+      else stats.failures++;
+    }
+    return {
+      version: 1,
+      observedAt: new Date().toISOString(),
+      calibrationSessionId: state.id,
+      deviceId: this.options.deviceId,
+      robotProfileId: this.input!.robotProfileId,
+      toolProfileId: this.input!.toolProfileId,
+      stage: state.stage,
+      failure: {
+        code: failure.code,
+        message: failure.message,
+        status: failure.status,
+        ...(failure.details === undefined
+          ? {}
+          : { details: structuredClone(failure.details) }),
+      },
+      progress: {
+        ...(checkpoint.next?.phase === undefined
+          ? {}
+          : { phase: checkpoint.next.phase }),
+        ...(checkpoint.next?.targetId === undefined
+          ? {}
+          : { targetId: checkpoint.next.targetId }),
+        directionSamples: checkpoint.direction.length,
+        heightSamples: checkpoint.heights.length,
+        gridSamples: checkpoint.grid.length,
+      },
+      ...(measurements === undefined
+        ? {}
+        : {
+            measurements: {
+              ...(measurements.capture === undefined
+                ? {}
+                : {
+                    progress: structuredClone(measurements.capture),
+                  }),
+              recentPoints: structuredClone(measurements.points.slice(-8)),
+              slideRecoveries: structuredClone(
+                this.measurements?.slideRecoveries.slice(-4) ?? [],
+              ),
+            },
+          }),
+      budgets: {
+        recoveryAttempts: run.recoveries.length,
+        maxRecoveryAttempts: MAX_RECOVERY_ATTEMPTS,
+        sameStrategyAttempts: 0,
+        maxSameStrategyAttempts: MAX_SAME_RECOVERY_STRATEGY,
+      },
+      history: structuredClone(run.recoveries.slice(-8)),
+      strategyStats,
+    };
   }
 
   private samplingRetryScope(
@@ -2951,7 +3215,7 @@ export class CalibrationWorkflow {
           retryScope &&
           retryScope !== 'screen' &&
           teaching &&
-          !this.automaticRun?.retried
+          (this.automaticRun?.recoveries.length ?? 0) === 0
         ) {
           const pose = await host.read();
           checkCollecting();
