@@ -137,9 +137,13 @@ function fitMotion(
       [0, 0, 0, d[0], d[1], d[2]],
     ];
     const values = [point.x, point.y];
+    const weights = [
+      [inverse.xx, inverse.xy],
+      [inverse.xy, inverse.yy],
+    ];
     for (let a = 0; a < 2; a++) {
       for (let b = 0; b < 2; b++) {
-        const weight = a === b ? inverse.xx : inverse.xy;
+        const weight = weights[a][b];
         if (weight === 0) continue;
         for (let i = 0; i < 6; i++) {
           if (jacobian[a][i] === 0) continue;
