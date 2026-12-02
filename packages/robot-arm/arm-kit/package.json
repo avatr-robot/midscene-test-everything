@@ -40,7 +40,7 @@
   },
   "dependencies": {
     "@midscene/robotics-shared": "workspace:*",
-    "@midscene/shared": "1.17.5",
+    "@midscene/shared": "1.19.0",
     "ws": "8.22.1",
     "js-aruco2": "2.0.0",
     "sharp": "^0.34.3",

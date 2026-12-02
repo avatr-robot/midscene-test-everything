@@ -30,7 +30,7 @@
     "@midscene/preview-controls": "workspace:*",
     "@midscene/robotics-shared": "workspace:*",
     "@midscene/robotics-vision": "workspace:*",
-    "@midscene/shared": "1.17.5",
+    "@midscene/shared": "1.19.0",
     "antd": "^5.21.6",
     "lucide-react": "0.553.0",
     "react": "18.3.1",

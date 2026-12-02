@@ -146,6 +146,7 @@ iOS AirLink 与 MG400 服务会同时托管多台设备，每台设备的地址�
 | [`mg400-service`](./packages/robot-arm/mg400-service/README.zh.md) | DOBOT MG400 设备服务，提供配置、校准和触屏操作 |
 | [`arm-kit`](./packages/robot-arm/arm-kit/README.zh.md) | 机械臂适配器接口，可用于接入自定义机械臂 |
 | [`ios-airlink`](./packages/ios-airlink/README.md) | 在 macOS 上连接和控制 iPhone 真机 |
+| [`ios-esp32`](./packages/ios-esp32/README.zh.md) | 基于 `esp32-iphone-agent` 硬件板子在 iPhone 真机上运行 Midscene E2E 测试 |
 | [`robotics-vision`](./packages/shared/vision/README.zh.md) | 跨平台摄像头采集、ArUco 屏幕标定与透视校正 |
 
 ## 🤝 参与贡献

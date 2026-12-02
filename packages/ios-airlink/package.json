@@ -26,11 +26,11 @@
     "start": "node dist/commands.js"
   },
   "dependencies": {
-    "@midscene/connect": "1.18.3-beta-20261124111518.0",
-    "@midscene/core": "1.17.5",
+    "@midscene/connect": "1.19.0",
+    "@midscene/core": "1.19.0",
     "@midscene/robotics-shared": "workspace:*",
     "@midscene/robotics-vision": "workspace:*",
-    "@midscene/shared": "1.17.5",
+    "@midscene/shared": "1.19.0",
     "@techstark/opencv-js": "5.0.0-release.1",
     "antd": "^5.21.6",
     "commander": "13.1.0",

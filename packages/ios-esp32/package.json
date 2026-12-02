@@ -1,0 +1,47 @@
+{
+  "name": "@midscene/ios-esp32",
+  "version": "0.0.0",
+  "description": "End-to-end testing on real iPhones via Midscene Connect and esp32-iphone-agent",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/web-infra-dev/midscene-test-everything.git",
+    "directory": "packages/ios-esp32"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "type": "module",
+  "files": ["dist", "README.zh.md"],
+  "bin": {
+    "ios-esp32": "dist/commands.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/device.d.ts",
+      "import": "./dist/device.js"
+    }
+  },
+  "engines": {
+    "node": "^20.19.0 || ^22.12.0 || >=24.0.0"
+  },
+  "scripts": {
+    "build": "rslib build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "rstest run",
+    "start": "node dist/commands.js"
+  },
+  "dependencies": {
+    "@clack/prompts": "^0.11.0",
+    "@midscene/connect": "1.19.0",
+    "chalk": "5.6.2",
+    "commander": "13.1.0",
+    "execa": "8.0.1"
+  },
+  "devDependencies": {
+    "@rslib/core": "^0.18.3",
+    "@rstest/core": "0.12.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.3"
+  }
+}
