@@ -13,7 +13,9 @@
   <a href="./README.md">English</a> / 简体中文
 </p>
 
-https://github.com/user-attachments/assets/85f0fa37-1629-4aab-9c3d-3fbcec7fcec2
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/85f0fa37-1629-4aab-9c3d-3fbcec7fcec2" controls width="100%"></video></td></tr>
+</table>
 
 ## 💡 简介
 

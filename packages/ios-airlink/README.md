@@ -14,7 +14,9 @@
   English / <a href="./README.zh.md">简体中文</a>
 </p>
 
-> 🎥 _Video placeholder · Connect an iPhone over USB, run the first test from the terminal, and show the phone opening Settings → General with the assertion passing._
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e70a21f8-5b75-47c3-a2ae-895a7ee09e42" controls width="100%"></video></td></tr>
+</table>
 
 ## 💡 Overview
 
