@@ -45,7 +45,7 @@ export interface ProbeHost {
   move(
     pose: CartesianPose,
     options: Pick<ScreenMotionSettings, 'actionSpeed' | 'actionAcceleration'>,
-  ): Promise<CartesianPose | void>;
+  ): Promise<CartesianPose | undefined>;
   check(): void;
 }
 
