@@ -1,6 +1,6 @@
 {
   "name": "@midscene/ios-esp32",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "End-to-end testing on real iPhones via Midscene Connect and esp32-iphone-agent",
   "repository": {
     "type": "git",
