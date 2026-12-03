@@ -1,6 +1,6 @@
 {
   "name": "@midscene/arm-adapter-mg400",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/web-infra-dev/midscene-test-everything.git",
@@ -12,7 +12,7 @@
   },
   "type": "module",
   "dependencies": {
-    "@midscene/shared": "1.17.5",
+    "@midscene/shared": "1.19.0",
     "@midscene/arm-kit": "workspace:*",
     "@awo00/smb2": "1.1.1"
   },

@@ -14,7 +14,9 @@
   <a href="./README.md">English</a> / 简体中文
 </p>
 
-> 🎥 _视频占位 · USB 连接 iPhone 真机，终端运行第一个测试，展示手机打开「设置 → 通用」且断言通过。_
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e70a21f8-5b75-47c3-a2ae-895a7ee09e42" controls width="100%"></video></td></tr>
+</table>
 
 ## 💡 简介
 

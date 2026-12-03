@@ -1,0 +1,83 @@
+name: Screen Relay desktop
+
+on:
+  pull_request:
+    paths:
+      - 'packages/screen-relay/**'
+      - 'packages/shared/utils/**'
+      - '.github/workflows/screen-relay.yml'
+      - 'pnpm-lock.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/screen-relay/**'
+      - 'packages/shared/utils/**'
+      - '.github/workflows/screen-relay.yml'
+      - 'pnpm-lock.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @midscene/screen-relay... -r build
+      - name: Install the publishable tarball in a clean project
+        working-directory: packages/screen-relay
+        run: |
+          pnpm --dir ../shared/utils pack --pack-destination "$RUNNER_TEMP"
+          pnpm pack --pack-destination "$RUNNER_TEMP"
+          consumer="$RUNNER_TEMP/relay-consumer"
+          mkdir -p "$consumer"
+          npm install --prefix "$consumer" --no-audit --no-fund "$RUNNER_TEMP"/midscene-{robotics-shared,screen-relay}-*.tgz
+          cli="$consumer/node_modules/.bin/midscene-screen-relay"
+          "$cli" --help
+          echo "SCREEN_RELAY_TEST_CLI=$cli" >> "$GITHUB_ENV"
+      - name: Start the X11 virtual desktop
+        working-directory: packages/screen-relay
+        run: |
+          relay=./node_modules/.bin/screen-relay
+          "$relay" install --backend x11 --desktop none --yes
+          url=http://127.0.0.1:18080
+          if ! output=$(SCREEN_RELAY_RESOLUTION=1280x720 "$relay" up -d --backend x11 --desktop none --port 18080 --allow-origin "$url" --yes 2>&1); then
+            printf '%s\n' "$output" | sed -E 's/[[:xdigit:]]{64}/[redacted]/g' >&2
+            exit 1
+          fi
+          pattern='#token=([[:xdigit:]]{64})'
+          [[ $output =~ $pattern ]] || { echo 'Missing relay session token'; exit 1; }
+          token=${BASH_REMATCH[1]}
+          echo "::add-mask::$token"
+          echo "MIDSCENE_SCREEN_RELAY_URL=$url/#token=$token" >> "$GITHUB_ENV"
+      - name: Test desktop actions and configured visual model
+        run: pnpm --filter @midscene/screen-relay test:desktop
+        env:
+          # Ark IPv4 connections from GitHub runners can take longer than Node's default 250 ms.
+          NODE_OPTIONS: ${{ env.NODE_OPTIONS }} --network-family-autoselection-attempt-timeout=2000
+          MIDSCENE_RUN_DIR: ${{ runner.temp }}/midscene_run
+          MIDSCENE_MODEL_API_KEY: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.MIDSCENE_MODEL_API_KEY || '' }}
+          MIDSCENE_MODEL_BASE_URL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.MIDSCENE_MODEL_BASE_URL || '' }}
+          MIDSCENE_MODEL_NAME: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.MIDSCENE_MODEL_NAME || '' }}
+          MIDSCENE_MODEL_FAMILY: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.MIDSCENE_MODEL_FAMILY || '' }}
+      - name: Upload AI report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: screen-relay-ai-report
+          path: ${{ runner.temp }}/midscene_run/report/*.html
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Stop desktop
+        if: always()
+        run: pnpm --filter @midscene/screen-relay exec screen-relay down

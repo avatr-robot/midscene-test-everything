@@ -1,6 +1,6 @@
 {
   "name": "@midscene/robotics-shared",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/web-infra-dev/midscene-test-everything.git",
@@ -75,9 +75,15 @@
     "./connect-registry": {
       "types": "./dist/connect-registry.d.ts",
       "import": "./dist/connect-registry.js"
+    },
+    "./connect-cli": {
+      "types": "./dist/connect-cli.d.ts",
+      "import": "./dist/connect-cli.js"
     }
   },
   "dependencies": {
-    "@midscene/connect": "1.18.3-beta-20261124111518.0"
+    "@midscene/connect": "1.19.0",
+    "chalk": "5.6.2",
+    "commander": "13.1.0"
   }
 }

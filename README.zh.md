@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/web-infra-dev/midscene-test-everything/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/web-infra-dev/midscene-test-everything/ci.yml?branch=main&label=CI&style=flat-square&color=00a8f0" alt="CI" /></a>
-  <a href="https://github.com/web-infra-dev/midscene/tree/main/packages/connect"><img src="https://img.shields.io/badge/Docs-Midscene%20Connect-00a8f0?style=flat-square" alt="Docs" /></a>
+  <a href="https://www.midscenejs.com/zh/midscene-connect"><img src="https://img.shields.io/badge/Docs-Midscene%20Connect-00a8f0?style=flat-square" alt="Docs" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-00a8f0?style=flat-square" alt="License" /></a>
   <a href="./package.json"><img src="https://img.shields.io/badge/Node.js-%5E20.19%20%7C%7C%20%5E22.12%20%7C%7C%20%3E%3D24-00a8f0?style=flat-square" alt="Node.js" /></a>
   <a href="https://midscenejs.com/zh/"><img src="https://badge.midscenejs.com/by-midscene" alt="E2E by Midscene.js" /></a>
@@ -37,8 +37,16 @@
 
 我们探索并跑通了包含相机标定、坐标转换与机械臂控制在内的完整物理自动化方案。仓库中提供了基于 **DOBOT MG400** 的参考示例（Demo）；你可以直接照抄该方案，也能通过 [`arm-kit`](./packages/robot-arm/arm-kit/README.zh.md) 像拼积木一样接入任意型号的机械臂。
 
-<!-- TODO：替换为机械臂演示视频（上传到 GitHub 获取 user-attachments 链接）。 -->
-> 🎥 _视频占位：机械臂演示视频即将补充。_
+<table>
+  <tr>
+    <th width="50%">DOBOT MG400 机械臂演示</th>
+    <th width="50%">阿维塔的故事</th>
+  </tr>
+  <tr>
+    <td><video src="https://github.com/user-attachments/assets/a8946f0f-245d-48aa-832e-8d77eb700bca" controls width="100%"></video></td>
+    <td><video src="https://github.com/user-attachments/assets/75f45f0e-daa9-464e-bfba-c68b09762d2e" controls width="100%"></video></td>
+  </tr>
+</table>
 
 > [!NOTE]
 > **特别致谢来自社区的贡献者 —— [阿维塔科技 Robotic 团队](https://www.avatr.com)**
@@ -51,10 +59,31 @@
 
 无需越狱或开启开发者模式，通过 Mac 蓝牙 HID 驱动 iPhone 真机自动化，屏幕源支持 USB、AirPlay 或外接摄像头。
 
-<!-- TODO：替换为 iOS AirLink 演示视频（上传到 GitHub 获取 user-attachments 链接）。 -->
-> 🎥 _视频占位：iOS AirLink 演示视频即将补充。_
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e70a21f8-5b75-47c3-a2ae-895a7ee09e42" controls width="100%"></video></td></tr>
+</table>
 
 开始使用：[`ios-airlink`](./packages/ios-airlink/README.zh.md)
+
+### 📱 ESP32 × iPhone 真机
+
+通过 [esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent)，你可以用 Midscene 在 iPhone 真机上运行端到端测试，无需越狱或开启开发者模式。
+
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/85f0fa37-1629-4aab-9c3d-3fbcec7fcec2" controls width="100%"></video></td></tr>
+</table>
+
+[配置开发板并运行第一个测试 →](./packages/ios-esp32/README.zh.md)
+
+### 🖥️ Screen Relay × 远程桌面
+
+Midscene Connect 通过 [screen-relay](https://github.com/vercel-labs/screen-relay) 操作 Windows、macOS 或 Linux 上的本机、远程与虚拟桌面。在这个远程 Windows 桌面演示中，Agent 新建 `README.txt`，在记事本里写入网址，再核对文件名和完整网址。
+
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e2c4ab5f-9780-46f4-a8e1-8480e5669d1d" controls width="100%"></video></td></tr>
+</table>
+
+[连接远程桌面并运行第一个测试 →](./packages/screen-relay/README.zh.md)
 
 ### 🤝 欢迎贡献你的成功案例
 
@@ -145,7 +174,9 @@ iOS AirLink 与 MG400 服务会同时托管多台设备，每台设备的地址�
 | --- | --- |
 | [`mg400-service`](./packages/robot-arm/mg400-service/README.zh.md) | DOBOT MG400 设备服务，提供配置、校准和触屏操作 |
 | [`arm-kit`](./packages/robot-arm/arm-kit/README.zh.md) | 机械臂适配器接口，可用于接入自定义机械臂 |
-| [`ios-airlink`](./packages/ios-airlink/README.md) | 在 macOS 上连接和控制 iPhone 真机 |
+| [`screen-relay`](./packages/screen-relay/README.zh.md) | 通过 Midscene Connect 操作本机、远程或虚拟桌面 |
+| [`ios-airlink`](./packages/ios-airlink/README.zh.md) | 在 macOS 上连接和控制 iPhone 真机 |
+| [`ios-esp32`](./packages/ios-esp32/README.zh.md) | 基于 `esp32-iphone-agent` 硬件板子在 iPhone 真机上运行 Midscene E2E 测试 |
 | [`robotics-vision`](./packages/shared/vision/README.zh.md) | 跨平台摄像头采集、ArUco 屏幕标定与透视校正 |
 
 ## 🤝 参与贡献
@@ -156,6 +187,8 @@ iOS AirLink 与 MG400 服务会同时托管多台设备，每台设备的地址�
 
 - 特别感谢来自社区的贡献者 [阿维塔科技 Robotic 团队](https://www.avatr.com)：主导研发了机械臂物理触屏自动化方案的核心架构、相机标定与运动控制能力，并在真实车载座舱测试场景中完成了全面落地验证。
 - iOS AirLink 的部分蓝牙 HID 描述符改编自 [iphone-use](https://github.com/xhoantran/iphone-use)。
+- `ios-esp32` 的底层设备能力，包括屏幕采集与蓝牙 HID 控制，均来自开源项目 [esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent)。
+- `@midscene/screen-relay` 的底层桌面截图与键鼠控制能力来自开源项目 [screen-relay](https://github.com/vercel-labs/screen-relay)。
 
 ## 📖 许可证
 

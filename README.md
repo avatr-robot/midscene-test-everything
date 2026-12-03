@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/web-infra-dev/midscene-test-everything/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/web-infra-dev/midscene-test-everything/ci.yml?branch=main&label=CI&style=flat-square&color=00a8f0" alt="CI" /></a>
-  <a href="https://github.com/web-infra-dev/midscene/tree/main/packages/connect"><img src="https://img.shields.io/badge/Docs-Midscene%20Connect-00a8f0?style=flat-square" alt="Docs" /></a>
+  <a href="https://www.midscenejs.com/zh/midscene-connect"><img src="https://img.shields.io/badge/Docs-Midscene%20Connect-00a8f0?style=flat-square" alt="Docs" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-00a8f0?style=flat-square" alt="License" /></a>
   <a href="./package.json"><img src="https://img.shields.io/badge/Node.js-%5E20.19%20%7C%7C%20%5E22.12%20%7C%7C%20%3E%3D24-00a8f0?style=flat-square" alt="Node.js" /></a>
   <a href="https://midscenejs.com/"><img src="https://badge.midscenejs.com/by-midscene" alt="E2E by Midscene.js" /></a>
@@ -39,8 +39,16 @@ Automate physical touchscreens (car cockpits, industrial panels) via a robotic a
 - **Modular Arm SDK ([`arm-kit`](./packages/robot-arm/arm-kit/README.md))**: Pluggable interface to connect and control any robotic arm.
 - **End-to-End Reference Demo**: Ready-to-run setup based on the **DOBOT MG400**.
 
-<!-- TODO: Replace with the robot arm demo video (upload to GitHub to get a user-attachments URL). -->
-> 🎥 _Video placeholder: robot arm demo coming soon._
+<table>
+  <tr>
+    <th width="50%">DOBOT MG400 demo</th>
+    <th width="50%">The AVATR story</th>
+  </tr>
+  <tr>
+    <td><video src="https://github.com/user-attachments/assets/a8946f0f-245d-48aa-832e-8d77eb700bca" controls width="100%"></video></td>
+    <td><video src="https://github.com/user-attachments/assets/d7a7594c-bd23-4354-a762-d6f727ecc6ef" controls width="100%"></video></td>
+  </tr>
+</table>
 
 > [!NOTE]
 > **Special thanks to our community contributor — [AVATR Robotic team](https://www.avatr.com)**
@@ -53,10 +61,31 @@ Automate physical touchscreens (car cockpits, industrial panels) via a robotic a
 
 Run automated tests on physical iPhones over Mac Bluetooth HID with zero jailbreak or Developer Mode. Uses USB, AirPlay, or cameras for screen capture.
 
-<!-- TODO: Replace with the iOS AirLink demo video (upload to GitHub to get a user-attachments URL). -->
-> 🎥 _Video placeholder: iOS AirLink demo coming soon._
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e70a21f8-5b75-47c3-a2ae-895a7ee09e42" controls width="100%"></video></td></tr>
+</table>
 
 Get started: [`ios-airlink`](./packages/ios-airlink/README.md)
+
+### 📱 ESP32 × Physical iPhone
+
+With [esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent), you can run Midscene end-to-end tests on a physical iPhone without jailbreaking it or enabling Developer Mode.
+
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/85f0fa37-1629-4aab-9c3d-3fbcec7fcec2" controls width="100%"></video></td></tr>
+</table>
+
+[Set up the board and run your first test →](./packages/ios-esp32/README.md)
+
+### 🖥️ Screen Relay × Remote Desktop
+
+Midscene Connect uses [screen-relay](https://github.com/vercel-labs/screen-relay) to control local, remote, or virtual desktops across Windows, macOS, and Linux. In this demo on a remote Windows desktop, the agent creates `README.txt`, writes a URL in Notepad, then checks the filename and the full URL.
+
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e2c4ab5f-9780-46f4-a8e1-8480e5669d1d" controls width="100%"></video></td></tr>
+</table>
+
+[Connect a remote desktop and run your first test →](./packages/screen-relay/README.md)
 
 ### 🤝 Showcase your solution
 
@@ -149,7 +178,9 @@ iOS AirLink and the MG400 service host many devices. Each one is at `http://<hos
 | --- | --- |
 | [`mg400-service`](./packages/robot-arm/mg400-service/README.md) | DOBOT MG400 device service, including setup, calibration, and touchscreen control |
 | [`arm-kit`](./packages/robot-arm/arm-kit/README.md) | Adapter API for integrating custom robot arms |
+| [`screen-relay`](./packages/screen-relay/README.md) | Connect a local, remote, or virtual desktop to Midscene Connect |
 | [`ios-airlink`](./packages/ios-airlink/README.md) | Connect to and control physical iPhones from macOS |
+| [`ios-esp32`](./packages/ios-esp32/README.md) | Run Midscene E2E tests on real iPhones via an `esp32-iphone-agent` board |
 | [`robotics-vision`](./packages/shared/vision/README.md) | Cross-platform camera capture, ArUco screen calibration, and perspective correction |
 
 ## 🤝 Contributing
@@ -160,6 +191,8 @@ See the [contributing guide](./CONTRIBUTING.md) for local setup and development 
 
 - Special thanks to our community contributor, the [AVATR Robotic team](https://www.avatr.com), who spearheaded the development of the core architecture, camera calibration, and motion control for this physical testing solution, thoroughly validating it in real-world automotive cockpit scenarios.
 - [iphone-use](https://github.com/xhoantran/iphone-use) is the source of parts of the Bluetooth HID descriptors used in iOS AirLink.
+- The open-source [esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent) project provides all the low-level device capabilities in `ios-esp32`, including screen capture and Bluetooth HID control.
+- [screen-relay](https://github.com/vercel-labs/screen-relay) provides the desktop screen capture and mouse/keyboard input backend used by `@midscene/screen-relay`.
 
 ## 📖 License
 

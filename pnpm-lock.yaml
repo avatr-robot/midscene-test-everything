@@ -42,17 +42,17 @@ importers:
   examples:
     dependencies:
       '@midscene/connect':
-        specifier: 1.18.3-beta-20261124111518.0
-        version: 1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)(ws@8.22.1)
 
   packages/ios-airlink:
     dependencies:
       '@midscene/connect':
-        specifier: 1.18.3-beta-20261124111518.0
-        version: 1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)(ws@8.22.1)
       '@midscene/core':
-        specifier: 1.17.5
-        version: 1.17.5(ws@8.22.1)
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)(ws@8.22.1)
       '@midscene/robotics-shared':
         specifier: workspace:*
         version: link:../shared/utils
@@ -60,8 +60,8 @@ importers:
         specifier: workspace:*
         version: link:../shared/vision
       '@midscene/shared':
-        specifier: 1.17.5
-        version: 1.17.5
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)
       '@techstark/opencv-js':
         specifier: 5.0.0-release.1
         version: 5.0.0-release.1
@@ -127,6 +127,37 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  packages/ios-esp32:
+    dependencies:
+      '@clack/prompts':
+        specifier: ^0.11.0
+        version: 0.11.0
+      '@midscene/connect':
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)(ws@8.22.1)
+      '@midscene/robotics-shared':
+        specifier: workspace:*
+        version: link:../shared/utils
+      chalk:
+        specifier: 5.6.2
+        version: 5.6.2
+      execa:
+        specifier: 8.0.1
+        version: 8.0.1
+    devDependencies:
+      '@rslib/core':
+        specifier: ^0.18.3
+        version: 0.18.6(typescript@5.9.3)
+      '@rstest/core':
+        specifier: 0.12.0
+        version: 0.12.0(core-js@3.47.0)
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
   packages/robot-arm/adapter-mg400:
     dependencies:
       '@awo00/smb2':
@@ -136,8 +167,8 @@ importers:
         specifier: workspace:*
         version: link:../arm-kit
       '@midscene/shared':
-        specifier: 1.17.5
-        version: 1.17.5
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)
     devDependencies:
       '@rslib/core':
         specifier: ^0.18.3
@@ -161,8 +192,8 @@ importers:
         specifier: workspace:*
         version: link:../../shared/vision
       '@midscene/shared':
-        specifier: 1.17.5
-        version: 1.17.5
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)
       js-aruco2:
         specifier: 2.0.0
         version: 2.0.0
@@ -210,8 +241,8 @@ importers:
         specifier: workspace:*
         version: link:../../shared/vision
       '@midscene/shared':
-        specifier: 1.17.5
-        version: 1.17.5
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)
       antd:
         specifier: ^5.21.6
         version: 5.29.3(date-fns@2.30.0)(moment@2.31.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
@@ -271,6 +302,31 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  packages/screen-relay:
+    dependencies:
+      '@midscene/connect':
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)(ws@8.22.1)
+      '@midscene/robotics-shared':
+        specifier: workspace:*
+        version: link:../shared/utils
+      screen-relay:
+        specifier: 0.1.5
+        version: 0.1.5
+    devDependencies:
+      '@rslib/core':
+        specifier: ^0.18.3
+        version: 0.18.6(typescript@5.9.3)
+      '@rstest/core':
+        specifier: 0.12.0
+        version: 0.12.0(core-js@3.47.0)
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
   packages/shared/preview-controls:
     devDependencies:
       '@types/react':
@@ -286,8 +342,14 @@ importers:
   packages/shared/utils:
     dependencies:
       '@midscene/connect':
-        specifier: 1.18.3-beta-20261124111518.0
-        version: 1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)
+        specifier: 1.19.0
+        version: 1.19.0(@types/node@22.20.5)(ws@8.22.1)
+      chalk:
+        specifier: 5.6.2
+        version: 5.6.2
+      commander:
+        specifier: 13.1.0
+        version: 13.1.0
     devDependencies:
       '@rslib/core':
         specifier: ^0.18.3
@@ -573,8 +635,16 @@ packages:
   '@clack/core@0.5.0':
     resolution: {integrity: sha512-p3y0FIOwaYRUPRcMO7+dlmLh8PSRcrjuTndsiA0WAFbWES0mLZlrjVoBRZ9DzkPFJZG6KGkJmoEAY0ZcVWTkow==}
 
+  '@clack/core@1.6.0':
+    resolution: {integrity: sha512-4GZynIB2IIe431odxesswvWTCP6orvqd6e2b07b3VFWBQRqUqIHc/EPIZwFoKS692QBp+ooPuXKaJV8g4kXuYA==}
+    engines: {node: '>= 20.12.0'}
+
   '@clack/prompts@0.11.0':
     resolution: {integrity: sha512-pMN5FcrEw9hUkZA4f+zLlzivQSeQf5dRGJjSUbvVYDLvpKCdQx5OaknvKzgbtXOizhP+SJJJjqEbOe55uKKfAw==}
+
+  '@clack/prompts@1.9.0':
+    resolution: {integrity: sha512-tEj8X2No2A1c9NDnZECxiiJ8TP3vmFlN9tLlLeSaMqVW4tUmVG2R4qpv/eP4zymWxnymYLkLcIYVV0VcWj3RCQ==}
+    engines: {node: '>= 20.12.0'}
 
   '@commitlint/cli@19.8.0':
     resolution: {integrity: sha512-t/fCrLVu+Ru01h0DtlgHZXbHV2Y8gKocTR5elDOqIRUzQd0/6hpt2VIWOj9b3NDo7y4/gfxeR2zRtXq/qO6iUg==}
@@ -1166,26 +1236,19 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@midscene/connect@1.18.3-beta-20261124111518.0':
-    resolution: {integrity: sha512-o7wwCDLqboq7oihwqf1w+/ohbFICeonPfAd9tfy2R1t/XVlgaP1BfQ7DixxUlxzXDzclOu9EHN6NxFwTZAe+tg==}
+  '@midscene/connect@1.19.0':
+    resolution: {integrity: sha512-ysBM/vz5oBXrdudsFmUuw5SphP2HZx/RkxfA+Wkrf8sYLuLF8Go02iQZonxStY4vCO1uOGaoca9y1UJdMrEyWg==}
     hasBin: true
 
-  '@midscene/core@1.17.5':
-    resolution: {integrity: sha512-derdy8fqJPqb6qzYr7samUy9YuaN51vYX6E5+zVY2SCDa0/LF4gdnUcV9FSbeDtvgA1/B5pgvlDzhL082iYYyw==}
-    engines: {node: '>=18.19.0'}
-
-  '@midscene/core@1.18.3-beta-20261124111518.0':
-    resolution: {integrity: sha512-UcbuJqlLStFLRHXNbPR3QzWF58cfA6iYWbeNLhJIcCWfqRSYNvomNdbmYhidhPZhKiDFC8a9vC1MZY9TBCV2dA==}
+  '@midscene/core@1.19.0':
+    resolution: {integrity: sha512-L253ypXbchfh+eErucjs+s0RV8GwzOWJwQmPjIFlv84YdxWlKqyQNJxQ5vMU0A0KZybbWNw2bF3X7ZkEz1aGyQ==}
     engines: {node: ^20.19.0 || ^22.12.0 || >=24.0.0}
 
-  '@midscene/playground@1.18.3-beta-20261124111518.0':
-    resolution: {integrity: sha512-iue+QJlNoV9QiFAwZdmHm67D+mHPgSoiZrMZq/+VL9LxfjJejvLjpoRMIvGaHtJmhgkBhq5xMdIDzVGa/xHWow==}
+  '@midscene/playground@1.19.0':
+    resolution: {integrity: sha512-rwn3jrmjxTxGnUOKoCJPvHOhfzXBn2e2CgdqFI0v+8tXdi7jLef3fDMsk5rWEc3L2w73r88OqJBf5/hW4ufLpA==}
 
-  '@midscene/shared@1.17.5':
-    resolution: {integrity: sha512-i9ttdqZTzYa4odXzmND/auryFrppdxbdald/UqtsgXV90CG6gLnAXk3hIAx4qR/zIYTWCW+Xq3bRt0B83ZrpBw==}
-
-  '@midscene/shared@1.18.3-beta-20261124111518.0':
-    resolution: {integrity: sha512-Du9Qty/MCj9Uln/0mJTjU4vWUuqd3bAzpRltasroTJ0lnOimjyatMgitZ4xzL9XyLxe9v7lrdzaoN/d9SLSeIg==}
+  '@midscene/shared@1.19.0':
+    resolution: {integrity: sha512-/6X5rwpneCnZAreuneF51Me5fBQ9UPQbwOxy8PO50gH/hjPJaij4iJyKRuaqYDU9OMt3uJbaDSclcVxVJhl6tw==}
     engines: {node: ^20.19.0 || ^22.12.0 || >=24.0.0}
 
   '@module-federation/error-codes@0.22.0':
@@ -1745,6 +1808,10 @@ packages:
 
   '@ui-tars/shared@1.2.3':
     resolution: {integrity: sha512-6FgmBq21M8zB1OemH24+YbMX/H8l/2e2FlBcrVmvc2UqRPBy69UCzZ4dQCe8JIwA4FstHDCmv6a6CrZ/NeNa3g==}
+
+  '@vercel/detect-agent@1.2.7':
+    resolution: {integrity: sha512-5tWaC9V+u4SHcSMKBz9FQb3Dhl/1A2lQ6QqHovu8uQeb8dTyjEevpJMANm/uQEn/usYB63fpdjWYjkJ8/bGtjA==}
+    engines: {node: '>=14'}
 
   '@webgpu/types@0.1.74':
     resolution: {integrity: sha512-lgiI4hbuLcI9unnm2cL/tvCaQU45dp0xcLWJh5uB/9MBGvIA4F8XIk7nSiBeg+K4xWGYwgZKn80LmERI5CxoTA==}
@@ -2441,8 +2508,17 @@ packages:
   fast-deep-equal@3.1.3:
     resolution: {integrity: sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q==}
 
+  fast-string-truncated-width@3.0.3:
+    resolution: {integrity: sha512-0jjjIEL6+0jag3l2XWWizO64/aZVtpiGE3t0Zgqxv0DPuxiMjvB3M24fCyhZUO4KomJQPj3LTSUnDP3GpdwC0g==}
+
+  fast-string-width@3.0.2:
+    resolution: {integrity: sha512-gX8LrtNEI5hq8DVUfRQMbr5lpaS4nMIWV+7XEbXk2b8kiQIizgnlr12B4dA3ZEx3308ze0O4Q1R+cHts8kyUJg==}
+
   fast-uri@3.1.9:
     resolution: {integrity: sha512-hS/0Wt3Ya043oKXs0sIxrMpKQITXhMLIrVAKKXi4gozGC9v7YRWVnXIZzjNPTO02M9BdxLCWqK1yRXgNziVyJQ==}
+
+  fast-wrap-ansi@0.2.2:
+    resolution: {integrity: sha512-7F2Fl+TjRSenLqlU3UjSH0iyqopqoZIu7eZVpEirP2g1GtWa2G/ecEmBdgz31+Mxr+ELclgg6sokpSFIQiZ02Q==}
 
   fdir@6.5.0:
     resolution: {integrity: sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==}
@@ -2455,6 +2531,7 @@ packages:
 
   fetch-socks@1.3.3:
     resolution: {integrity: sha512-jI22jzTf7x3GAcUoZARwuxKBPotb3PFkemVWqxlF2qV55FhRytRJrn95HeLoUMq2vkIbY3aQqNYytvZKqUoMaQ==}
+    deprecated: Package no longer supported. Contact Support at https://www.npmjs.com/support for more info.
 
   fflate@0.8.3:
     resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
@@ -2945,10 +3022,6 @@ packages:
 
   lru-cache@5.1.1:
     resolution: {integrity: sha512-KpNARQA3Iwv+jTA0utUVVbrh+Jlrr1Fv0e56GGzAFOXN7dk/FviaDW8LHmK52DlcH4WP2n6gI8vN1aesBFgo9w==}
-
-  lru-cache@6.0.0:
-    resolution: {integrity: sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA==}
-    engines: {node: '>=10'}
 
   lucide-react@0.553.0:
     resolution: {integrity: sha512-BRgX5zrWmNy/lkVAe0dXBgd7XQdZ3HTf+Hwe3c9WK6dqgnj9h+hxV+MDncM88xDWlCq27+TKvHGE70ViODNILw==}
@@ -3773,16 +3846,16 @@ packages:
   scheduler@0.23.2:
     resolution: {integrity: sha512-UOShsPwz7NrMUqhR6t0hWjFduvOzbtv7toDH1/hIrfRNIDBnnBWd0CwJTGvTpngVlmwGCdP9/Zl/tVrDqcuYzQ==}
 
+  screen-relay@0.1.5:
+    resolution: {integrity: sha512-g0ovySxoYBe6beHO1WiJkx5rKDPl7UdDf2FnQfh1oVjRxsHakEl9HVzQ6VU7FBZMjVuquteZEOU6KnIbYP3s4Q==}
+    engines: {node: '>=22'}
+    hasBin: true
+
   scroll-into-view-if-needed@3.1.0:
     resolution: {integrity: sha512-49oNpRjWRvnU8NyGVmUaYG4jtTkNonFZI86MmGRDqBphEK2EXT9gdEUoQPZhuBM8yWHxCWbobltqYO5M4XrUvQ==}
 
   semver@6.3.2:
     resolution: {integrity: sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==}
-    hasBin: true
-
-  semver@7.5.2:
-    resolution: {integrity: sha512-SoftuTROv/cRjCze/scjGyiDtcUyxw1rgYQSZY7XTmtR5hX+dm76iDbTH8TkLPHCQmlbQVSSbNZCPM2hb0knnQ==}
-    engines: {node: '>=10'}
     hasBin: true
 
   semver@7.8.6:
@@ -3859,6 +3932,10 @@ packages:
 
   sisteransi@1.0.5:
     resolution: {integrity: sha512-bLGGlR1QxBcynn2d5YmDX4MGjlZvy2MRBDRNHLJ8VI6l6+9FUiyTFNJ0IveOSP0bcXgVDPRcfGqA0pjaqUpfVg==}
+
+  sisteransi@2.0.1:
+    resolution: {integrity: sha512-Xeg0ma58PRiVJnAZKotI4Re8LKcjRIvle3ynYviPguyb7NVYgMqnhCf0zQxxkKj26vxL0ZPsC9cicDyRDeZbwA==}
+    engines: {node: '>=20'}
 
   slice-ansi@5.0.0:
     resolution: {integrity: sha512-FC+lgizVPfie0kkhqUScwRu1O/lF6NOgJmlCgK+/LYxDCTk8sGelYaHDhFcDN+Sn3Cv+3VSa4Byeo+IMCzpMgQ==}
@@ -4060,10 +4137,6 @@ packages:
   undici-types@6.21.0:
     resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
 
-  undici@6.29.1:
-    resolution: {integrity: sha512-EvRlUt/QqAEvXdQeRMYUfwOQsfzpDztykrG2owGEE/rBOBoYv9uF39ZzsNDh4lTFHhTr2XOZjKkYgueD12ZmGA==}
-    engines: {node: '>=18.17'}
-
   undici@7.30.2:
     resolution: {integrity: sha512-mLyPQnHwUxaM/rideoK/+KL8DaAJLRl4aBCfmX444aCSLnIaomqPLtNRe2jdCYcsk5wZzXrDIQC8ZeYNRAYyIA==}
     engines: {node: '>=20.18.1'}
@@ -4107,10 +4180,6 @@ packages:
   utils-merge@1.0.1:
     resolution: {integrity: sha512-pMZTvIkT1d+TFGvDOqodOclx0QWkkgi6Tdoa8gC8ffGAAqz9pzPTZWAybbsHHoED/ztMtkv/VoYTYyShUn81hA==}
     engines: {node: '>= 0.4.0'}
-
-  uuid@11.1.0:
-    resolution: {integrity: sha512-0/A9rDy9P7cJ+8w1c9WD9V//9Wj15Ce2MPz8Ri6032usz+NfePxx5AcN3bN+r6ZL6jEo066/yNYB3tn4pQEx+A==}
-    hasBin: true
 
   uuid@11.1.1:
     resolution: {integrity: sha512-vIYxrBCC/N/K+Js3qSN88go7kIfNPssr/hHCesKCQNAjmgvYS2oqr69kIufEG+O4+PfezOH4EbIeHCfFov8ZgQ==}
@@ -4168,9 +4237,6 @@ packages:
 
   yallist@3.1.1:
     resolution: {integrity: sha512-a4UGQaWPH59mOXUYnAG2ewncQS4i4F43Tv3JoAM+s2VDAmS9NsK8GpDMLrCHPksFT7h3K6TOoUNn2pb7RoXx4g==}
-
-  yallist@4.0.0:
-    resolution: {integrity: sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A==}
 
   yaml@2.9.1:
     resolution: {integrity: sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==}
@@ -4451,11 +4517,24 @@ snapshots:
       picocolors: 1.1.1
       sisteransi: 1.0.5
 
+  '@clack/core@1.6.0':
+    dependencies:
+      fast-string-width: 3.0.2
+      fast-wrap-ansi: 0.2.2
+      sisteransi: 2.0.1
+
   '@clack/prompts@0.11.0':
     dependencies:
       '@clack/core': 0.5.0
       picocolors: 1.1.1
       sisteransi: 1.0.5
+
+  '@clack/prompts@1.9.0':
+    dependencies:
+      '@clack/core': 1.6.0
+      fast-string-width: 3.0.2
+      fast-wrap-ansi: 0.2.2
+      sisteransi: 2.0.1
 
   '@commitlint/cli@19.8.0(@types/node@22.20.5)(typescript@5.9.3)':
     dependencies:
@@ -4924,11 +5003,11 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@midscene/connect@1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)':
+  '@midscene/connect@1.19.0(@types/node@22.20.5)(ws@8.22.1)':
     dependencies:
-      '@midscene/core': 1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)
-      '@midscene/playground': 1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)
-      '@midscene/shared': 1.18.3-beta-20261124111518.0(@types/node@22.20.5)
+      '@midscene/core': 1.19.0(@types/node@22.20.5)(ws@8.22.1)
+      '@midscene/playground': 1.19.0(@types/node@22.20.5)(ws@8.22.1)
+      '@midscene/shared': 1.19.0(@types/node@22.20.5)
       swagger-ui-dist: 5.34.1
       zod: 3.25.76
     transitivePeerDependencies:
@@ -4936,29 +5015,9 @@ snapshots:
       - supports-color
       - ws
 
-  '@midscene/core@1.17.5(ws@8.22.1)':
+  '@midscene/core@1.19.0(@types/node@22.20.5)(ws@8.22.1)':
     dependencies:
-      '@midscene/shared': 1.17.5
-      '@ui-tars/action-parser': 1.2.3
-      dayjs: 1.11.23
-      dotenv: 16.4.7
-      fetch-socks: 1.3.3
-      jose: 5.9.6
-      js-yaml: 4.1.0
-      jsonrepair: 3.15.0
-      mdast-util-from-markdown: 2.1.0
-      mdast-util-to-markdown: 2.2.2
-      openai: 6.3.0(ws@8.22.1)(zod@3.25.76)
-      semver: 7.5.2
-      undici: 6.29.1
-      zod: 3.25.76
-    transitivePeerDependencies:
-      - supports-color
-      - ws
-
-  '@midscene/core@1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)':
-    dependencies:
-      '@midscene/shared': 1.18.3-beta-20261124111518.0(@types/node@22.20.5)
+      '@midscene/shared': 1.19.0(@types/node@22.20.5)
       '@ui-tars/action-parser': 1.2.3
       dayjs: 1.11.23
       dotenv: 16.4.7
@@ -4978,10 +5037,10 @@ snapshots:
       - supports-color
       - ws
 
-  '@midscene/playground@1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)':
+  '@midscene/playground@1.19.0(@types/node@22.20.5)(ws@8.22.1)':
     dependencies:
-      '@midscene/core': 1.18.3-beta-20261124111518.0(@types/node@22.20.5)(ws@8.22.1)
-      '@midscene/shared': 1.18.3-beta-20261124111518.0(@types/node@22.20.5)
+      '@midscene/core': 1.19.0(@types/node@22.20.5)(ws@8.22.1)
+      '@midscene/shared': 1.19.0(@types/node@22.20.5)
       cors: 2.8.6
       dotenv: 16.4.7
       express: 4.22.3
@@ -4992,19 +5051,7 @@ snapshots:
       - supports-color
       - ws
 
-  '@midscene/shared@1.17.5':
-    dependencies:
-      '@silvia-odwyer/photon': 0.3.3
-      debug: 4.4.0
-      dotenv: 16.4.7
-      js-sha256: 0.11.0
-      sharp: 0.34.5
-      uuid: 11.1.0
-      zod: 3.25.76
-    transitivePeerDependencies:
-      - supports-color
-
-  '@midscene/shared@1.18.3-beta-20261124111518.0(@types/node@22.20.5)':
+  '@midscene/shared@1.19.0(@types/node@22.20.5)':
     dependencies:
       '@silvia-odwyer/photon': 0.3.3
       debug: 4.4.0
@@ -5612,6 +5659,8 @@ snapshots:
       lodash.isnumber: 3.0.3
 
   '@ui-tars/shared@1.2.3': {}
+
+  '@vercel/detect-agent@1.2.7': {}
 
   '@webgpu/types@0.1.74': {}
 
@@ -6453,7 +6502,17 @@ snapshots:
 
   fast-deep-equal@3.1.3: {}
 
+  fast-string-truncated-width@3.0.3: {}
+
+  fast-string-width@3.0.2:
+    dependencies:
+      fast-string-truncated-width: 3.0.3
+
   fast-uri@3.1.9: {}
+
+  fast-wrap-ansi@0.2.2:
+    dependencies:
+      fast-string-width: 3.0.2
 
   fdir@6.5.0(picomatch@4.0.7):
     optionalDependencies:
@@ -6909,10 +6968,6 @@ snapshots:
   lru-cache@5.1.1:
     dependencies:
       yallist: 3.1.1
-
-  lru-cache@6.0.0:
-    dependencies:
-      yallist: 4.0.0
 
   lucide-react@0.553.0(react@18.3.1):
     dependencies:
@@ -7935,15 +7990,17 @@ snapshots:
     dependencies:
       loose-envify: 1.4.0
 
+  screen-relay@0.1.5:
+    dependencies:
+      '@clack/prompts': 1.9.0
+      '@vercel/detect-agent': 1.2.7
+      yaml: 2.9.1
+
   scroll-into-view-if-needed@3.1.0:
     dependencies:
       compute-scroll-into-view: 3.1.1
 
   semver@6.3.2: {}
-
-  semver@7.5.2:
-    dependencies:
-      lru-cache: 6.0.0
 
   semver@7.8.6: {}
 
@@ -8096,6 +8153,8 @@ snapshots:
   signal-exit@4.1.0: {}
 
   sisteransi@1.0.5: {}
+
+  sisteransi@2.0.1: {}
 
   slice-ansi@5.0.0:
     dependencies:
@@ -8295,8 +8354,6 @@ snapshots:
 
   undici-types@6.21.0: {}
 
-  undici@6.29.1: {}
-
   undici@7.30.2: {}
 
   unicorn-magic@0.1.0: {}
@@ -8345,8 +8402,6 @@ snapshots:
 
   utils-merge@1.0.1: {}
 
-  uuid@11.1.0: {}
-
   uuid@11.1.1: {}
 
   vary@1.1.2: {}
@@ -8392,8 +8447,6 @@ snapshots:
   y18n@5.0.8: {}
 
   yallist@3.1.1: {}
-
-  yallist@4.0.0: {}
 
   yaml@2.9.1: {}
 
