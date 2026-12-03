@@ -5,11 +5,18 @@ import {
   hasScreenMapping,
 } from '@midscene/arm-kit';
 import { controllerRuntime } from '@midscene/arm-kit/internal/controller-runtime';
-import type { ProfileData } from '@midscene/robotics-shared/contracts';
+import { applyHomography } from '@midscene/robotics-shared/camera/vision-geometry';
+import type {
+  InstallationEnvelope,
+  ProfileData,
+} from '@midscene/robotics-shared/contracts';
 import type { PlaygroundDevices } from './devices.js';
 import {
+  type TwinCameraPose,
+  type TwinCameraProbeSample,
   type TwinCameraScreenSample,
   estimateCameraPose,
+  estimateProbeCameraPose,
 } from './twin-camera.js';
 import { visualScreenOriginMm, visualTipOffsetMm } from './twin-geometry.js';
 import type {
@@ -36,6 +43,131 @@ const C922_BODY = {
 };
 
 type ScreenTarget = ReturnType<PlaygroundDevices['screens']>[number];
+type TwinStore = ReturnType<typeof controllerRuntime>['profileStore'];
+type CameraSettings = NonNullable<
+  Awaited<ReturnType<PlaygroundDevices['cameras']['cameraPreferences']>>
+>;
+type CameraSource = {
+  name: string;
+  robotProfileId: string;
+  toolProfileId: string;
+  samples: TwinCameraScreenSample[];
+};
+
+function cameraSnapshot(
+  id: string,
+  name: string,
+  role: TwinCameraSnapshot['role'],
+  pose: TwinCameraPose,
+): TwinCameraSnapshot {
+  return { id, name, role, ...C922_BODY, ...pose, source: 'estimated' };
+}
+
+/** Older installations may only have the measured probe-plane homography. */
+function envelopeProbeSamples(
+  envelope: InstallationEnvelope,
+  sideCameraId: string,
+): TwinCameraProbeSample[] {
+  const camera = envelope.cameras.find(
+    (entry) => entry.role === 'side' && entry.cameraId === sideCameraId,
+  );
+  const probe = envelope.probe;
+  const h = camera?.probeHomography;
+  const reference = camera?.probeReference;
+  if (!h || !reference || !probe) return [];
+  const half = probe.spanMm / (2 * Math.SQRT2);
+  const depth = ({ x, y }: { x: number; y: number }) =>
+    h[6] * x + h[7] * y + h[8];
+  const referenceDepth = depth(reference);
+  const samples: TwinCameraProbeSample[] = [];
+  for (const dx of [-half, half]) {
+    for (const dy of [-half, half]) {
+      const tip = {
+        x: reference.x + dx,
+        y: reference.y + dy,
+        z: probe.planeZmm,
+      };
+      if (!(depth(tip) / referenceDepth > 0.1)) return [];
+      samples.push({ tip, side: applyHomography(h, tip) });
+    }
+  }
+  return samples;
+}
+
+async function eyeLevelCameraSnapshot(
+  devices: PlaygroundDevices,
+  store: TwinStore,
+  data: ProfileData,
+  cameraId: string,
+  source: CameraSource,
+  overheadSettings: CameraSettings,
+): Promise<TwinCameraSnapshot | undefined> {
+  const side = await devices.dualCameraScreens.sideCamera(cameraId);
+  if (!side) return;
+  const session = devices.entries.get(side.id)?.camera;
+  if (!session || !C922_NAME.test(session.camera.name)) return;
+
+  const sideSettings = await devices.cameras.cameraPreferences(side.id);
+  if (sideSettings?.label !== 'front') return;
+  const { width, height } = session.stream.getInfo();
+  const screen = source.samples[0];
+  const scope = {
+    robotProfileId: source.robotProfileId,
+    toolProfileId: source.toolProfileId,
+    cameraId,
+  };
+  const sideSize = {
+    width,
+    height,
+    horizontalFlip: sideSettings.horizontalFlip,
+    verticalFlip: sideSettings.verticalFlip,
+  };
+  const probes = store.installationCameraProbes({
+    ...scope,
+    sideCameraId: side.id,
+    overheadSize: {
+      width: screen.correction.sourceWidth,
+      height: screen.correction.sourceHeight,
+      horizontalFlip: overheadSettings.horizontalFlip,
+      verticalFlip: overheadSettings.verticalFlip,
+    },
+    sideSize,
+  });
+  const tool = store.getTool(scope.toolProfileId);
+  const fit = (samples: readonly TwinCameraProbeSample[]) =>
+    estimateProbeCameraPose(
+      samples.map(({ tip, side }) => ({
+        tip: visualScreenOriginMm(tip, tool),
+        side,
+      })),
+      sideSize,
+      source.samples,
+    );
+  for (const probe of probes) {
+    const pose = fit(probe.samples);
+    if (pose) return cameraSnapshot(side.id, side.name, 'eye-level', pose);
+  }
+  // A newer record also carries the capture dimensions and flips. Avoid an
+  // unversioned fallback when that record cannot be used with this setup.
+  if (
+    data.installationCameraProbes?.some(
+      (probe) =>
+        probe.cameraId === cameraId &&
+        probe.sideCameraId === side.id &&
+        probe.robotProfileId === scope.robotProfileId &&
+        probe.toolProfileId === scope.toolProfileId,
+    )
+  )
+    return;
+  const envelope = store.installationEnvelope(scope);
+  if (!envelope?.probe) return;
+  const pose = fit(envelopeProbeSamples(envelope, side.id));
+  if (pose)
+    return cameraSnapshot(side.id, side.name, 'eye-level', {
+      ...pose,
+      samples: envelope.probe.samples,
+    });
+}
 
 /**
  * Pick the calibration a target's screen can actually be drawn from.
@@ -100,8 +232,7 @@ export async function buildTwinScene(
   const screens: TwinScreenSnapshot[] = [];
   const skippedScreens: TwinSceneSnapshot['skippedScreens'] = [];
   let firstToolId: string | undefined;
-  const cameraSamples = new Map<string, TwinCameraScreenSample[]>();
-  const cameraNames = new Map<string, string>();
+  const cameraSources = new Map<string, CameraSource>();
 
   const skip = (target: ScreenTarget, reason: TwinBlockedReason) => {
     blocked.add(reason);
@@ -169,8 +300,13 @@ export async function buildTwinScene(
     // screen. Legacy page-frame calibrations would put the lens in the wrong
     // place, so they still draw screens but do not contribute a camera pose.
     if (calibration.geometryFrame === 'screen') {
-      const samples = cameraSamples.get(target.cameraId) ?? [];
-      samples.push({
+      const source = cameraSources.get(target.cameraId) ?? {
+        name: entry.camera.camera.name,
+        robotProfileId: calibration.robotProfileId,
+        toolProfileId: calibration.toolProfileId,
+        samples: [],
+      };
+      source.samples.push({
         calibration: {
           origin: originMm,
           xAxis: { ...calibration.xAxis },
@@ -182,8 +318,7 @@ export async function buildTwinScene(
         },
         correction,
       });
-      cameraSamples.set(target.cameraId, samples);
-      cameraNames.set(target.cameraId, entry.camera.camera.name);
+      cameraSources.set(target.cameraId, source);
     }
   }
 
@@ -195,28 +330,44 @@ export async function buildTwinScene(
   }
   const toolId = data.workstation?.toolProfileId ?? firstToolId;
   const tool = data.tools?.find((entry) => entry.id === toolId);
-  const cameraEntry = [...cameraSamples.entries()].find(([cameraId]) =>
-    C922_NAME.test(cameraNames.get(cameraId) ?? ''),
+  const sources = await Promise.all(
+    [...cameraSources].map(async ([id, source]) => ({
+      id,
+      source,
+      settings: await devices.cameras.cameraPreferences(id),
+    })),
+  );
+  const cameraEntry = sources.find(
+    ({ source, settings }) =>
+      settings?.label !== 'front' && C922_NAME.test(source.name),
   );
   const cameraPose = cameraEntry
-    ? estimateCameraPose(cameraEntry[1])
+    ? estimateCameraPose(cameraEntry.source.samples)
     : undefined;
-  const camera: TwinCameraSnapshot | undefined =
+  const camera =
     cameraEntry && cameraPose
-      ? {
-          id: cameraEntry[0],
-          name: cameraNames.get(cameraEntry[0]) ?? 'C922 camera',
-          modelUrl: C922_BODY.modelUrl,
-          assetUnits: C922_BODY.assetUnits,
-          lensOffsetMm: { ...C922_BODY.lensOffsetMm },
-          positionMm: { ...cameraPose.positionMm },
-          quaternion: { ...cameraPose.quaternion },
-          frameCornersMm: cameraPose.frameCornersMm,
-          source: 'estimated',
-          residualPx: cameraPose.residualPx,
-          samples: cameraPose.samples,
-        }
+      ? cameraSnapshot(
+          cameraEntry.id,
+          cameraEntry.source.name,
+          'overhead',
+          cameraPose,
+        )
       : undefined;
+  const cameras = camera ? [camera] : [];
+  for (const { id, source, settings } of sources) {
+    if (settings?.label !== 'top') continue;
+    const side = await eyeLevelCameraSnapshot(
+      devices,
+      runtime.profileStore,
+      data,
+      id,
+      source,
+      settings,
+    );
+    if (!side) continue;
+    cameras.push(side);
+    break;
+  }
 
   return {
     ready: Boolean(visual && screens.length),
@@ -239,6 +390,7 @@ export async function buildTwinScene(
         }
       : {}),
     ...(camera ? { camera } : {}),
+    cameras,
     screens,
     skippedScreens,
     generatedAt: new Date().toISOString(),

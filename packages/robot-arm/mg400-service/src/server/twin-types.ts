@@ -41,6 +41,7 @@ export interface TwinScreenSnapshot {
 export interface TwinCameraSnapshot {
   id: string;
   name: string;
+  role?: 'overhead' | 'eye-level';
   /** Body-only mesh; the source STL's folded stand is not part of the twin. */
   modelUrl: string;
   assetUnits: 'mm';
@@ -52,6 +53,8 @@ export interface TwinCameraSnapshot {
   quaternion: Quaternion;
   /** Raw frame boundary in lens-local mm (+Y forward), clockwise from top left. */
   frameCornersMm: [Vector3, Vector3, Vector3, Vector3];
+  /** Eye-level coverage on the screen plane in lens-local mm, in boundary order. */
+  screenFootprintMm?: Vector3[];
   source: 'estimated';
   residualPx: number;
   samples: number;
@@ -70,11 +73,10 @@ export interface TwinSceneSnapshot {
     offsetMm: Vector3;
     contactDirection: Vector3;
   };
-  /**
-   * Optional static camera prop. Omitted when the camera cannot be identified
-   * as the modelled C922 or when the screen quads do not support a stable fit.
-   */
+  /** Primary overhead camera for clients that read a single prop. */
   camera?: TwinCameraSnapshot;
+  /** C922 cameras whose observations support a stable pose estimate. */
+  cameras?: TwinCameraSnapshot[];
   screens: TwinScreenSnapshot[];
   /** Targets that exist but cannot be drawn, with the first blocking reason. */
   skippedScreens: { id: string; name: string; reason: TwinBlockedReason }[];

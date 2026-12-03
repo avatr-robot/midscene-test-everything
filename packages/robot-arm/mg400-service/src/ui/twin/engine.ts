@@ -7,6 +7,7 @@ import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeome
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type {
+  TwinCameraSnapshot,
   TwinSceneSnapshot,
   TwinScreenSnapshot,
 } from '../../server/twin-types.js';
@@ -109,7 +110,11 @@ export interface TwinStageOptions {
   onProgress?: (loaded: number, total: number) => void;
 }
 
-export type TwinViewPreset = 'default' | 'camera' | 'screen';
+export type TwinViewPreset =
+  | 'default'
+  | 'overhead-camera'
+  | 'eye-level-camera'
+  | 'screen';
 
 export interface TwinStage {
   setJoints: (values: number[]) => void;
@@ -222,11 +227,11 @@ export async function mountTwinStage(
   scene.add(robotRoot);
 
   const groups = new Map<string, THREE.Group>();
-  let cameraPropRoot: THREE.Group | undefined;
   const loader = new STLLoader();
-  const cameraProp = snapshot.camera;
+  const cameraProps =
+    snapshot.cameras ?? (snapshot.camera ? [snapshot.camera] : []);
   const total =
-    visual.links.filter((link) => link.mesh).length + (cameraProp ? 1 : 0);
+    visual.links.filter((link) => link.mesh).length + cameraProps.length;
   let loaded = 0;
   for (const link of visual.links) {
     const group = new THREE.Group();
@@ -424,68 +429,79 @@ export async function mountTwinStage(
     group.add(border);
   }
 
-  // Static camera prop: the pose is estimated from the screen quads, and the
-  // body-only asset drops the folded stand that is not part of the real mount.
-  if (cameraProp) {
+  // The estimated camera poses share the robot's Z-up base frame.
+  const cameraPropsRoot = new THREE.Group();
+  cameraPropsRoot.rotation.x = -Math.PI / 2;
+  scene.add(cameraPropsRoot);
+  const cameraGeometry = new Map<
+    string,
+    { body: THREE.BufferGeometry; edges: THREE.EdgesGeometry }
+  >();
+  for (const cameraProp of cameraProps) {
     const pose = new THREE.Group();
     pose.position.copy(cameraProp.positionMm).multiplyScalar(0.001);
     pose.quaternion.copy(cameraProp.quaternion);
-    const baseRoot = new THREE.Group();
-    baseRoot.rotation.x = -Math.PI / 2;
-    baseRoot.add(pose);
-    scene.add(baseRoot);
-    cameraPropRoot = baseRoot;
+    cameraPropsRoot.add(pose);
+    const accent =
+      cameraProp.role === 'eye-level' ? '--twin-eye-level' : '--twin-accent';
 
-    const corners = cameraProp.frameCornersMm.map((p) =>
+    const frame =
+      cameraProp.role === 'eye-level'
+        ? (cameraProp.screenFootprintMm ?? [])
+        : cameraProp.frameCornersMm;
+    const corners = frame.map((p) =>
       new THREE.Vector3(p.x, p.y, p.z).multiplyScalar(0.001),
     );
     const lens = new THREE.Vector3();
     for (const point of [lens, ...corners]) {
       cameraFramePoints.push(pose.localToWorld(point.clone()));
     }
-    const segments = corners.flatMap((corner, i) => [
-      lens,
-      corner,
-      corner,
-      corners[(i + 1) % corners.length],
-    ]);
-    const boundary = new THREE.LineBasicMaterial({
-      transparent: true,
-      opacity: 0.65,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const footprint = new THREE.MeshBasicMaterial({
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.07,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-      toneMapped: false,
-    });
-    themedColors.push(
-      [boundary.color, '--twin-accent'],
-      [footprint.color, '--twin-accent'],
-    );
-    const area = new THREE.BufferGeometry().setFromPoints(corners);
-    area.setIndex([0, 1, 2, 0, 2, 3]);
-    pose.add(
-      new THREE.Mesh(area, footprint),
-      new THREE.LineSegments(
-        new THREE.BufferGeometry().setFromPoints(segments),
-        boundary,
-      ),
-    );
+    if (corners.length >= 3) {
+      const segments = corners.flatMap((corner, i) => [
+        lens,
+        corner,
+        corner,
+        corners[(i + 1) % corners.length],
+      ]);
+      const boundary = new THREE.LineBasicMaterial({
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      const footprint = new THREE.MeshBasicMaterial({
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.07,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+        toneMapped: false,
+      });
+      themedColors.push([boundary.color, accent], [footprint.color, accent]);
+      const area = new THREE.BufferGeometry().setFromPoints(corners);
+      area.setIndex(corners.slice(2).flatMap((_, i) => [0, i + 1, i + 2]));
+      pose.add(
+        new THREE.Mesh(area, footprint),
+        new THREE.LineSegments(
+          new THREE.BufferGeometry().setFromPoints(segments),
+          boundary,
+        ),
+      );
+    }
 
     try {
-      const raw = await loader.loadAsync(cameraProp.modelUrl);
-      // This STL is in millimetres; the arm links are in metres. Weld at
-      // 0.01 mm rather than the arm's 1e-5 m tolerance.
-      const geometry = mergeVertices(raw, 0.01);
-      raw.dispose();
-      geometry.computeVertexNormals();
+      let geometry = cameraGeometry.get(cameraProp.modelUrl);
+      if (!geometry) {
+        const raw = await loader.loadAsync(cameraProp.modelUrl);
+        // The camera STL is in millimetres, so weld at 0.01 mm.
+        const body = mergeVertices(raw, 0.01);
+        raw.dispose();
+        body.computeVertexNormals();
+        geometry = { body, edges: new THREE.EdgesGeometry(body, 65) };
+        cameraGeometry.set(cameraProp.modelUrl, geometry);
+      }
 
       const bodyMaterial = new THREE.MeshStandardMaterial({
         color: 0x3a424e,
@@ -514,11 +530,11 @@ export async function mountTwinStage(
       });
       themedColors.push(
         [edgeMaterial.color, '--twin-edge'],
-        [ringMaterial.color, '--twin-accent'],
-        [haloMaterial.color, '--twin-accent'],
+        [ringMaterial.color, accent],
+        [haloMaterial.color, accent],
       );
 
-      const body = new THREE.Mesh(geometry, bodyMaterial);
+      const body = new THREE.Mesh(geometry.body, bodyMaterial);
       body.scale.setScalar(cameraProp.assetUnits === 'mm' ? 0.001 : 1);
       // The group origin is the lens centre, so shift the source mesh by the
       // lens point measured in the STL's own coordinates.
@@ -527,8 +543,7 @@ export async function mountTwinStage(
         -cameraProp.lensOffsetMm.y / 1000,
         -cameraProp.lensOffsetMm.z / 1000,
       );
-      const edges = new THREE.EdgesGeometry(geometry, 65);
-      body.add(new THREE.LineSegments(edges, edgeMaterial));
+      body.add(new THREE.LineSegments(geometry.edges, edgeMaterial));
 
       pose.add(body);
       framingMeshes.push(body);
@@ -578,7 +593,10 @@ export async function mountTwinStage(
   scheme.addEventListener('change', applyTheme);
   applyTheme();
 
-  let cameraMode = false;
+  const overheadCamera =
+    cameraProps.find(({ role }) => role === 'overhead') ?? snapshot.camera;
+  const eyeLevelCamera = cameraProps.find(({ role }) => role === 'eye-level');
+  let cameraView: TwinCameraSnapshot | undefined;
   let autoFrame = true;
   let viewGoal: { position: THREE.Vector3; target: THREE.Vector3 } | undefined;
   controls.addEventListener('start', () => {
@@ -589,8 +607,8 @@ export async function mountTwinStage(
     ? toWorld(snapshot.screens[0].yAxis).normalize().negate()
     : new THREE.Vector3(0, 0, -1);
   const applyCameraViewFov = () => {
-    if (!cameraProp) return;
-    const topRight = cameraProp.frameCornersMm[1];
+    if (!cameraView) return;
+    const topRight = cameraView.frameCornersMm[1];
     const aspect = camera.aspect || 1;
     camera.fov = THREE.MathUtils.radToDeg(
       2 * Math.atan(Math.max(topRight.z, topRight.x / aspect) / topRight.y),
@@ -717,7 +735,7 @@ export async function mountTwinStage(
     const aspect = width / height;
     const aspectChanged = camera.aspect !== aspect;
     camera.aspect = aspect;
-    if (cameraMode) applyCameraViewFov();
+    if (cameraView) applyCameraViewFov();
     else camera.updateProjectionMatrix();
     renderer.setSize(width, height, false);
     if (autoFrame && (initial || aspectChanged)) {
@@ -739,16 +757,19 @@ export async function mountTwinStage(
   const applyViewPreset = (preset: TwinViewPreset, animate = true) => {
     autoFrame = false;
     viewGoal = undefined;
-    if (preset === 'camera' && cameraProp) {
-      cameraMode = true;
+    cameraView = undefined;
+    if (preset === 'overhead-camera') cameraView = overheadCamera;
+    if (preset === 'eye-level-camera') cameraView = eyeLevelCamera;
+    const focusScreen = preset === 'screen' && centers.length > 0;
+    cameraPropsRoot.visible = !cameraView && !focusScreen;
+    if (cameraView) {
       controls.enabled = false;
       grid.visible = false;
-      if (cameraPropRoot) cameraPropRoot.visible = false;
       const quaternion = new THREE.Quaternion(
-        cameraProp.quaternion.x,
-        cameraProp.quaternion.y,
-        cameraProp.quaternion.z,
-        cameraProp.quaternion.w,
+        cameraView.quaternion.x,
+        cameraView.quaternion.y,
+        cameraView.quaternion.z,
+        cameraView.quaternion.w,
       );
       const forward = toWorldDirection(
         new THREE.Vector3(0, 1, 0).applyQuaternion(quaternion),
@@ -756,19 +777,16 @@ export async function mountTwinStage(
       const up = toWorldDirection(
         new THREE.Vector3(0, 0, 1).applyQuaternion(quaternion),
       );
-      camera.position.copy(toWorld(cameraProp.positionMm));
+      camera.position.copy(toWorld(cameraView.positionMm));
       camera.up.copy(up);
       camera.lookAt(camera.position.clone().add(forward));
       applyCameraViewFov();
       return;
     }
-    cameraMode = false;
     controls.enabled = true;
     camera.fov = DEFAULT_FOV;
     camera.up.set(0, 1, 0);
     grid.visible = true;
-    const focusScreen = preset === 'screen' && centers.length > 0;
-    if (cameraPropRoot) cameraPropRoot.visible = !focusScreen;
     if (focusScreen) {
       camera.up.copy(screenUp);
       const target = centers
@@ -813,7 +831,7 @@ export async function mountTwinStage(
       )
         viewGoal = undefined;
     }
-    if (!cameraMode) controls.update();
+    if (!cameraView) controls.update();
     renderer.render(scene, camera);
   });
 

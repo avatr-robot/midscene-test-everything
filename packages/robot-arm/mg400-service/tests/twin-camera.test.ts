@@ -3,6 +3,7 @@ import { expect, test } from '@rstest/core';
 import {
   type TwinCameraScreenSample,
   estimateCameraPose,
+  estimateProbeCameraPose,
 } from '../src/server/twin-camera';
 
 type Vec3 = [number, number, number];
@@ -156,6 +157,74 @@ test('the footprint on the screen plane projects to the four raw frame corners',
     const pixel = project(point);
     expect(pixel.x).toBeCloseTo(expected[i][0], 3);
     expect(pixel.y).toBeCloseTo(expected[i][1], 3);
+  }
+});
+
+test('projects the eye-level footprint onto the screen plane within the farthest screen depth', () => {
+  const lens: Vec3 = [520, 24, -46];
+  const sideForward = normalize(subtract([260, 20, -211], lens));
+  const sideRight = normalize(cross([0, 0, 1], sideForward));
+  const sideDown = cross(sideForward, sideRight);
+  const points = [
+    [250, 10],
+    [280, 4],
+    [290, 26],
+    [264, 40],
+    [240, 30],
+  ].map(([x, y]) => {
+    const z = -129;
+    const relative = subtract([x, y, z], lens);
+    const depth = dot(relative, sideForward);
+    const pixelScale = (1000 * FOCAL) / depth;
+    return {
+      tip: { x, y, z },
+      side: {
+        x: 500 - (pixelScale * dot(relative, sideRight)) / SOURCE_WIDTH,
+        y: 500 + (pixelScale * dot(relative, sideDown)) / SOURCE_HEIGHT,
+      },
+    };
+  });
+  const farScreenOrigin: Vec3 = [198, 78, -211];
+  const farScreenHeight = 115;
+  const pose = estimateProbeCameraPose(
+    points,
+    { width: SOURCE_WIDTH, height: SOURCE_HEIGHT, horizontalFlip: true },
+    [
+      sample([265, 80, -211], 64, 120),
+      sample(farScreenOrigin, 60, farScreenHeight),
+    ],
+  )!;
+  expect(pose.positionMm.x).toBeCloseTo(lens[0], 1);
+  expect(pose.positionMm.y).toBeCloseTo(lens[1], 1);
+  expect(pose.positionMm.z).toBeCloseTo(lens[2], 1);
+  expect(dot(rotate(pose.quaternion, [0, 1, 0]), sideForward)).toBeGreaterThan(
+    0.999,
+  );
+  const farthestCorner = add(farScreenOrigin, [0, -farScreenHeight, 0]);
+  const farthestDepth = dot(subtract(farthestCorner, lens), sideForward);
+  for (const corner of pose.frameCornersMm) {
+    expect(corner.y).toBeCloseTo(farthestDepth);
+    expect(Math.abs(corner.x / corner.y)).toBeCloseTo(
+      SOURCE_WIDTH / (2 * FOCAL),
+    );
+    expect(Math.abs(corner.z / corner.y)).toBeCloseTo(
+      SOURCE_HEIGHT / (2 * FOCAL),
+    );
+  }
+  const footprint = pose.screenFootprintMm ?? [];
+  expect(footprint.length).toBeGreaterThanOrEqual(3);
+  expect(Math.max(...footprint.map(({ y }) => y))).toBeCloseTo(farthestDepth);
+  expect(Math.min(...footprint.map(({ y }) => y))).toBeLessThan(farthestDepth);
+  for (const { x, y, z } of footprint) {
+    const [, , height] = rotate(pose.quaternion, [x, y, z]);
+    expect(pose.positionMm.z + height).toBeCloseTo(farScreenOrigin[2], 4);
+    expect(y).toBeGreaterThan(0);
+    expect(Math.abs(x / y)).toBeLessThanOrEqual(
+      SOURCE_WIDTH / (2 * FOCAL) + 1e-6,
+    );
+    expect(Math.abs(z / y)).toBeLessThanOrEqual(
+      SOURCE_HEIGHT / (2 * FOCAL) + 1e-6,
+    );
   }
 });
 

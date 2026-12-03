@@ -1214,8 +1214,14 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                     label: language === 'zh' ? '默认视角' : 'Default',
                   },
                   {
-                    value: 'camera',
-                    label: language === 'zh' ? '相机视角' : 'Camera',
+                    value: 'overhead-camera',
+                    label:
+                      language === 'zh' ? '俯视相机视角' : 'Overhead camera',
+                  },
+                  {
+                    value: 'eye-level-camera',
+                    label:
+                      language === 'zh' ? '平视相机视角' : 'Eye-level camera',
                   },
                   {
                     value: 'screen',
@@ -1436,7 +1442,7 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                 previewRevision,
                 cameras
                   .filter((entry) => entry.stream?.state === 'running')
-                  .map((entry) => entry.id),
+                  .map(({ id, label }) => [id, label]),
               ])}
               connected={robotReady}
               viewPreset={twinView}

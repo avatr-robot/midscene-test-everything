@@ -1,6 +1,11 @@
 import type { CameraCorrection } from '@midscene/robotics-shared/camera/profile';
 import { computeHomography } from '@midscene/robotics-shared/camera/vision-geometry';
-import type { Quaternion, Vector3 } from '@midscene/robotics-shared/contracts';
+import type {
+  CameraProbeImage,
+  InstallationCameraProbe,
+  Quaternion,
+  Vector3,
+} from '@midscene/robotics-shared/contracts';
 import type { TwinCameraSnapshot } from './twin-types.js';
 
 /**
@@ -28,12 +33,20 @@ type Mat3 = [
   number,
 ];
 
-export interface TwinCameraScreenSample {
-  /** Screen corners are the full screen, not the page viewport. */
+interface TwinCameraScreenPlane {
   calibration: { origin: Vector3; xAxis: Vector3; yAxis: Vector3 };
   screen: { physicalWidthMm: number; physicalHeightMm: number };
+}
+
+export interface TwinCameraScreenSample extends TwinCameraScreenPlane {
+  /** Screen corners are the full screen, not the page viewport. */
   correction: CameraCorrection;
 }
+
+export type TwinCameraProbeSample = Pick<
+  InstallationCameraProbe['samples'][number],
+  'tip' | 'side'
+>;
 
 export interface TwinCameraPose {
   /** Lens centre in the robot base frame, millimetres. */
@@ -44,6 +57,7 @@ export interface TwinCameraPose {
    */
   quaternion: Quaternion;
   frameCornersMm: TwinCameraSnapshot['frameCornersMm'];
+  screenFootprintMm?: TwinCameraSnapshot['screenFootprintMm'];
   residualPx: number;
   samples: number;
 }
@@ -143,13 +157,10 @@ function pageOrderedQuad(correction: CameraCorrection) {
   return [0, 1, 2, 3].map((index) => source[(index - offset + 4) % 4]);
 }
 
-function screenCorners(
-  origin: Vector3,
-  xAxis: Vector3,
-  yAxis: Vector3,
-  width: number,
-  height: number,
-): Vec3[] {
+function screenCorners({
+  calibration: { origin, xAxis, yAxis },
+  screen: { physicalWidthMm: width, physicalHeightMm: height },
+}: TwinCameraScreenPlane): Vec3[] {
   const at = (u: number, v: number): Vec3 => [
     origin.x + xAxis.x * u + yAxis.x * v,
     origin.y + xAxis.y * u + yAxis.y * v,
@@ -162,7 +173,7 @@ function prepareSample(
   sample: TwinCameraScreenSample,
   focalPxAt1920: number,
 ): PreparedSample | undefined {
-  const { screen, correction, calibration } = sample;
+  const { screen, correction } = sample;
   const width = screen.physicalWidthMm;
   const height = screen.physicalHeightMm;
   if (
@@ -185,13 +196,7 @@ function prepareSample(
   )
     return undefined;
   return {
-    plane: screenCorners(
-      calibration.origin,
-      calibration.xAxis,
-      calibration.yAxis,
-      width,
-      height,
-    ),
+    plane: screenCorners(sample),
     image,
     focal: focalPxAt1920 * (correction.sourceWidth / 1920),
     principalX: correction.sourceWidth / 2,
@@ -232,10 +237,13 @@ function residuals(
 }
 
 function initialPose(sample: PreparedSample): Pose | undefined {
+  // Centre the homography on the observed plane to account for its height.
+  const origin = scale(sample.plane.reduce(add), 1 / sample.plane.length);
+  const points = sample.plane.map((point) => subtract(point, origin));
   let homography: number[];
   try {
     homography = computeHomography(
-      sample.plane.map((point) => ({ x: point[0], y: point[1] })),
+      points.map(([x, y]) => ({ x, y })),
       sample.image,
     );
   } catch {
@@ -260,27 +268,12 @@ function initialPose(sample: PreparedSample): Pose | undefined {
   )
     return undefined;
   const lambda = 2 / (firstLength + secondLength);
-  let right = normalize(first);
-  let up = normalize(subtract(second, scale(right, dot(right, second))));
-  if (length(up) < 1e-12) return undefined;
-  const forward = cross(right, up);
-  if (length(forward) < 1e-12) return undefined;
-  let rotation = fromColumns(right, up, forward);
-  let translation = scale(third, lambda);
-  const depths = sample.plane.map(
-    (point) => add(matVec(rotation, point), translation)[2],
-  );
-  if (depths.some((depth) => depth <= 0)) {
-    right = scale(right, -1);
-    up = scale(up, -1);
-    rotation = fromColumns(right, up, forward);
-    translation = scale(translation, -1);
-  }
-  const flippedDepths = sample.plane.map(
-    (point) => add(matVec(rotation, point), translation)[2],
-  );
-  if (flippedDepths.every((depth) => depth <= 0)) return undefined;
-  if (!translation.every(Number.isFinite)) return undefined;
+  const axisX = normalize(first);
+  const axisY = normalize(subtract(second, scale(axisX, dot(axisX, second))));
+  if (length(axisY) < 1e-12) return undefined;
+  const rotation = fromColumns(axisX, axisY, cross(axisX, axisY));
+  const translation = subtract(scale(third, lambda), matVec(rotation, origin));
+  if (!finiteVec(translation)) return undefined;
   return { R: rotation, t: translation };
 }
 
@@ -476,18 +469,23 @@ function modelQuaternion(pose: Pose): Quaternion {
   return quaternionFromMatrix(fromColumns(modelX, modelY, modelZ));
 }
 
-function frameCornersMm(
+interface FrameExtent {
+  screenPoints: Vec3[];
+  projectFrameCorners: boolean;
+}
+
+function cameraFrameGeometry(
   sample: PreparedSample,
+  { screenPoints, projectFrameCorners }: FrameExtent,
   pose: Pose,
-): TwinCameraSnapshot['frameCornersMm'] {
+):
+  | Pick<TwinCameraSnapshot, 'frameCornersMm' | 'screenFootprintMm'>
+  | undefined {
   // Work in optical coordinates (+Z forward, +Y down) until the final
   // conversion to the model axes. All four rays come from the uncropped frame.
-  const plane = sample.plane.map((p) => add(matVec(pose.R, p), pose.t));
-  const normal = cross(
-    subtract(plane[1], plane[0]),
-    subtract(plane[3], plane[0]),
-  );
-  const distance = dot(normal, plane[0]);
+  const points = screenPoints.map((p) => add(matVec(pose.R, p), pose.t));
+  const screenDepth = Math.max(...points.map((p) => p[2]));
+  if (!Number.isFinite(screenDepth) || screenDepth <= 0) return;
   const x = sample.principalX / sample.focal;
   const y = sample.principalY / sample.focal;
   const rays: Vec3[] = [
@@ -496,16 +494,69 @@ function frameCornersMm(
     [x, y, 1],
     [-x, y, 1],
   ];
-  const depths = rays.map((ray) => distance / dot(normal, ray));
-  // A frame crossing the plane's horizon has no finite footprint. In that
-  // case show a cross-section at screen depth so the twin stays in view.
-  const screenDepth = Math.max(...plane.map((p) => p[2]));
-  const usePlane = depths.every((d) => d > 0 && d <= 4 * screenDepth);
-  const corner = (i: number): Vector3 => {
-    const depth = usePlane ? depths[i] : screenDepth;
-    return { x: rays[i][0] * depth, y: depth, z: -rays[i][1] * depth };
+  const normal = normalize(
+    cross(subtract(points[1], points[0]), subtract(points[3], points[0])),
+  );
+  const distance = dot(normal, points[0]);
+  const toModel = (ray: Vec3, depth: number): Vector3 => ({
+    x: ray[0] * depth,
+    y: depth,
+    z: -ray[1] * depth,
+  });
+  let frameDepths = rays.map(() => screenDepth);
+  let screenFootprintMm: Vector3[] | undefined;
+  if (projectFrameCorners) {
+    const depths = rays.map((ray) => distance / dot(normal, ray));
+    if (depths.every((depth) => depth > 0 && depth <= 4 * screenDepth))
+      frameDepths = depths;
+  } else if (Number.isFinite(distance) && Math.abs(distance) > 1e-6) {
+    // Clip the pixel rectangle to rays that meet the plane in front of the
+    // lens and by the farthest screen's depth. Rays near the horizon then
+    // end at the cutoff instead of extending the footprint off the bench.
+    const reach = (ray: Vec3) =>
+      Math.sign(distance) * dot(normal, ray) - Math.abs(distance) / screenDepth;
+    const footprintRays = rays.flatMap((ray, i) => {
+      const next = rays[(i + 1) % rays.length];
+      const from = reach(ray);
+      const to = reach(next);
+      const retained = from >= 0 ? [ray] : [];
+      if (from * to < 0)
+        retained.push(add(ray, scale(subtract(next, ray), from / (from - to))));
+      return retained;
+    });
+    if (footprintRays.length >= 3)
+      screenFootprintMm = footprintRays.map((ray) =>
+        toModel(ray, distance / dot(normal, ray)),
+      );
+  }
+  const corner = (i: number) => toModel(rays[i], frameDepths[i]);
+  return {
+    frameCornersMm: [corner(0), corner(1), corner(2), corner(3)],
+    ...(screenFootprintMm && { screenFootprintMm }),
   };
-  return [corner(0), corner(1), corner(2), corner(3)];
+}
+
+function fitCameraPose(
+  samples: PreparedSample[],
+  extent: FrameExtent,
+  maxResidualPx: number,
+  sampleCount = samples.length,
+): TwinCameraPose | undefined {
+  const initial = initialPose(samples[0]);
+  if (!initial) return;
+  const pose = optimize(samples, initial);
+  if (!pose || !Number.isFinite(pose.residual) || pose.residual > maxResidualPx)
+    return;
+  const centre = cameraCentre(pose);
+  const frame = cameraFrameGeometry(samples[0], extent, pose);
+  if (!finiteVec(centre) || !frame) return;
+  return {
+    positionMm: { x: centre[0], y: centre[1], z: centre[2] },
+    quaternion: modelQuaternion(pose),
+    ...frame,
+    residualPx: pose.residual,
+    samples: sampleCount,
+  };
 }
 
 /**
@@ -526,18 +577,41 @@ export function estimateCameraPose(
     .map((sample) => prepareSample(sample, focalPxAt1920))
     .filter((sample): sample is PreparedSample => Boolean(sample));
   if (!prepared.length) return undefined;
-  const initial = initialPose(prepared[0]);
-  if (!initial) return undefined;
-  const pose = optimize(prepared, initial);
-  if (!pose || !Number.isFinite(pose.residual) || pose.residual > maxResidualPx)
-    return undefined;
-  const centre = cameraCentre(pose);
-  if (!finiteVec(centre)) return undefined;
-  return {
-    positionMm: { x: centre[0], y: centre[1], z: centre[2] },
-    quaternion: modelQuaternion(pose),
-    frameCornersMm: frameCornersMm(prepared[0], pose),
-    residualPx: pose.residual,
-    samples: prepared.length,
+  return fitCameraPose(
+    prepared,
+    { screenPoints: prepared[0].plane, projectFrameCorners: true },
+    maxResidualPx,
+  );
+}
+
+/** Fit the eye-level camera to measured tip positions and project its view onto the screen plane. */
+export function estimateProbeCameraPose(
+  observations: readonly TwinCameraProbeSample[],
+  frame: CameraProbeImage,
+  screens: readonly TwinCameraScreenPlane[],
+): TwinCameraPose | undefined {
+  const { width, height, horizontalFlip, verticalFlip } = frame;
+  if (!screens.length || observations.length < 4 || !(width > 1 && height > 1))
+    return;
+  const sample: PreparedSample = {
+    plane: observations.map(({ tip: { x, y, z } }) => [x, y, z]),
+    // Capture flips affect the recorded pixels, while the mesh uses the
+    // physical lens orientation.
+    image: observations.map(({ side: { x, y } }) => ({
+      x: ((horizontalFlip ? 1000 - x : x) * width) / 1000,
+      y: ((verticalFlip ? 1000 - y : y) * height) / 1000,
+    })),
+    focal: C922_FOCAL_PX_AT_1920 * (width / 1920),
+    principalX: width / 2,
+    principalY: height / 2,
   };
+  return fitCameraPose(
+    [sample],
+    {
+      screenPoints: screens.flatMap(screenCorners),
+      projectFrameCorners: false,
+    },
+    MAX_RESIDUAL_PX,
+    observations.length,
+  );
 }
