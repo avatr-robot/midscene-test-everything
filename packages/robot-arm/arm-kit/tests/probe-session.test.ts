@@ -173,6 +173,41 @@ it('starts towards the mapped screen when the tip is near a frame edge', async (
   expect(robot.moves[0].positionMm.z).toBe(initialPose.positionMm.z);
 });
 
+it('can verify a saved model using live samples before fitting a new model', async () => {
+  const settings = {
+    tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+    motion: {
+      actionSpeed: { kind: 'ratio', value: 0.1 },
+      actionAcceleration: { kind: 'ratio', value: 0.1 },
+    },
+    correction,
+    cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+    options: { settleMs: 0 },
+  } as const;
+  const original = fakeRobot(() => 'clear');
+  const { derivation } = await runCameraProbe({
+    ...settings,
+    host: original.host,
+    observe: original.observe,
+    signal: new AbortController().signal,
+  });
+  const current = fakeRobot(() => 'clear');
+  const result = await runCameraProbe({
+    ...settings,
+    host: current.host,
+    observe: current.observe,
+    signal: new AbortController().signal,
+    reuse: (observations) =>
+      observations.length === 2 ? derivation : undefined,
+  });
+  expect(result.reused).toBe(true);
+  expect(result.observations.map(({ tip }) => tip)).toEqual([
+    start.positionMm,
+    current.pose().positionMm,
+  ]);
+  expect(current.moves).toHaveLength(1);
+});
+
 /** Refuses targets outside the controller's reach. */
 function boundedRobot(
   clearance: (tipZ: number) => ProbeReading['clearance'],
@@ -261,6 +296,57 @@ it('measures both camera sides when the starting position is near two reach limi
   ).toBe(true);
 });
 
+it('samples toward a distant screen when the clipped pattern cannot place its corners', async () => {
+  const robot = boundedRobot(
+    () => 'clear',
+    ({ positionMm }) => positionMm.x > 14,
+  );
+  const distant = page.map((corner) =>
+    overhead({ ...corner, x: corner.x + 255 }),
+  );
+  const result = await runCameraProbe({
+    host: robot.host,
+    tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+    motion: {
+      actionSpeed: { kind: 'ratio', value: 0.1 },
+      actionAcceleration: { kind: 'ratio', value: 0.1 },
+    },
+    correction,
+    additionalCorrections: [
+      {
+        ...correction,
+        points: {
+          topLeft: distant[0],
+          topRight: distant[1],
+          bottomRight: distant[2],
+          bottomLeft: distant[3],
+        },
+      },
+    ],
+    cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+    observe: async ({ positionMm }) => {
+      const view = await robot.observe();
+      if (positionMm.x !== 0 || positionMm.y !== 0) return view;
+      // A subpixel error at the start preserves the local fits but makes the
+      // distant screen's corner estimates disagree without a wider baseline.
+      const { x, y } = normalise(overhead(positionMm));
+      return { ...view, overheadTip: { x: x + 0.42, y } };
+    },
+    signal: new AbortController().signal,
+    options: { settleMs: 0, attempts: 1 },
+  });
+
+  expect(result.derivation.boundaries).toHaveLength(2);
+  expect(result.derivation.quads).toHaveLength(2);
+  expect(result.observations.some(({ tip }) => tip.x > 9)).toBe(true);
+  expect(
+    robot.poses.every(
+      ({ positionMm: { x, y, z } }) =>
+        x >= -24 && x <= 14 && Math.abs(y) <= 24 && z === 30,
+    ),
+  ).toBe(true);
+});
+
 it('retains verified poses from both patterns when a single pattern is insufficient', async () => {
   const robot = boundedRobot(
     () => 'clear',
@@ -306,13 +392,11 @@ it('reports the reach limit when no pattern point is reachable', async () => {
       signal: new AbortController().signal,
       options: { settleMs: 0 },
     }),
-  ).rejects.toSatisfy(
-    (error: unknown) =>
-      error instanceof RobotArmError &&
-      error.code === 'PROBE_INCOMPLETE' &&
-      String(error.message).includes('reach limit') &&
-      error.details?.probeReason === 'unreachable-target',
-  );
+  ).rejects.toMatchObject({
+    code: 'PROBE_INCOMPLETE',
+    details: { probeReason: 'unreachable-target' },
+  });
+  expect(robot.poses).toHaveLength(0);
 });
 
 it.each([
@@ -430,29 +514,32 @@ it('stops after one short move when an initially visible eye-level tip is lost',
   expect(robot.moves[0].positionMm.x).toBeLessThan(10);
 });
 
-it('tries another probe direction when the measured image motion leads out of view', async () => {
-  const robot = fakeRobot(() => 'clear');
-  await expect(
-    runCameraProbe({
-      host: robot.host,
-      tool: { offsetMm: { x: 0, y: 0, z: 0 } },
-      motion: {
-        actionSpeed: { kind: 'ratio', value: 0.1 },
-        actionAcceleration: { kind: 'ratio', value: 0.1 },
-      },
-      correction,
-      cameraIds: { overhead: 'top-cam', side: 'front-cam' },
-      observe: async (pose) => ({
-        ...(await robot.observe()),
-        sideTip: { x: 20 - 4 * pose.positionMm.x, y: 500 },
+it.each([2, 4])(
+  'uses the first short move to widen the probe while preserving picture margin (%s units/mm)',
+  async (imageUnitsPerMm) => {
+    const robot = fakeRobot(() => 'clear');
+    await expect(
+      runCameraProbe({
+        host: robot.host,
+        tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+        motion: {
+          actionSpeed: { kind: 'ratio', value: 0.1 },
+          actionAcceleration: { kind: 'ratio', value: 0.1 },
+        },
+        correction,
+        cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+        observe: async (pose) => ({
+          ...(await robot.observe()),
+          sideTip: { x: 60 - imageUnitsPerMm * pose.positionMm.x, y: 500 },
+        }),
+        signal: new AbortController().signal,
+        options: { settleMs: 0, attempts: 1 },
       }),
-      signal: new AbortController().signal,
-      options: { settleMs: 0, attempts: 1 },
-    }),
-  ).rejects.toMatchObject({ code: 'PROBE_INCOMPLETE' });
-  expect(robot.moves[0].positionMm.x).toBeCloseTo(2);
-  expect(robot.moves[1].positionMm.y).toBeGreaterThan(0);
-});
+    ).rejects.toMatchObject({ code: 'PROBE_INCOMPLETE' });
+    expect(robot.moves[0].positionMm.x).toBeCloseTo(5);
+    expect(Math.abs(robot.moves[1].positionMm.y)).toBeGreaterThan(0);
+  },
+);
 
 it('does not start moving when the eye-level tip is missing', async () => {
   const robot = fakeRobot(() => 'clear');

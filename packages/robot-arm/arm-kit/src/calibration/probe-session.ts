@@ -8,16 +8,19 @@ import type {
   WebPoint,
 } from '../contracts.js';
 import { RobotArmError, isRobotArmError } from '../contracts.js';
-import { contactPoint } from '../domain.js';
+import { assertPose, contactPoint } from '../domain.js';
 import {
   MIN_PROBE_SAMPLES,
   type ProbeObservation,
+  fitProbeCamera,
   insideEnvelope,
+  probeOverheadRefinementCandidates,
   probePattern,
 } from './camera-envelope.js';
 import {
   type ProbeDerivation,
   deriveProbeEnvelopeFromProbe,
+  probeProjectionGuidance,
 } from './probe-derivation.js';
 
 export type ProbeClearance = 'clear' | 'too-low' | 'unknown';
@@ -27,6 +30,8 @@ export interface ProbeReading {
   overheadTip?: WebPoint;
   sideTip?: WebPoint;
   clearance?: ProbeClearance;
+  checkObservation?: () => void;
+  refineOverheadTip?: (hint: WebPoint) => Promise<WebPoint | undefined>;
 }
 
 /** The motion primitives a probe needs; the workflow host satisfies this. */
@@ -36,10 +41,11 @@ export interface ProbeHost {
     poses: readonly CartesianPose[],
     motion: Pick<ScreenMotionSettings, 'actionSpeed' | 'actionAcceleration'>,
   ): Promise<void>;
+  /** Returns a measured stationary pose when the host provides one. */
   move(
     pose: CartesianPose,
     options: Pick<ScreenMotionSettings, 'actionSpeed' | 'actionAcceleration'>,
-  ): Promise<void>;
+  ): Promise<CartesianPose | void>;
   check(): void;
 }
 
@@ -65,6 +71,10 @@ const FRAME_MARGIN_PER_STEP_MM = 12;
 const EDGE_START_MARGIN = 100;
 // Allow for error in extrapolating image motion from the last two stops.
 const FRAME_PREDICTION_PAD = 8;
+const SUPPLEMENT_FRAME_MARGIN = 40;
+const SUPPLEMENT_SPACING_MM = 4;
+const MAX_SUPPLEMENTAL_SAMPLES = 6;
+const MAX_OVERHEAD_REREADS = 5;
 
 const DEFAULT_OPTIONS: Required<ProbeSessionOptions> = {
   boxMm: 24,
@@ -76,12 +86,18 @@ const DEFAULT_OPTIONS: Required<ProbeSessionOptions> = {
 export interface ProbeSessionResult {
   derivation: ProbeDerivation;
   observations: readonly ProbeObservation[];
+  /** The current observations verified a previously fitted camera model. */
+  reused?: true;
   orientation: CartesianPose['orientation'];
   /** Probe plane height, i.e. the tip height the pattern ran at. */
   planeZmm: number;
   /** Measured poses after each move, for the audit trail. */
   poses: CartesianPose[];
   attempts: number;
+  /** Candidate preflights rejected by workspace, reach or boundary checks. */
+  rejectedPreflights: number;
+  supplementalSamples: number;
+  overheadRereads: { tip: ProbeObservation['tip']; errorPx: number }[];
 }
 
 function offset(pose: CartesianPose, dx: number, dy: number): CartesianPose {
@@ -125,6 +141,9 @@ export async function runCameraProbe(input: {
   cameraIds: { overhead: string; side?: string };
   /** A saved screen centre, used only to aim the first probe leg inward. */
   preferredCenter?: ScreenPoint;
+  reuse?: (
+    observations: readonly ProbeObservation[],
+  ) => ProbeDerivation | undefined;
   observe: (pose: CartesianPose) => Promise<ProbeReading>;
   signal: AbortSignal;
   options?: ProbeSessionOptions;
@@ -136,6 +155,11 @@ export async function runCameraProbe(input: {
   };
   const tip = (pose: CartesianPose) => contactPoint(pose, input.tool.offsetMm);
   const sideRequired = Boolean(input.cameraIds.side);
+  const overheadRereads = new WeakMap<
+    ProbeObservation,
+    () => Promise<WebPoint | undefined>
+  >();
+  let checkLatestObservation: ProbeReading['checkObservation'];
   const read = async (pose: CartesianPose): Promise<ProbeReading> => {
     check();
     const reading = await input.observe(pose);
@@ -154,7 +178,11 @@ export async function runCameraProbe(input: {
     assertClearance(reading.clearance);
     const overhead = requireTip(reading.overheadTip, 'overhead');
     const side = sideRequired ? requireTip(reading.sideTip, 'side') : undefined;
-    return { tip: tip(pose), overhead, side };
+    const sample = { tip: tip(pose), overhead, side };
+    const refine = reading.refineOverheadTip;
+    if (refine) overheadRereads.set(sample, () => refine(overhead));
+    checkLatestObservation = reading.checkObservation;
+    return sample;
   };
 
   check();
@@ -177,6 +205,10 @@ export async function runCameraProbe(input: {
   let current = start;
   const poses: CartesianPose[] = [];
   let unreachable = 0;
+  let rejectedPreflights = 0;
+  let supplementalSamples = 0;
+  const overheadRereadLog: ProbeSessionResult['overheadRereads'] = [];
+  const revisedObservations = new WeakMap<ProbeObservation, ProbeObservation>();
   let viewLimited = 0;
   let reason = 'no observations';
   // Allow for controller readback error at the edge of the fixed box.
@@ -213,6 +245,7 @@ export async function runCameraProbe(input: {
         ].includes(error.code)
       )
         throw error;
+      rejectedPreflights += 1;
       if (recordFailure) unreachable += 1;
       return false;
     }
@@ -220,9 +253,10 @@ export async function runCameraProbe(input: {
   };
   const visit = async (target: CartesianPose): Promise<ProbeObservation> => {
     check();
-    await input.host.move(target, input.motion);
+    const arrived = await input.host.move(target, input.motion);
     await delay(options.settleMs, undefined, { signal: input.signal });
-    current = await input.host.read();
+    current = arrived ? arrived : await input.host.read();
+    assertPose(current);
     if (!withinBox(current, options.boxMm))
       throw new RobotArmError(
         'PROBE_INCOMPLETE',
@@ -342,6 +376,9 @@ export async function runCameraProbe(input: {
     return shifted.length > centered.length ? shifted : centered;
   };
   let previousObservations: readonly ProbeObservation[] = [];
+  let guidance: ReturnType<typeof probeProjectionGuidance>;
+  let guidanceSampleCount = 0;
+  let supplementalTargets: CartesianPose[] | undefined;
   const runPattern = async (
     targets: readonly CartesianPose[],
     attempts: number,
@@ -356,11 +393,33 @@ export async function runCameraProbe(input: {
     };
     const fitSamples = (samples: readonly ProbeObservation[]) => {
       if (samples.length < MIN_PROBE_SAMPLES) return;
-      const derivation = deriveProbeEnvelopeFromProbe({
-        ...fitInput,
-        observations: samples,
-      });
-      if (derivation) return { derivation, observations: samples };
+      const revised = samples.map(
+        (sample) => revisedObservations.get(sample) ?? sample,
+      );
+      const candidateSets = revised.some((sample, i) => sample !== samples[i])
+        ? [samples, revised]
+        : [samples];
+      for (const observations of candidateSets) {
+        const derivation = deriveProbeEnvelopeFromProbe({
+          ...fitInput,
+          observations,
+        });
+        if (derivation) return { derivation, observations };
+      }
+      if (samples.length >= guidanceSampleCount) {
+        for (const observations of candidateSets) {
+          const next = probeProjectionGuidance({
+            ...fitInput,
+            observations,
+            requireSide: sideRequired,
+          });
+          if (next) {
+            guidance = next;
+            guidanceSampleCount = samples.length;
+            break;
+          }
+        }
+      }
     };
     const mergeWithPrevious = () =>
       mergeObservations(
@@ -377,14 +436,85 @@ export async function runCameraProbe(input: {
       // Keep the newer reading when another pattern revisits a position.
       return fitSamples(mergeWithPrevious());
     };
-    const result = (fitted: NonNullable<ReturnType<typeof fit>>) => ({
+    const refineOverhead = async () => {
+      const remaining = MAX_OVERHEAD_REREADS - overheadRereadLog.length;
+      if (!remaining) return;
+      const samples = mergeWithPrevious();
+      if (!samples.some((sample) => overheadRereads.has(sample))) return;
+      if (
+        sideRequired &&
+        !fitProbeCamera({ role: 'side', observations: samples })
+      )
+        return;
+
+      const candidates = probeOverheadRefinementCandidates(samples)
+        .filter(({ observation }) => overheadRereads.has(observation))
+        .slice(0, remaining);
+      if (!candidates.length) return;
+      let fitted: ReturnType<typeof fit>;
+      for (let i = 0; i < candidates.length; i += 2) {
+        check();
+        await Promise.all(
+          candidates.slice(i, i + 2).map(async ({ observation, errorPx }) => {
+            const refine = overheadRereads.get(observation);
+            if (!refine) return;
+            overheadRereads.delete(observation);
+            overheadRereadLog.push({ tip: observation.tip, errorPx });
+            const overhead = imageTip(await refine());
+            if (overhead)
+              revisedObservations.set(observation, {
+                ...observation,
+                overhead,
+              });
+          }),
+        );
+        check();
+        fitted = fit();
+        if (fitted) break;
+      }
+
+      // Pixel rereads of recorded stills cannot refresh the motion evidence.
+      // Resume only with a current reading if the last live one has expired.
+      try {
+        checkLatestObservation?.();
+      } catch (error) {
+        if (
+          !isRobotArmError(error) ||
+          error.details?.referenceObservationExpired !== true
+        )
+          throw error;
+        currentSample = await sample(current);
+      }
+      return fitted;
+    };
+    const result = (
+      fitted: Pick<
+        ProbeSessionResult,
+        'derivation' | 'observations' | 'reused'
+      >,
+    ) => ({
       ...fitted,
       planeZmm,
       orientation: start.orientation,
       poses,
       attempts,
+      rejectedPreflights,
+      supplementalSamples,
+      overheadRereads: overheadRereadLog,
     });
     const fitAtCurrent = () => {
+      if (input.reuse) {
+        const samples = mergeObservations(observations, intermediate);
+        const derivation =
+          samples.length > 1 ? input.reuse(samples) : undefined;
+        if (
+          derivation &&
+          derivation.boundaries.length === (sideRequired ? 2 : 1) &&
+          (!sideRequired || derivation.side) &&
+          insideEnvelope(currentSample.tip, derivation.boundaries)
+        )
+          return { derivation, observations: samples, reused: true as const };
+      }
       const fitted = fit();
       if (
         fitted &&
@@ -393,20 +523,121 @@ export async function runCameraProbe(input: {
       )
         return fitted;
     };
-    for (const target of targets) {
+    const prioritizeTargets = (
+      candidates: CartesianPose[],
+      legStart: ProbeObservation,
+    ) => {
+      const currentMargin = probeFrameMargin(currentSample);
+      if (candidates.length < 2 || currentMargin >= EDGE_START_MARGIN)
+        return candidates;
+      const motion = projectedProbeMotion(legStart, currentSample);
+      if (!motion) return candidates;
+      const [next, ...rest] = candidates;
+      const planned = motion(tip(next));
+      const projected = rest
+        .map((pose) => ({ pose, ...motion(tip(pose)) }))
+        .sort(
+          (a, b) =>
+            Number(b.margin >= FRAME_PREDICTION_PAD) -
+              Number(a.margin >= FRAME_PREDICTION_PAD) ||
+            b.crossSpanMm - a.crossSpanMm ||
+            b.margin - a.margin,
+        );
+      // The last leg only predicts motion along one axis. Use it to choose
+      // the next target; travel still checks each move against actual readings.
+      if (planned.margin < FRAME_PREDICTION_PAD)
+        return [...projected.map(({ pose }) => pose), next];
+      const losesMargin =
+        planned.margin + FRAME_PREDICTION_PAD <= currentMargin;
+      const better = projected.find(
+        ({ margin, crossSpanMm }) =>
+          (margin >= planned.margin + FRAME_PREDICTION_PAD &&
+            crossSpanMm >= planned.crossSpanMm) ||
+          (losesMargin &&
+            margin >= planned.margin &&
+            crossSpanMm >= planned.crossSpanMm + MIN_PROBE_STEP_MM),
+      );
+      return better
+        ? [better.pose, ...candidates.filter((pose) => pose !== better.pose)]
+        : candidates;
+    };
+    let pending = [...targets];
+    let redirected = false;
+    while (pending.length) {
+      const target = pending.shift()!;
+      const legStart = currentSample;
       let early: ReturnType<typeof fitAtCurrent>;
       const observation = await travel(target, (waypoint) => {
         intermediate.push(waypoint);
         early = fitAtCurrent();
-        return early !== undefined;
+        if (early) return true;
+        if (redirected) return false;
+        const ordered = prioritizeTargets([target, ...pending], legStart);
+        if (ordered[0] === target) return false;
+        pending = ordered;
+        redirected = true;
+        return true;
       });
       if (observation) {
         observations.push(observation);
         early = fitAtCurrent();
+        if (!early) pending = prioritizeTargets(pending, legStart);
       }
       if (early) return result(early);
     }
-    const fitted = fit();
+    let fitted = fit();
+    if (!fitted && !guidance) fitted = await refineOverhead();
+    while (
+      !fitted &&
+      guidance &&
+      supplementalSamples < MAX_SUPPLEMENTAL_SAMPLES
+    ) {
+      const { target: corner, frameMarginAt } = guidance;
+      if (probeFrameMargin(currentSample) < SUPPLEMENT_FRAME_MARGIN) break;
+
+      // Keep the extra targets inside the original probe box. Try them only
+      // when a valid local fit shows that the screen needs more coverage.
+      if (!supplementalTargets) {
+        const extent = Math.max(0, targetLimit - POSITION_TOLERANCE_MM);
+        const offsets = [-extent, -extent / 2, 0, extent / 2, extent];
+        supplementalTargets = offsets.flatMap((dx) =>
+          offsets.map((dy) => offset(start, dx, dy)),
+        );
+      }
+      const points = mergeWithPrevious().map(({ tip }) => tip);
+      const candidate = supplementalTargets
+        .map((pose) => ({ pose, point: tip(pose) }))
+        .filter(
+          ({ point }) =>
+            points.every(
+              (p) => pointDistanceMm(p, point) >= SUPPLEMENT_SPACING_MM,
+            ) && frameMarginAt(point, currentSample) >= SUPPLEMENT_FRAME_MARGIN,
+        )
+        .map(({ pose, point }) => ({
+          pose,
+          uncertainty: projectionLeverage([...points, point], corner),
+          travelMm: pointDistanceMm(currentSample.tip, point),
+        }))
+        .sort(
+          (a, b) => a.uncertainty - b.uncertainty || a.travelMm - b.travelMm,
+        )[0];
+      if (!candidate) break;
+      supplementalTargets = supplementalTargets.filter(
+        (pose) => pose !== candidate.pose,
+      );
+      const observation = await travel(candidate.pose, (waypoint) => {
+        intermediate.push(waypoint);
+        supplementalSamples += 1;
+        fitted = fitAtCurrent();
+        return !!fitted || supplementalSamples >= MAX_SUPPLEMENTAL_SAMPLES;
+      });
+      if (observation) {
+        observations.push(observation);
+        supplementalSamples += 1;
+        fitted = fitAtCurrent();
+      }
+      fitted ??= fit();
+    }
     if (!fitted || (sideRequired && !fitted.derivation.side)) {
       previousObservations = mergeWithPrevious();
       reason =
@@ -415,8 +646,9 @@ export async function runCameraProbe(input: {
           : 'the probe readings could not be fitted to the required camera planes';
       return;
     }
+    const { boundaries } = fitted.derivation;
     const allowed = (pose: CartesianPose) =>
-      insideEnvelope(tip(pose), fitted.derivation.boundaries);
+      insideEnvelope(tip(pose), boundaries);
     if (!allowed(current)) {
       // A linear return to an allowed sampled pose cannot cross into another
       // forbidden half-plane that the current pose already clears.
@@ -443,18 +675,30 @@ export async function runCameraProbe(input: {
     if (unreachable > before && span > MIN_PATTERN_MM)
       span = Math.max(MIN_PATTERN_MM, Math.round(span * 0.6));
   }
+  const tooFewSamples = previousObservations.length < MIN_PROBE_SAMPLES;
+  const reachLimited = tooFewSamples && unreachable > 0;
   throw new RobotArmError(
     'PROBE_INCOMPLETE',
-    unreachable > 0
-      ? 'The probe hit the robot’s reach limit before it could measure both camera sides. Move the stylus closer to the target screen and retry.'
-      : viewLimited > 0
-        ? 'The cameras could not see enough of the probe pattern. Move the stylus slightly toward the center of the camera views and retry.'
-        : 'The camera-side envelope could not be measured. Keep both cameras and the stylus in view and retry the probe.',
+    guidance
+      ? 'The probe could not determine a consistent camera-side envelope across the screen group.'
+      : reachLimited
+        ? 'The probe could not reach enough safe positions to measure both camera sides.'
+        : tooFewSamples && viewLimited > 0
+          ? 'The cameras could not see enough of the probe pattern. Move the stylus slightly toward the center of the camera views and retry.'
+          : 'The camera-side envelope could not be measured. Keep both cameras and the stylus in view and retry the probe.',
     409,
     {
-      probeReason: unreachable > 0 ? 'unreachable-target' : reason,
+      probeReason: guidance
+        ? 'screen-projection-unstable'
+        : reachLimited
+          ? 'unreachable-target'
+          : reason,
       samples: poses.length,
       unreachable,
+      rejectedPreflights,
+      supplementalSamples,
+      overheadRereads: overheadRereadLog,
+      screenProjectionSpreadMm: guidance?.spreadMm,
       viewLimited,
     },
   );
@@ -499,6 +743,82 @@ function requireTip(point: WebPoint | undefined, view: 'overhead' | 'side') {
 
 function frameMargin({ x, y }: WebPoint) {
   return Math.min(x, 1000 - x, y, 1000 - y);
+}
+
+function pointDistanceMm(a: ScreenPoint, b: ScreenPoint) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/** Estimated planar extrapolation variance, used only to rank probe targets. */
+function projectionLeverage(
+  points: readonly ScreenPoint[],
+  corner: ScreenPoint,
+) {
+  const center = points.reduce(
+    (mean, point) => ({
+      x: mean.x + point.x / points.length,
+      y: mean.y + point.y / points.length,
+    }),
+    { x: 0, y: 0 },
+  );
+  let xx = 0;
+  let xy = 0;
+  let yy = 0;
+  for (const point of points) {
+    const x = point.x - center.x;
+    const y = point.y - center.y;
+    xx += x * x;
+    xy += x * y;
+    yy += y * y;
+  }
+  const determinant = xx * yy - xy * xy;
+  if (!(determinant > 0)) return Number.POSITIVE_INFINITY;
+  const x = corner.x - center.x;
+  const y = corner.y - center.y;
+  return (
+    1 / points.length + (yy * x * x - 2 * xy * x * y + xx * y * y) / determinant
+  );
+}
+
+function probeFrameMargin({ overhead, side }: ProbeObservation) {
+  return Math.min(
+    overhead ? frameMargin(overhead) : Number.POSITIVE_INFINITY,
+    side ? frameMargin(side) : Number.POSITIVE_INFINITY,
+  );
+}
+
+/** Estimate only the image motion along a direction already observed. */
+function projectedProbeMotion(
+  previous: ProbeObservation,
+  current: ProbeObservation,
+) {
+  const dx = current.tip.x - previous.tip.x;
+  const dy = current.tip.y - previous.tip.y;
+  const span = Math.hypot(dx, dy);
+  if (span <= POSITION_TOLERANCE_MM) return;
+  const frames = [
+    [previous.overhead, current.overhead],
+    [previous.side, current.side],
+  ];
+  return (target: ScreenPoint) => {
+    const x = target.x - current.tip.x;
+    const y = target.y - current.tip.y;
+    const ratio = (x * dx + y * dy) / (span * span);
+    const margins = frames.flatMap(([from, to]) =>
+      from && to
+        ? [
+            frameMargin({
+              x: to.x + ratio * (to.x - from.x),
+              y: to.y + ratio * (to.y - from.y),
+            }),
+          ]
+        : [],
+    );
+    return {
+      margin: Math.min(...margins),
+      crossSpanMm: Math.abs(x * dy - y * dx) / span,
+    };
+  };
 }
 
 function approachesFrameEdge(

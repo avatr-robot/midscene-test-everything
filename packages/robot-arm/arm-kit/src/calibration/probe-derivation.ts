@@ -6,6 +6,8 @@ import {
 } from '../camera/vision-geometry.js';
 import type {
   CameraCorrection,
+  InstallationCameraProbe,
+  InstallationCameraSide,
   InstallationEnvelope,
   ScreenPoint,
 } from '../contracts.js';
@@ -16,6 +18,7 @@ import {
   type ProbeObservation,
   deriveProbeEnvelope,
   fitProbeCamera,
+  probeCameraStillMatches,
 } from './camera-envelope.js';
 import { pageOrderedQuad, quadCenter } from './screen-position.js';
 
@@ -32,6 +35,13 @@ export interface ProbeDerivation {
   fingerprint: string;
   /** Standoff from the screen outlines projected onto the probe plane. */
   marginMm: number;
+}
+
+function projectProbePoint(matrix: number[], point: ScreenPoint) {
+  if (!(matrix[6] * point.x + matrix[7] * point.y + matrix[8] > 0.1)) return;
+  const projected = applyHomography(matrix, point);
+  if (Number.isFinite(projected.x) && Number.isFinite(projected.y))
+    return projected;
 }
 
 /** A search hint and tip projection at the measured travel height. */
@@ -61,17 +71,11 @@ export function probeReferenceApproach(
   )
     return;
 
-  const finiteProjection = (matrix: number[], point: ScreenPoint) => {
-    if (!(matrix[6] * point.x + matrix[7] * point.y + matrix[8] > 0.1)) return;
-    const projected = applyHomography(matrix, point);
-    if (Number.isFinite(projected.x) && Number.isFinite(projected.y))
-      return projected;
-  };
   try {
     const inverse = invertHomography(overhead);
     const quad = pageOrderedQuad(correction.points, correction.rotation).map(
       ({ x, y }) =>
-        finiteProjection(inverse, {
+        projectProbePoint(inverse, {
           x: (x * 1000) / correction.sourceWidth,
           y: (y * 1000) / correction.sourceHeight,
         }),
@@ -83,8 +87,8 @@ export function probeReferenceApproach(
       center: quadCenter(quad),
       boundaries: envelope.boundaries,
       project: (position: ScreenPoint) => {
-        const top = finiteProjection(overhead, position);
-        const eye = finiteProjection(side, position);
+        const top = projectProbePoint(overhead, position);
+        const eye = projectProbePoint(side, position);
         if (top && eye) return { overhead: top, side: eye };
       },
     };
@@ -127,6 +131,79 @@ export function deriveProbeEnvelopeFromProbe(
   );
 }
 
+/** Refit saved camera observations and place the current screen outlines. */
+export function deriveProbeEnvelopeFromSavedProbe(
+  input: Omit<ProbeEnvelopeGeometry, 'cameraIds' | 'probeZmm'> & {
+    probe: InstallationCameraProbe;
+  },
+): ProbeDerivation | undefined {
+  const { probe, ...geometry } = input;
+  const { cameraId, sideCameraId, overheadSize, samples, planeZmm } = probe;
+  const corrections = [
+    geometry.correction,
+    ...(geometry.additionalCorrections ?? []),
+  ];
+  if (
+    !cameraId ||
+    !sideCameraId ||
+    cameraId === sideCameraId ||
+    !Number.isFinite(planeZmm) ||
+    corrections.some(
+      ({ sourceWidth, sourceHeight }) =>
+        sourceWidth !== overheadSize.width ||
+        sourceHeight !== overheadSize.height,
+    )
+  )
+    return;
+  return deriveProbeEnvelopeFromProbe({
+    ...geometry,
+    cameraIds: { overhead: cameraId, side: sideCameraId },
+    observations: samples,
+    probeZmm: planeZmm,
+  });
+}
+
+/** The current observations must independently confirm both saved cameras. */
+export function savedProbeMatchesLive(
+  derivation: ProbeDerivation,
+  observations: readonly ProbeObservation[],
+): boolean {
+  const { overhead, side, quads } = derivation;
+  if (!side) return false;
+  const corners = quads.flat();
+  return [overhead, side].every((fit) =>
+    probeCameraStillMatches(
+      fit,
+      observations,
+      corners,
+      MAX_SCREEN_PROJECTION_SPREAD_MM,
+    ),
+  );
+}
+
+/** Persist only the measured camera geometry needed by later operations. */
+export function installationCameraSides(
+  derivation: ProbeDerivation,
+  cameraIds: ProbeEnvelopeGeometry['cameraIds'],
+): InstallationCameraSide[] {
+  const metadata = (
+    fit: ProbeCameraFit,
+    cameraId: string | undefined,
+  ): InstallationCameraSide => ({
+    cameraId,
+    role: fit.role,
+    towardCamera: fit.towardCamera,
+    foreshortening: fit.foreshortening,
+    residualPx: fit.residualPx,
+    samples: fit.samples,
+    probeHomography: fit.homography,
+    probeReference: fit.reference,
+  });
+  const cameras = [metadata(derivation.overhead, cameraIds.overhead)];
+  if (derivation.side) cameras.push(metadata(derivation.side, cameraIds.side));
+  return cameras;
+}
+
 /** Place the current screen group on the plane of previously validated camera fits. */
 export function deriveProbeEnvelopeFromFits(
   input: ProbeEnvelopeGeometry & ProbeCameraFits,
@@ -144,6 +221,113 @@ export function deriveProbeEnvelopeFromFits(
   return projectProbeEnvelope(input, { cameraFits: { overhead, side } });
 }
 
+/** Point toward the corner whose position most needs further observations. */
+export function probeProjectionGuidance(
+  input: Pick<ProbeEnvelopeGeometry, 'correction' | 'additionalCorrections'> & {
+    observations: readonly ProbeObservation[];
+    requireSide: boolean;
+  },
+):
+  | {
+      target: ScreenPoint;
+      spreadMm: number;
+      frameMarginAt(point: ScreenPoint, current: ProbeObservation): number;
+    }
+  | undefined {
+  const overhead = fitProbeCamera({
+    role: 'overhead',
+    observations: input.observations,
+  });
+  if (!overhead) return;
+  const projection = projectProbeScreens(
+    [input.correction, ...(input.additionalCorrections ?? [])],
+    overhead,
+  );
+  const corner = projection?.worstCorner;
+  if (!corner || corner.spreadMm <= MAX_SCREEN_PROJECTION_SPREAD_MM) return;
+  const side = input.requireSide
+    ? fitProbeCamera({ role: 'side', observations: input.observations })
+    : undefined;
+  if (input.requireSide && !side) return;
+  const fits = side ? [overhead, side] : [overhead];
+  return {
+    ...corner,
+    frameMarginAt: (point, current) => {
+      let margin = Number.POSITIVE_INFINITY;
+      for (const fit of fits) {
+        const actual = current[fit.role];
+        if (!actual) return Number.NEGATIVE_INFINITY;
+        for (const matrix of [fit.homography, ...fit.validationHomographies]) {
+          const projected = projectProbePoint(matrix, point);
+          const anchor = projectProbePoint(matrix, current.tip);
+          if (!projected || !anchor) return Number.NEGATIVE_INFINITY;
+          const x = actual.x + projected.x - anchor.x;
+          const y = actual.y + projected.y - anchor.y;
+          margin = Math.min(margin, x, y, 1000 - x, 1000 - y);
+        }
+      }
+      return margin;
+    },
+  };
+}
+
+function projectProbeScreens(
+  corrections: readonly CameraCorrection[],
+  overhead: ProbeCameraFit,
+) {
+  const quads: ScreenPoint[][] = [];
+  let worstCorner: { target: ScreenPoint; spreadMm: number } | undefined;
+  try {
+    const [toBench, ...checks] = [
+      overhead.homography,
+      ...overhead.validationHomographies,
+    ].map(invertHomography);
+    for (const { points, rotation, sourceWidth, sourceHeight } of corrections) {
+      if (
+        ![sourceWidth, sourceHeight].every(
+          (size) => Number.isFinite(size) && size > 0,
+        )
+      )
+        return;
+      const image = pageOrderedQuad(points, rotation).map(({ x, y }) => ({
+        x: (1000 * x) / sourceWidth,
+        y: (1000 * y) / sourceHeight,
+      }));
+      const quad: ScreenPoint[] = [];
+      for (const point of image) {
+        const projected = projectProbePoint(toBench, point);
+        if (!projected) return;
+        // A good fit inside the probe can still diverge at a distant screen.
+        // Compare the full and held-out projections in bench units.
+        let spreadMm = 0;
+        for (const check of checks) {
+          const alternative = projectProbePoint(check, point);
+          if (!alternative) {
+            spreadMm = Number.POSITIVE_INFINITY;
+            break;
+          }
+          spreadMm = Math.max(
+            spreadMm,
+            Math.hypot(
+              alternative.x - projected.x,
+              alternative.y - projected.y,
+            ),
+          );
+        }
+        if (!worstCorner || spreadMm > worstCorner.spreadMm)
+          worstCorner = { target: projected, spreadMm };
+        quad.push(projected);
+      }
+      if (!isConvexQuad(quad)) return;
+      quads.push(quad);
+    }
+  } catch {
+    // Singular projective geometry cannot place the screens on the probe plane.
+    return;
+  }
+  return { quads, worstCorner };
+}
+
 /**
  * The overhead fit places the current page corners on the observed bench
  * plane. Each camera supplies its own measured near-side direction.
@@ -159,56 +343,13 @@ function projectProbeEnvelope(
     input.correction,
     ...(input.additionalCorrections ?? []),
   ];
-  const quads: ScreenPoint[][] = [];
-  try {
-    const [toBench, ...checks] = [
-      overhead.homography,
-      ...overhead.validationHomographies,
-    ].map(invertHomography);
-    const project = (inverse: number[], point: ScreenPoint) => {
-      const inverseDepth =
-        inverse[6] * point.x + inverse[7] * point.y + inverse[8];
-      if (!(inverseDepth > 0.1)) return;
-      const xy = applyHomography(inverse, point);
-      return Number.isFinite(xy.x) && Number.isFinite(xy.y) ? xy : undefined;
-    };
-    for (const { points, rotation, sourceWidth, sourceHeight } of corrections) {
-      if (
-        ![sourceWidth, sourceHeight].every(
-          (size) => Number.isFinite(size) && size > 0,
-        )
-      )
-        return;
-      const image = pageOrderedQuad(points, rotation).map(({ x, y }) => ({
-        x: (1000 * x) / sourceWidth,
-        y: (1000 * y) / sourceHeight,
-      }));
-      const quad: ScreenPoint[] = [];
-      for (const point of image) {
-        const projected = project(toBench, point);
-        if (!projected) return;
-        // A good fit inside the probe can still diverge at a distant screen.
-        // Refuse the envelope if held-out fits disagree there in bench units.
-        for (const check of checks) {
-          const alternative = project(check, point);
-          if (
-            !alternative ||
-            Math.hypot(
-              alternative.x - projected.x,
-              alternative.y - projected.y,
-            ) > MAX_SCREEN_PROJECTION_SPREAD_MM
-          )
-            return;
-        }
-        quad.push(projected);
-      }
-      if (!isConvexQuad(quad)) return;
-      quads.push(quad);
-    }
-  } catch {
-    // Singular projective geometry cannot place the screens on the probe plane.
+  const projection = projectProbeScreens(corrections, overhead);
+  if (
+    !projection?.worstCorner ||
+    projection.worstCorner.spreadMm > MAX_SCREEN_PROJECTION_SPREAD_MM
+  )
     return;
-  }
+  const { quads } = projection;
   const marginMm = input.marginMm ?? 15;
   const boundaries = deriveProbeEnvelope({
     quads,

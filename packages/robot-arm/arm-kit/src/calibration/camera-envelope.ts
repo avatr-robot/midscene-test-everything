@@ -1,6 +1,7 @@
 import {
   applyHomography,
   computeHomography,
+  invertHomography,
 } from '../camera/vision-geometry.js';
 import type { CameraKeepOut, ScreenPoint, Vector3 } from '../contracts.js';
 
@@ -67,6 +68,7 @@ const DEFAULT_OPTIONS: Required<ProbeFitOptions> = {
 };
 
 export const MIN_PROBE_SAMPLES = 5;
+export const MIN_PROBE_REUSE_SAMPLES = 4;
 const MIN_RELATIVE_DEPTH_CHANGE = 0.01;
 const MIN_DIRECTION_AGREEMENT = Math.cos(Math.PI / 6);
 const MIN_FORESHORTENING = 0.025;
@@ -112,37 +114,137 @@ function footprint(points: readonly ScreenPoint[]): number {
   return Math.abs(area) / 2;
 }
 
+function span(points: readonly ScreenPoint[]): number {
+  let longest = 0;
+  for (const [index, a] of points.entries()) {
+    for (let next = index + 1; next < points.length; next++) {
+      const b = points[next];
+      longest = Math.max(longest, Math.hypot(a.x - b.x, a.y - b.y));
+    }
+  }
+  return longest;
+}
+
+/** Verify the saved optics against new positions and the current screen area. */
+export function probeCameraStillMatches(
+  fit: ProbeCameraFit,
+  observations: readonly ProbeObservation[],
+  screens: readonly ScreenPoint[],
+  maxScreenErrorMm: number,
+): boolean {
+  const pairs = observations.flatMap(({ tip, ...views }) => {
+    const pixel = views[fit.role];
+    return finitePoint(pixel) && finitePoint(tip) ? [{ tip, pixel }] : [];
+  });
+  const tips = pairs.map(({ tip }) => tip);
+  const pixels = pairs.map(({ pixel }) => pixel);
+  if (
+    pairs.length !== observations.length ||
+    pairs.length < MIN_PROBE_REUSE_SAMPLES ||
+    span(tips) < DEFAULT_OPTIONS.minSpanMm ||
+    footprint(tips) < DEFAULT_OPTIONS.minAreaMm2 ||
+    !screens.length
+  )
+    return false;
+  if (
+    pairs.length === MIN_PROBE_REUSE_SAMPLES &&
+    tips.some(
+      (_, index) =>
+        footprint(tips.filter((_, other) => index !== other)) <
+        DEFAULT_OPTIONS.minAreaMm2 / 4,
+    )
+  )
+    return false;
+
+  const depth = (h: number[], { x, y }: ScreenPoint) =>
+    h[6] * x + h[7] * y + h[8];
+  const project = (h: number[], point: ScreenPoint, anchor: ScreenPoint) => {
+    if (!(depth(h, point) / depth(h, anchor) > 0.1)) return;
+    const pixel = applyHomography(h, point);
+    return finitePoint(pixel) ? pixel : undefined;
+  };
+  if (
+    pairs.some(({ tip, pixel }) => {
+      const projected = project(fit.homography, tip, fit.reference);
+      return (
+        !projected ||
+        Math.hypot(projected.x - pixel.x, projected.y - pixel.y) >
+          DEFAULT_OPTIONS.maxResidualPx
+      );
+    })
+  )
+    return false;
+
+  try {
+    const live = computeHomography(tips, pixels);
+    const liveDepth = depth(live, tips[0]);
+    const normal = unit({ x: -live[6] / liveDepth, y: -live[7] / liveDepth });
+    if (
+      !normal ||
+      normal.x * fit.towardCamera.x + normal.y * fit.towardCamera.y <
+        MIN_DIRECTION_AGREEMENT
+    )
+      return false;
+    const inverse = invertHomography(live);
+    return screens.every((point) => {
+      const pixel = project(fit.homography, point, fit.reference);
+      const actual = pixel && project(inverse, pixel, pixels[0]);
+      return (
+        !!actual &&
+        Math.hypot(actual.x - point.x, actual.y - point.y) <= maxScreenErrorMm
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
+interface ProbeFitInput {
+  role: ProbeCameraRole;
+  observations: readonly ProbeObservation[];
+  options?: ProbeFitOptions;
+}
+
 /**
  * Fit one camera from a probe pattern. The pattern's bench positions are known
  * from the robot and its pixels come from the model's tip observations; the
  * homography's third row is proportional to optical depth. Its downhill
  * direction determines the near side of the view on this plane.
  */
-export function fitProbeCamera(input: {
-  role: ProbeCameraRole;
-  observations: readonly ProbeObservation[];
-  options?: ProbeFitOptions;
-}): ProbeCameraFit | undefined {
+export function fitProbeCamera(
+  input: ProbeFitInput,
+): ProbeCameraFit | undefined {
+  return fitProbeCameraWithValidation(input)?.fit;
+}
+
+/** Only suggest rereads when the camera geometry can predict held-out points. */
+export function probeOverheadRefinementCandidates(
+  observations: readonly ProbeObservation[],
+): { observation: ProbeObservation; errorPx: number }[] {
+  const result = fitProbeCameraWithValidation({
+    role: 'overhead',
+    observations,
+    options: { maxResidualPx: Number.MAX_VALUE },
+  });
+  return (result?.validation ?? [])
+    .filter(({ errorPx }) => errorPx > DEFAULT_OPTIONS.maxResidualPx)
+    .sort((a, b) => b.errorPx - a.errorPx)
+    .map(({ observation, errorPx }) => ({ observation, errorPx }));
+}
+
+function fitProbeCameraWithValidation(input: ProbeFitInput) {
   const options = { ...DEFAULT_OPTIONS, ...input.options };
   const pairs = input.observations.flatMap((observation) => {
     const pixel = observation[input.role];
     if (!finitePoint(pixel) || !finitePoint(observation.tip)) return [];
-    return [{ tip: observation.tip, pixel }];
+    return [{ tip: observation.tip, pixel, observation }];
   });
   if (pairs.length < MIN_PROBE_SAMPLES) return;
   const zs = pairs.map(({ tip }) => tip.z);
   const zSpread = Math.max(...zs) - Math.min(...zs);
   if (!(zSpread <= options.maxHeightSpreadMm)) return;
   const tips = pairs.map(({ tip }) => ({ x: tip.x, y: tip.y }));
-  let spanMm = 0;
-  for (let left = 0; left < tips.length; left += 1) {
-    for (let right = left + 1; right < tips.length; right += 1) {
-      spanMm = Math.max(
-        spanMm,
-        Math.hypot(tips[left].x - tips[right].x, tips[left].y - tips[right].y),
-      );
-    }
-  }
+  const spanMm = span(tips);
   if (!(spanMm >= options.minSpanMm)) return;
   if (footprint(tips) < options.minAreaMm2) return;
   const centre = {
@@ -184,15 +286,25 @@ export function fitProbeCamera(input: {
 
     // A four-point fit can absorb a bad reading exactly. Each held-out point
     // must be predictable, and removing it must not change the camera side.
-    const validationHomographies: number[][] = [];
+    const validation: {
+      observation: ProbeObservation;
+      errorPx: number;
+      homography: number[];
+    }[] = [];
     for (const [omitted, pair] of pairs.entries()) {
       const held = fit(pairs.filter((_, index) => index !== omitted));
-      if (!held || !(errorAt(held.h, pair) <= options.maxResidualPx)) return;
+      if (!held) return;
+      const errorPx = errorAt(held.h, pair);
+      if (!(errorPx <= options.maxResidualPx)) return;
       const agreement =
         held.towardCamera.x * towardCamera.x +
         held.towardCamera.y * towardCamera.y;
       if (agreement < MIN_DIRECTION_AGREEMENT) return;
-      validationHomographies.push(held.h);
+      validation.push({
+        observation: pair.observation,
+        errorPx,
+        homography: held.h,
+      });
     }
 
     const origin = applyHomography(homography, centre);
@@ -212,16 +324,19 @@ export function fitProbeCamera(input: {
     const foreshortening = Math.abs(determinant) / largerSquared;
     if (!(foreshortening >= MIN_FORESHORTENING)) return;
     return {
-      role: input.role,
-      homography,
-      reference: centre,
-      validationHomographies,
-      towardCamera,
-      residualPx,
-      samples: pairs.length,
-      foreshortening,
-      planeZmm: zs.reduce((sum, z) => sum + z, 0) / zs.length,
-      spanMm,
+      fit: {
+        role: input.role,
+        homography,
+        reference: centre,
+        validationHomographies: validation.map(({ homography }) => homography),
+        towardCamera,
+        residualPx,
+        samples: pairs.length,
+        foreshortening,
+        planeZmm: zs.reduce((sum, z) => sum + z, 0) / zs.length,
+        spanMm,
+      },
+      validation,
     };
   } catch {
     // Degenerate or singular patterns cannot establish a camera side.

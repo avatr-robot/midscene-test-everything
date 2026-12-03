@@ -5,6 +5,7 @@ import {
   envelopeKeepOuts,
   fitProbeCamera,
   insideEnvelope,
+  probeOverheadRefinementCandidates,
   probePattern,
 } from '../src/calibration/camera-envelope.js';
 
@@ -231,6 +232,34 @@ it('refuses a probe pattern it cannot trust', () => {
       role: 'overhead',
       observations: observations({ overhead: almostAffine }),
     }),
+  ).toBeUndefined();
+});
+
+it('ranks misread overhead observations without accepting the fit', () => {
+  // Keep the camera direction observable despite the two misreads.
+  const project = pinhole(
+    { x: 0, y: -200, z: 250 },
+    { x: 0, y: 0, z: 0 },
+    FRAME,
+  );
+  const samples = [60, 75, 90, 105].flatMap((diameter) =>
+    observations({ overhead: project }, diameter),
+  );
+  const misread = (offset: number, x: number): ProbeObservation => {
+    const tip = { x, y: 0, z: PROBE_Z };
+    const pixel = project(tip);
+    return { tip, overhead: { ...pixel, x: pixel.x + offset } };
+  };
+  const smallerError = misread(-24, -5);
+  const largerError = misread(35, 5);
+  samples.push(smallerError, largerError);
+
+  const candidates = probeOverheadRefinementCandidates(samples);
+  expect(candidates).toHaveLength(2);
+  expect(candidates[0].observation).toBe(largerError);
+  expect(candidates[1].observation).toBe(smallerError);
+  expect(
+    fitProbeCamera({ role: 'overhead', observations: samples }),
   ).toBeUndefined();
 });
 

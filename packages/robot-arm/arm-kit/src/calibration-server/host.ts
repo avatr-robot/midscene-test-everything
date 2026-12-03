@@ -48,6 +48,7 @@ import {
   RobotArmError,
   SCREEN_DRIFT_DETECTION_ENABLED,
   type ToolProfile,
+  type WebPoint,
   semanticJson,
 } from '../contracts.js';
 import { controllerRuntime } from '../controller-runtime.js';
@@ -101,16 +102,19 @@ export interface ReferenceObservation {
   centered: boolean;
   trackOverheadTip: boolean;
   tipOnly: boolean;
+  overheadTipDetail?: { hint: WebPoint; only?: true };
   clearanceCheck?: ReferenceClearanceCheck;
   clearanceLift?: { side: CameraFrame; liftedMm: number };
   clearanceReference?: {
     overhead: CameraFrame;
     side: CameraFrame;
     deltaZMm: number;
+    operatorConfirmedHeight?: true;
   };
   landingCheck?: ReferenceLandingCheck & {
     markers: readonly ReferenceLandingMarker[];
   };
+  /** Aborts on cancellation or when the request's observation budget expires. */
   signal: AbortSignal;
 }
 
@@ -124,6 +128,7 @@ const REFERENCE_FRAME_MAX_SKEW_MS = 300;
 const REFERENCE_INITIAL_MARKER_WAIT_MS = 3_000;
 const REFERENCE_SCREEN_DRIFT_MM = 2;
 const REFERENCE_OBSERVATION_MAX_AGE_MS = 25_000;
+const REFERENCE_PROBE_TIP_DETAIL_TIMEOUT_MS = 12_000;
 const MAX_STEREO_PROBE_ANGLE_RAD = (0.5 * Math.PI) / 180;
 const debugStereo = getDebug('robot-arm:web-calibration');
 
@@ -322,7 +327,11 @@ export class CalibrationHost {
     let lastClearanceSide: CameraFrame | undefined;
     let beforeLiftSide: CameraFrame | undefined;
     let confirmedClearance:
-      | { overhead: CameraFrame; side: CameraFrame }
+      | {
+          overhead: CameraFrame;
+          side: CameraFrame;
+          operatorConfirmedHeight?: true;
+        }
       | undefined;
     let stereoChecked = false;
     return this.service.locateReference(
@@ -406,6 +415,13 @@ export class CalibrationHost {
         const { overhead, side, startedAt } = frames;
         const overheadSize = cameraProbeImage(overhead);
         const sideSize = side && cameraProbeImage(side);
+        const cameraFrames =
+          overheadSize &&
+          sideSize &&
+          overhead.capture?.deviceId === overheadCamera.camera.id &&
+          side?.capture?.deviceId === sideCamera.camera.id
+            ? { overheadSize, sideSize }
+            : undefined;
         if (
           !stereoChecked &&
           landingCheck &&
@@ -516,6 +532,28 @@ export class CalibrationHost {
             : undefined;
         observationSignal.throwIfAborted();
         const captureMs = performance.now() - captureStarted;
+        // Motion observations from this frame pair share one deadline.
+        const remainingFrameMs =
+          startedAt + REFERENCE_OBSERVATION_MAX_AGE_MS - Date.now();
+        const expiredObservation = (modelTimedOut = false) =>
+          new RobotArmError(
+            'VISION_UNAVAILABLE',
+            'Reference positioning waited too long for the next motion step. Retry with fresh camera frames.',
+            409,
+            {
+              referenceObservationExpired: true,
+              ...(modelTimedOut && { modelFailure: 'timeout' }),
+            },
+          );
+        if (remainingFrameMs <= 0) throw expiredObservation();
+        const frameTimeout = AbortSignal.timeout(remainingFrameMs);
+        const observationExpired = () =>
+          frameTimeout.aborted ||
+          Date.now() - startedAt >= REFERENCE_OBSERVATION_MAX_AGE_MS;
+        const assertObservationFresh = () => {
+          if (observationExpired()) throw expiredObservation();
+        };
+        const hint = clearanceCheck?.probeTip?.hint;
         const verifyStarted = performance.now();
         const observed = await verifySide({
           overhead,
@@ -524,23 +562,27 @@ export class CalibrationHost {
           centered,
           trackOverheadTip,
           tipOnly,
+          ...(hint && { overheadTipDetail: { hint } }),
           clearanceCheck,
           clearanceLift,
           clearanceReference,
           landingCheck: landingObservation,
-          signal: observationSignal,
+          signal: AbortSignal.any([observationSignal, frameTimeout]),
+        }).catch((error: unknown) => {
+          observationSignal.throwIfAborted();
+          if (
+            frameTimeout.aborted &&
+            (error === frameTimeout.reason ||
+              (error instanceof Error && error.cause === frameTimeout.reason))
+          )
+            throw expiredObservation(true);
+          throw error;
         });
         const verifyMs = performance.now() - verifyStarted;
         observationSignal.throwIfAborted();
         const checkObservation = () => {
           checkCameras();
-          if (Date.now() - startedAt > REFERENCE_OBSERVATION_MAX_AGE_MS)
-            throw new RobotArmError(
-              'VISION_UNAVAILABLE',
-              'Reference positioning waited too long for the next motion step. Retry with fresh camera frames.',
-              409,
-              { referenceObservationExpired: true },
-            );
+          assertObservationFresh();
         };
         checkObservation();
         if (clearanceCheck && !clearanceCheck.detail) {
@@ -555,12 +597,80 @@ export class CalibrationHost {
           observed.overheadTip &&
           observed.sideTip
         )
-          confirmedClearance = { overhead, side };
+          confirmedClearance = {
+            overhead,
+            side,
+            ...(clearanceCheck.operatorConfirmedHeight && {
+              operatorConfirmedHeight: true,
+            }),
+          };
+        const stereoFrames =
+          clearanceCheck?.probeTip && cameraFrames && side
+            ? { overhead, side, ...cameraFrames }
+            : undefined;
+        const stereoScreenCorners: ReferenceInspection['stereoScreenCorners'] =
+          stereoFrames
+            ? async (model, layout, correction) => {
+                observationSignal.throwIfAborted();
+                if (observationExpired()) return;
+                checkCameras();
+                const screen = await observeStereoScreen({
+                  ...stereoFrames,
+                  model,
+                  layout,
+                  correction,
+                }).catch(() => undefined);
+                observationSignal.throwIfAborted();
+                if (observationExpired()) return;
+                checkCameras();
+                return screen?.corners;
+              }
+            : undefined;
         return {
           ...observed,
           usedPreviousClearance: Boolean(clearanceReference),
-          cameraFrames:
-            overheadSize && sideSize ? { overheadSize, sideSize } : undefined,
+          cameraFrames,
+          stereoScreenCorners,
+          ...(cameraFrames &&
+            clearanceCheck &&
+            observed.overheadTip &&
+            observed.sideTip && {
+              currentProbeTips: {
+                overhead: observed.overheadTip,
+                side: observed.sideTip,
+                cameraFrames,
+                check: checkObservation,
+                ...(clearanceReference && { compared: true as const }),
+              },
+            }),
+          ...(cameraFrames &&
+            clearanceCheck &&
+            !clearanceReference &&
+            !clearanceCheck.operatorConfirmedHeight &&
+            clearanceCheck.targetGlassGapMm === undefined &&
+            observed.travelClearance === 'clear' &&
+            observed.overheadTip &&
+            observed.sideTip && { independentProbeFrame: true as const }),
+          ...(clearanceCheck?.probeTip && {
+            // Re-read geometry from the captured frame with its own budget.
+            refineOverheadTip: async (hint: WebPoint) => {
+              observationSignal.throwIfAborted();
+              const timeout = AbortSignal.timeout(
+                REFERENCE_PROBE_TIP_DETAIL_TIMEOUT_MS,
+              );
+              const refined = await verifySide({
+                overhead,
+                targetOutline: correction.points,
+                centered,
+                trackOverheadTip,
+                tipOnly: true,
+                overheadTipDetail: { hint, only: true },
+                signal: AbortSignal.any([observationSignal, timeout]),
+              }).catch(() => undefined);
+              observationSignal.throwIfAborted();
+              if (!timeout.aborted) return refined?.overheadTip;
+            },
+          }),
           timing: { captureMs, capturedAt: overhead.capturedAt, verifyMs },
           check: checkObservation,
         };

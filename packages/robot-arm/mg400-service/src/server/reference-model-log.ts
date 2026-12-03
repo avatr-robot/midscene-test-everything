@@ -98,6 +98,7 @@ export async function logReferenceObservation<
             capturedAt: clearanceReference.overhead.capturedAt,
             sideCapturedAt: clearanceReference.side.capturedAt,
             deltaZMm: clearanceReference.deltaZMm,
+            operatorConfirmedHeight: clearanceReference.operatorConfirmedHeight,
           },
           landingCheck,
           files,

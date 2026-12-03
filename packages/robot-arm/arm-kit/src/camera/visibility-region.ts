@@ -175,6 +175,42 @@ export async function cropVisibilityRegionAroundPoint(
     .toBuffer();
 }
 
+/** Crop a normalized neighborhood without changing its source pixel scale. */
+export async function cropFrameAroundPoint(
+  jpeg: Buffer,
+  { x, y }: WebPoint,
+  radius: number,
+) {
+  const image = sharp(jpeg, { limitInputPixels: 16_777_216 });
+  const { width: sourceWidth, height: sourceHeight } = await image.metadata();
+  if (!sourceWidth || !sourceHeight) return;
+  const left = Math.max(0, Math.floor(((x - radius) * sourceWidth) / 1000));
+  const top = Math.max(0, Math.floor(((y - radius) * sourceHeight) / 1000));
+  const right = Math.min(
+    sourceWidth,
+    Math.ceil(((x + radius) * sourceWidth) / 1000),
+  );
+  const bottom = Math.min(
+    sourceHeight,
+    Math.ceil(((y + radius) * sourceHeight) / 1000),
+  );
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return;
+  return {
+    jpeg: await image
+      .extract({ left, top, width, height })
+      .jpeg({ quality: 95 })
+      .toBuffer(),
+    left,
+    top,
+    width,
+    height,
+    sourceWidth,
+    sourceHeight,
+  };
+}
+
 /** Locate a visible part of one changing display in a camera with no saved quad. */
 export async function findVisibilityRegion(
   frames: readonly [Buffer, Buffer, Buffer],

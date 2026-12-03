@@ -1,6 +1,7 @@
 import { expect, it } from '@rstest/core';
 import {
   fitStereoCameraModel,
+  stereoCameraMatchesLive,
   triangulateStereoPoint,
 } from '../src/calibration/camera-stereo.js';
 import type { Vector3 } from '../src/contracts.js';
@@ -58,4 +59,30 @@ it('rejects a planar sweep even when it contains many observations', () => {
     return { tip: point, ...observe(point) };
   });
   expect(fitStereoCameraModel(planar)).toBeUndefined();
+});
+
+it('verifies the cached cameras against four separate live poses at one height', () => {
+  const model = fitStereoCameraModel(samples)!;
+  const liveSample = (x: number, y: number) => {
+    const tip = { x, y, z: 12 };
+    return { tip, ...observe(tip) };
+  };
+  const live = [-25, 25].flatMap((x) => [-18, 18].map((y) => liveSample(x, y)));
+  expect(stereoCameraMatchesLive(model, live)).toBe(true);
+  expect(stereoCameraMatchesLive(model, [...live.slice(0, 3), live[0]])).toBe(
+    false,
+  );
+  expect(
+    stereoCameraMatchesLive(
+      model,
+      [-30, -10, 10, 30].map((x) => liveSample(x, 0)),
+    ),
+  ).toBe(false);
+  const first = live[0];
+  expect(
+    stereoCameraMatchesLive(model, [
+      { ...first, side: { ...first.side, x: first.side.x + 9 } },
+      ...live.slice(1),
+    ]),
+  ).toBe(false);
 });

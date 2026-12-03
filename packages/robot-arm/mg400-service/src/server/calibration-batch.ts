@@ -31,6 +31,7 @@ import {
   quadCenter,
 } from '@midscene/arm-kit/internal/calibration/screen-position';
 import { verificationContextKey } from '@midscene/arm-kit/internal/calibration/verification/session-state';
+import { prepareModelFrame } from '@midscene/arm-kit/internal/camera/model-frame';
 import { controllerRuntime } from '@midscene/arm-kit/internal/controller-runtime';
 import { contactPoint, flangePose } from '@midscene/arm-kit/internal/domain';
 import type {
@@ -101,12 +102,11 @@ export class CalibrationBatch {
    * Set by a retry that carries the operator's own clearance confirmation, and
    * consumed by the reference search it restarts.
    */
-  private assertedClearance = false;
-  private consumeAssertedClearance() {
-    const asserted = this.assertedClearance;
-    this.assertedClearance = false;
-    return asserted;
-  }
+  private operatorClearance?: {
+    screenId: string;
+    pose: CartesianPose;
+    at: number;
+  };
   private recoveryMemory?: CalibrationRecoveryMemory;
   constructor(private readonly devices: PlaygroundDevices) {}
   private getRecoveryMemory() {
@@ -1099,6 +1099,7 @@ export class CalibrationBatch {
       this.assertLaunchCurrent(launchRevision);
       this.stopRevision = this.runtime.stopRevision;
       this.referenceModel = referenceModel;
+      this.operatorClearance = undefined;
       this.referenceModelFailed = false;
       this.verifiedReferenceStart = undefined;
       this.referenceGuidance = undefined;
@@ -1159,7 +1160,10 @@ export class CalibrationBatch {
       const owner = `model-check:${randomUUID()}`;
       const camera = await this.devices.cameras.acquire(id, owner);
       try {
-        frames.push({ cameraId: id, jpeg: await camera.rawFrame() });
+        const { jpeg } = await prepareModelFrame(await camera.rawFrame());
+        // This preflight checks the endpoint, so the model only needs to
+        // distinguish the two images, not transcribe hardware device paths.
+        frames.push({ cameraId: `camera-${frames.length + 1}`, jpeg });
       } finally {
         await this.devices.cameras.release(id, owner);
       }
@@ -1475,6 +1479,8 @@ export class CalibrationBatch {
         409,
       );
     const deviceId = host.deviceId;
+    const confirmed = this.operatorClearance;
+    this.operatorClearance = undefined;
     const correction = this.devices.entries
       .get(deviceId)
       ?.camera.getCorrection();
@@ -1575,6 +1581,7 @@ export class CalibrationBatch {
     const inspect: Parameters<CalibrationHost['locateReference']>[2] = async (
       observation,
     ) => {
+      const updateDebug = !observation.overheadTipDetail?.only;
       try {
         const outcome = await logReferenceObservation(
           {
@@ -1592,10 +1599,11 @@ export class CalibrationBatch {
             landingSession,
           ),
         );
-        await this.recordReferenceDebug(guidance, outcome.debug, observation);
+        if (updateDebug)
+          await this.recordReferenceDebug(guidance, outcome.debug, observation);
         return outcome;
       } catch (error) {
-        if (!signal.aborted) {
+        if (updateDebug && !signal.aborted) {
           const debug = isRobotArmError(error)
             ? (error.details?.referenceObservation as
                 | ReferenceObservationDebug
@@ -1635,11 +1643,11 @@ export class CalibrationBatch {
         // operator placed it and the eye-level search starts from there.
         {
           bootstrap,
-          // A retry after an uncertain clearance carries the operator's own
-          // confirmation; it lets the search continue instead of stopping it.
-          ...(this.consumeAssertedClearance()
-            ? { assertedClearance: true }
-            : {}),
+          ...(bootstrap &&
+            confirmed?.screenId === deviceId &&
+            Date.now() - confirmed.at < 60_000 && {
+              operatorClearancePose: confirmed.pose,
+            }),
           onPhase: (phase) => {
             guidance.phase = phase;
             if (phase === 'moving' || phase === 'lifting') {
@@ -1652,8 +1660,11 @@ export class CalibrationBatch {
     } catch (error) {
       const clearanceUnknown =
         isRobotArmError(error) &&
-        error.code === 'VISION_UNAVAILABLE' &&
-        error.details?.travelClearance === 'unknown';
+        ((error.code === 'VISION_UNAVAILABLE' &&
+          error.details?.travelClearance === 'unknown') ||
+          (error.code === 'PROBE_INCOMPLETE' &&
+            error.details?.probeReason === 'clearance-unconfirmed' &&
+            error.details.clearance !== 'too-low'));
       const landingUnknown =
         isRobotArmError(error) &&
         error.code === 'VISION_UNAVAILABLE' &&
@@ -1673,7 +1684,7 @@ export class CalibrationBatch {
         'Automatic reference positioning is unavailable. Place the stylus above the screen by hand, then confirm the placement.';
       if (clearanceUnknown)
         note =
-          'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.';
+          'Travel clearance is uncertain. Retry at this pose, or confirm clearance after inspecting all screens and the travel area.';
       else if (landingUnknown)
         note =
           'The model could not locate the screen reference. Place the stylus above the center of the selected screen by hand, then confirm the placement.';
@@ -2272,6 +2283,7 @@ export class CalibrationBatch {
     }
   }
   private stopActive(operatorStop: boolean) {
+    this.operatorClearance = undefined;
     // A retry or start can still be awaiting its motion preflight or store write.
     this.launchRevision++;
     if (this.stopping) return this.stopping;
@@ -2366,9 +2378,7 @@ export class CalibrationBatch {
         409,
       );
     this.busy = true;
-    // Only a retry carries the operator's clearance confirmation; any other
-    // command clears a stale one.
-    this.assertedClearance = action === 'retry' && assertedClearance === true;
+    this.operatorClearance = undefined;
     const launchRevision = this.launchRevision;
     try {
       const parkingOnly =
@@ -2447,19 +2457,39 @@ export class CalibrationBatch {
             409,
           );
         if (['failed', 'stopped'].includes(this.state!.status)) await this.task;
+        if (
+          !parkingOnly &&
+          state.automaticReference &&
+          (action === 'retry' || !this.task)
+        ) {
+          this.referenceModel = requireViewpointModel(
+            referenceModel ?? this.referenceModel,
+          );
+          this.referenceModelFailed = false;
+        }
+        if (
+          assertedClearance &&
+          action === 'retry' &&
+          !parkingOnly &&
+          row.placementFallback === 'clearance' &&
+          state.automaticReference
+        ) {
+          const pose = await this.runtime.assertCalibrationMotionReady(
+            this.selection(state.cameraId!).toolProfileId,
+          );
+          this.assertLaunchCurrent(launchRevision);
+          this.operatorClearance = {
+            screenId: row.deviceId,
+            pose,
+            at: Date.now(),
+          };
+        }
         if (this.task) {
           this.choice = action;
           await this.devices.entries.get(row.deviceId)?.host?.service.stop();
         } else {
           await this.assertResumeContext();
           this.assertLaunchCurrent(launchRevision);
-          if (!parkingOnly && state.automaticReference) {
-            this.referenceModel = requireViewpointModel(
-              referenceModel ?? this.referenceModel,
-            );
-            // A retry is the operator's explicit second chance for the model.
-            this.referenceModelFailed = false;
-          }
           await this.update(() => {
             if (!parkingOnly)
               row.status = action === 'skip' ? 'skipped' : 'pending';
@@ -2550,6 +2580,9 @@ export class CalibrationBatch {
         await this.update(() => {});
       }
       return this.read();
+    } catch (error) {
+      this.operatorClearance = undefined;
+      throw error;
     } finally {
       this.busy = false;
     }

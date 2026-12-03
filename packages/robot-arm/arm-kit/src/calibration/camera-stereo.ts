@@ -26,6 +26,9 @@ export interface StereoCameraModel {
 const MIN_SAMPLES = 12;
 const MIN_HEIGHT_SPAN_MM = 10;
 const MIN_XY_VARIANCE_MM2 = 16;
+const MIN_LIVE_SAMPLES = 4;
+const MIN_LIVE_XY_SPAN_MM = 25;
+const LIVE_XY_POSITION_TOLERANCE_MM = 0.5;
 const MAX_FIT_RMS = 7;
 const MAX_HOLDOUT_ERROR = 15;
 const MIN_RAY_ANGLE_DEG = 3;
@@ -39,6 +42,14 @@ function imagePoint({ x, y }: ScreenPoint) {
     x <= 1000 &&
     y >= 0 &&
     y <= 1000
+  );
+}
+
+function validSample({ tip, overhead, side }: StereoCameraSample) {
+  return (
+    [tip.x, tip.y, tip.z].every(Number.isFinite) &&
+    imagePoint(overhead) &&
+    imagePoint(side)
   );
 }
 
@@ -69,6 +80,15 @@ function leastSquares(rows: readonly number[][], values: readonly number[]) {
   );
 }
 
+function hasXYCoverage(points: readonly ScreenPoint[]) {
+  const cx = mean(points.map(({ x }) => x));
+  const cy = mean(points.map(({ y }) => y));
+  const xx = mean(points.map(({ x }) => (x - cx) ** 2));
+  const yy = mean(points.map(({ y }) => (y - cy) ** 2));
+  const xy = mean(points.map(({ x, y }) => (x - cx) * (y - cy)));
+  return (xx + yy - Math.hypot(xx - yy, 2 * xy)) / 2 >= MIN_XY_VARIANCE_MM2;
+}
+
 function coverage(samples: readonly StereoCameraSample[]) {
   if (samples.length < MIN_SAMPLES) return false;
   const heights = samples.map(({ tip }) => tip.z).sort((a, b) => a - b);
@@ -79,12 +99,7 @@ function coverage(samples: readonly StereoCameraSample[]) {
     MIN_HEIGHT_SPAN_MM
   )
     return false;
-  const cx = mean(samples.map(({ tip }) => tip.x));
-  const cy = mean(samples.map(({ tip }) => tip.y));
-  const xx = mean(samples.map(({ tip }) => (tip.x - cx) ** 2));
-  const yy = mean(samples.map(({ tip }) => (tip.y - cy) ** 2));
-  const xy = mean(samples.map(({ tip }) => (tip.x - cx) * (tip.y - cy)));
-  return (xx + yy - Math.hypot(xx - yy, 2 * xy)) / 2 >= MIN_XY_VARIANCE_MM2;
+  return hasXYCoverage(samples.map(({ tip }) => tip));
 }
 
 function project(
@@ -227,12 +242,7 @@ function fitCamera(
 export function fitStereoCameraModel(
   samples: readonly StereoCameraSample[],
 ): StereoCameraModel | undefined {
-  const valid = samples.filter(
-    ({ tip, overhead, side }) =>
-      [tip.x, tip.y, tip.z].every(Number.isFinite) &&
-      imagePoint(overhead) &&
-      imagePoint(side),
-  );
+  const valid = samples.filter(validSample);
   if (!coverage(valid)) return;
   const overheadDraft = fitProjection(valid, 'overhead');
   const sideDraft = fitProjection(valid, 'side');
@@ -261,6 +271,41 @@ export function fitStereoCameraModel(
       sampleCount: valid.length,
       inlierCount: inliers.length,
     };
+}
+
+/** Confirm both cached cameras against fresh, independently observed poses. */
+export function stereoCameraMatchesLive(
+  model: StereoCameraModel,
+  observations: readonly StereoCameraSample[],
+): boolean {
+  if (
+    observations.length < MIN_LIVE_SAMPLES ||
+    !observations.every(validSample)
+  )
+    return false;
+  const positions: ScreenPoint[] = [];
+  let spanMm = 0;
+  for (const { tip } of observations) {
+    const distances = positions.map(({ x, y }) =>
+      Math.hypot(tip.x - x, tip.y - y),
+    );
+    if (distances.some((distance) => distance <= LIVE_XY_POSITION_TOLERANCE_MM))
+      continue;
+    positions.push(tip);
+    spanMm = Math.max(spanMm, ...distances);
+  }
+  return (
+    positions.length >= MIN_LIVE_SAMPLES &&
+    spanMm >= MIN_LIVE_XY_SPAN_MM &&
+    hasXYCoverage(positions) &&
+    observations.every(
+      ({ tip, overhead, side }) =>
+        projectionError(model.overhead.projection, tip, overhead) <=
+          MAX_POINT_REPROJECTION_ERROR &&
+        projectionError(model.side.projection, tip, side) <=
+          MAX_POINT_REPROJECTION_ERROR,
+    )
+  );
 }
 
 /** Reconstruct a visible point when both cameras agree and have separate rays. */

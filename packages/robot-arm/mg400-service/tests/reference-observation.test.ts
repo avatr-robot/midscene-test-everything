@@ -1,5 +1,9 @@
 import { expect, it } from '@rstest/core';
 import {
+  SCREEN,
+  renderFrame,
+} from '../../arm-kit/tests/fixtures/perspective-frame';
+import {
   fuseLandingPoint,
   measureCameraPlacement,
   parallaxBiasUnits,
@@ -432,6 +436,120 @@ it.each([
     expect(result.travelClearance).toBe(expected);
     expect(result.hovering).toBe(false);
     expect(result.debug.travelClearance).toBe(expected);
+  },
+);
+
+it.each([
+  [
+    { x: 600, y: 450 },
+    { x: 526.09, y: 386.94 },
+  ],
+  [
+    { x: 990, y: 980 },
+    { x: 520, y: 390 },
+  ],
+  [null, { x: 520, y: 390 }],
+] as const)(
+  'refines only a consistent overhead tip during the clearance read (%j)',
+  async (overheadDetailTip, expected) => {
+    const overhead = await renderFrame({ screen: SCREEN });
+    const response = reply(
+      JSON.stringify({
+        ...reading,
+        overheadTip: { x: 520, y: 390 },
+        overheadDetailTip,
+        sideTip: { x: 120, y: 380 },
+        travelClearance: 'clear',
+      }),
+    );
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      expect(body.messages[0].content).toContain(
+        'Image 3 is an original-resolution crop',
+      );
+      expect(body.messages[1].content).toHaveLength(3);
+      return response(url, init);
+    }) as typeof fetch;
+    const result = await verifyReferenceObservation(
+      {
+        ...observation,
+        overhead,
+        clearanceCheck: { detail: false },
+        overheadTipDetail: { hint: { x: 500, y: 400 } },
+      },
+      model,
+      undefined,
+      fetchImpl,
+    );
+
+    expect(result.overheadTip?.x).toBeCloseTo(expected.x, 2);
+    expect(result.overheadTip?.y).toBeCloseTo(expected.y, 2);
+    expect(result.travelClearance).toBe('clear');
+  },
+);
+
+it('maps a clipped overhead crop back to the full frame without granting clearance', async () => {
+  const overhead = await renderFrame({ screen: SCREEN });
+  const response = reply(
+    JSON.stringify({
+      overheadDetailTip: { x: 400, y: 640 },
+      travelClearance: 'clear',
+    }),
+  );
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    expect(body.messages[1].content).toHaveLength(1);
+    return response(url, init);
+  }) as typeof fetch;
+  const result = await verifyReferenceObservation(
+    {
+      ...observation,
+      overhead,
+      side: undefined,
+      clearanceCheck: { detail: false },
+      overheadTipDetail: { hint: { x: 60, y: 930 }, only: true },
+    },
+    model,
+    undefined,
+    fetchImpl,
+  );
+
+  expect(result.overheadTip).toEqual({ x: 76.25, y: 928 });
+  expect(result.travelClearance).toBeUndefined();
+  expect(result.hovering).toBe(false);
+});
+
+it.each([
+  ['clear', true, 20, 'clear'],
+  ['clear', false, 20, 'unknown'],
+  ['clear', true, -1, 'unknown'],
+  ['clear', true, 1, 'unknown'],
+  ['too-low', true, 20, 'too-low'],
+  ['unknown', true, 20, 'unknown'],
+] as const)(
+  'checks %s against current visibility %s and measured gap %s',
+  async (reported, viewClear, targetGlassGapMm, expected) => {
+    const result = await verifyReferenceObservation(
+      {
+        ...observation,
+        clearanceCheck: {
+          detail: true,
+          operatorConfirmedHeight: true,
+          targetGlassGapMm,
+        },
+      },
+      model,
+      undefined,
+      reply(
+        JSON.stringify({
+          ...reading,
+          viewClear,
+          sideTip: { x: 200, y: 350 },
+          travelClearance: reported,
+        }),
+      ),
+    );
+    expect(result.travelClearance).toBe(expected);
   },
 );
 

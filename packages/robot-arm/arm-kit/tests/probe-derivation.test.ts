@@ -6,8 +6,14 @@ import {
 import {
   deriveProbeEnvelopeFromFits,
   deriveProbeEnvelopeFromProbe,
+  deriveProbeEnvelopeFromSavedProbe,
+  installationCameraSides,
+  savedProbeMatchesLive,
 } from '../src/calibration/probe-derivation.js';
-import type { CameraCorrection } from '../src/contracts.js';
+import type {
+  CameraCorrection,
+  InstallationCameraProbe,
+} from '../src/contracts.js';
 
 interface Vec {
   x: number;
@@ -233,4 +239,97 @@ it('updates the screen boundary using the same measured camera fits', () => {
       overhead: { ...first.overhead, validationHomographies: [] },
     }),
   ).toBeUndefined();
+});
+
+it('rebuilds a changed screen group from the saved camera observations', () => {
+  const probe: InstallationCameraProbe = {
+    robotProfileId: 'robot',
+    toolProfileId: 'tool',
+    cameraId: 'top-cam',
+    sideCameraId: 'front-cam',
+    robotGeometryRevision: 1,
+    toolGeometryRevision: 1,
+    overheadSize: FRAME,
+    sideSize: FRAME,
+    sampledAt: '2026-01-01T00:00:00.000Z',
+    planeZmm: 10,
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+    samples: observations.map(({ tip, overhead, side }) => ({
+      tip,
+      overhead: overhead!,
+      side: side!,
+    })),
+  };
+  const previous = deriveProbeEnvelopeFromSavedProbe({ probe, correction })!;
+  const [topLeft, topRight, bottomRight, bottomLeft] = page.map((point) =>
+    overhead({ ...point, y: point.y + 100 }),
+  );
+  const input = {
+    probe,
+    correction,
+    additionalCorrections: [
+      {
+        ...correction,
+        points: { topLeft, topRight, bottomRight, bottomLeft },
+      },
+    ],
+  };
+  const current = deriveProbeEnvelopeFromSavedProbe(input)!;
+  expect(current.quads).toHaveLength(2);
+  expect(current.boundaries[1].point.y).toBeGreaterThan(125);
+  expect(current.fingerprint).not.toBe(previous.fingerprint);
+  expect(
+    installationCameraSides(current, {
+      overhead: probe.cameraId,
+      side: probe.sideCameraId,
+    }),
+  ).toMatchObject([
+    { cameraId: 'top-cam', role: 'overhead', samples: probe.samples.length },
+    { cameraId: 'front-cam', role: 'side', samples: probe.samples.length },
+  ]);
+  expect(
+    deriveProbeEnvelopeFromSavedProbe({
+      ...input,
+      probe: { ...probe, samples: probe.samples.slice(0, 4) },
+    }),
+  ).toBeUndefined();
+  expect(
+    deriveProbeEnvelopeFromSavedProbe({
+      ...input,
+      probe: { ...probe, overheadSize: { ...FRAME, width: 1920 } },
+    }),
+  ).toBeUndefined();
+});
+
+it('requires current spatial evidence from both cameras before reusing a fit', () => {
+  const saved = deriveProbeEnvelopeFromProbe({
+    correction,
+    observations,
+    cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+    probeZmm: 10,
+  })!;
+  const live = probePattern(85, Math.PI / 9)
+    .slice(0, 4)
+    .map(({ dx, dy }) => {
+      const tip = { x: dx, y: dy, z: 10 };
+      return {
+        tip,
+        overhead: normalise(overhead(tip)),
+        side: normalise(side(tip)),
+      };
+    });
+  expect(savedProbeMatchesLive(saved, live)).toBe(true);
+  expect(savedProbeMatchesLive(saved, live.slice(0, 3))).toBe(false);
+
+  const moved = pinhole({ x: 58, y: 600, z: 120 }, { x: 58, y: 0, z: 0 });
+  expect(
+    savedProbeMatchesLive(
+      saved,
+      live.map(({ tip, ...point }) => ({
+        ...point,
+        tip,
+        side: normalise(moved(tip)),
+      })),
+    ),
+  ).toBe(false);
 });
