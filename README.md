@@ -46,7 +46,7 @@ Automate physical touchscreens (car cockpits, industrial panels) via a robotic a
   </tr>
   <tr>
     <td><video src="https://github.com/user-attachments/assets/a8946f0f-245d-48aa-832e-8d77eb700bca" controls width="100%"></video></td>
-    <td><video src="https://github.com/user-attachments/assets/e1457d75-d693-40b7-b478-d3f49108a1a6" controls width="100%"></video></td>
+    <td><video src="https://github.com/user-attachments/assets/d7a7594c-bd23-4354-a762-d6f727ecc6ef" controls width="100%"></video></td>
   </tr>
 </table>
 
@@ -76,6 +76,16 @@ With [esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent), 
 </table>
 
 [Set up the board and run your first test →](./packages/ios-esp32/README.md)
+
+### 🖥️ Screen Relay × Remote Desktop
+
+Midscene Connect uses [screen-relay](https://github.com/vercel-labs/screen-relay) to control local, remote, or virtual desktops across Windows, macOS, and Linux. In this demo on a remote Windows desktop, the agent creates `README.txt`, writes a URL in Notepad, then checks the filename and the full URL.
+
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e2c4ab5f-9780-46f4-a8e1-8480e5669d1d" controls width="100%"></video></td></tr>
+</table>
+
+[Connect a remote desktop and run your first test →](./packages/screen-relay/README.md)
 
 ### 🤝 Showcase your solution
 
@@ -168,6 +178,7 @@ iOS AirLink and the MG400 service host many devices. Each one is at `http://<hos
 | --- | --- |
 | [`mg400-service`](./packages/robot-arm/mg400-service/README.md) | DOBOT MG400 device service, including setup, calibration, and touchscreen control |
 | [`arm-kit`](./packages/robot-arm/arm-kit/README.md) | Adapter API for integrating custom robot arms |
+| [`screen-relay`](./packages/screen-relay/README.md) | Connect a local, remote, or virtual desktop to Midscene Connect |
 | [`ios-airlink`](./packages/ios-airlink/README.md) | Connect to and control physical iPhones from macOS |
 | [`ios-esp32`](./packages/ios-esp32/README.md) | Run Midscene E2E tests on real iPhones via an `esp32-iphone-agent` board |
 | [`robotics-vision`](./packages/shared/vision/README.md) | Cross-platform camera capture, ArUco screen calibration, and perspective correction |
@@ -181,6 +192,7 @@ See the [contributing guide](./CONTRIBUTING.md) for local setup and development 
 - Special thanks to our community contributor, the [AVATR Robotic team](https://www.avatr.com), who spearheaded the development of the core architecture, camera calibration, and motion control for this physical testing solution, thoroughly validating it in real-world automotive cockpit scenarios.
 - [iphone-use](https://github.com/xhoantran/iphone-use) is the source of parts of the Bluetooth HID descriptors used in iOS AirLink.
 - The open-source [esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent) project provides all the low-level device capabilities in `ios-esp32`, including screen capture and Bluetooth HID control.
+- [screen-relay](https://github.com/vercel-labs/screen-relay) provides the desktop screen capture and mouse/keyboard input backend used by `@midscene/screen-relay`.
 
 ## 📖 License
 

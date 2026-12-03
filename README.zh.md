@@ -44,7 +44,7 @@
   </tr>
   <tr>
     <td><video src="https://github.com/user-attachments/assets/a8946f0f-245d-48aa-832e-8d77eb700bca" controls width="100%"></video></td>
-    <td><video src="https://github.com/user-attachments/assets/92ce9e69-ada6-46c3-a8f4-dba8d3b7a4ed" controls width="100%"></video></td>
+    <td><video src="https://github.com/user-attachments/assets/75f45f0e-daa9-464e-bfba-c68b09762d2e" controls width="100%"></video></td>
   </tr>
 </table>
 
@@ -74,6 +74,16 @@
 </table>
 
 [配置开发板并运行第一个测试 →](./packages/ios-esp32/README.zh.md)
+
+### 🖥️ Screen Relay × 远程桌面
+
+Midscene Connect 通过 [screen-relay](https://github.com/vercel-labs/screen-relay) 操作 Windows、macOS 或 Linux 上的本机、远程与虚拟桌面。在这个远程 Windows 桌面演示中，Agent 新建 `README.txt`，在记事本里写入网址，再核对文件名和完整网址。
+
+<table align="center">
+  <tr><td width="480"><video src="https://github.com/user-attachments/assets/e2c4ab5f-9780-46f4-a8e1-8480e5669d1d" controls width="100%"></video></td></tr>
+</table>
+
+[连接远程桌面并运行第一个测试 →](./packages/screen-relay/README.zh.md)
 
 ### 🤝 欢迎贡献你的成功案例
 
@@ -164,7 +174,8 @@ iOS AirLink 与 MG400 服务会同时托管多台设备，每台设备的地址�
 | --- | --- |
 | [`mg400-service`](./packages/robot-arm/mg400-service/README.zh.md) | DOBOT MG400 设备服务，提供配置、校准和触屏操作 |
 | [`arm-kit`](./packages/robot-arm/arm-kit/README.zh.md) | 机械臂适配器接口，可用于接入自定义机械臂 |
-| [`ios-airlink`](./packages/ios-airlink/README.md) | 在 macOS 上连接和控制 iPhone 真机 |
+| [`screen-relay`](./packages/screen-relay/README.zh.md) | 通过 Midscene Connect 操作本机、远程或虚拟桌面 |
+| [`ios-airlink`](./packages/ios-airlink/README.zh.md) | 在 macOS 上连接和控制 iPhone 真机 |
 | [`ios-esp32`](./packages/ios-esp32/README.zh.md) | 基于 `esp32-iphone-agent` 硬件板子在 iPhone 真机上运行 Midscene E2E 测试 |
 | [`robotics-vision`](./packages/shared/vision/README.zh.md) | 跨平台摄像头采集、ArUco 屏幕标定与透视校正 |
 
@@ -177,6 +188,7 @@ iOS AirLink 与 MG400 服务会同时托管多台设备，每台设备的地址�
 - 特别感谢来自社区的贡献者 [阿维塔科技 Robotic 团队](https://www.avatr.com)：主导研发了机械臂物理触屏自动化方案的核心架构、相机标定与运动控制能力，并在真实车载座舱测试场景中完成了全面落地验证。
 - iOS AirLink 的部分蓝牙 HID 描述符改编自 [iphone-use](https://github.com/xhoantran/iphone-use)。
 - `ios-esp32` 的底层设备能力，包括屏幕采集与蓝牙 HID 控制，均来自开源项目 [esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent)。
+- `@midscene/screen-relay` 的底层桌面截图与键鼠控制能力来自开源项目 [screen-relay](https://github.com/vercel-labs/screen-relay)。
 
 ## 📖 许可证
 

@@ -1,0 +1,46 @@
+{
+  "name": "@midscene/screen-relay",
+  "version": "0.0.0",
+  "description": "Connect a screen-relay desktop to Midscene Connect",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/web-infra-dev/midscene-test-everything.git",
+    "directory": "packages/screen-relay"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "engines": {
+    "node": "^22.12.0 || >=24.0.0"
+  },
+  "bin": {
+    "midscene-screen-relay": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/device.d.ts",
+      "import": "./dist/device.js"
+    }
+  },
+  "files": ["dist", "README.zh.md"],
+  "scripts": {
+    "build": "rslib build",
+    "typecheck": "tsc --noEmit",
+    "test": "rstest run tests/unit",
+    "test:desktop": "rstest run tests/desktop"
+  },
+  "dependencies": {
+    "@midscene/connect": "1.19.0",
+    "@midscene/robotics-shared": "workspace:*",
+    "screen-relay": "0.1.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.3",
+    "@rslib/core": "^0.18.3",
+    "@rstest/core": "0.12.0"
+  }
+}
