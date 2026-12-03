@@ -351,22 +351,21 @@ export class StationaryPhoneObservation {
       for (;;) {
         check();
         const settledAt = this.started + settleMs;
-        const ready = this.readings.filter((entry) => entry.at >= settledAt);
-        if (ready.length >= 2) {
-          const latest = ready[ready.length - 1];
-          const earlier = ready.find(
-            (entry) => latest.at - entry.at >= CONFIRM_INTERVAL_MS,
-          );
-          if (
-            earlier &&
-            this.current &&
-            matches(earlier.reading, latest.reading) &&
-            matches(latest.reading, this.current)
-          ) {
-            this.evidence.outcome = latest.reading.point
-              ? 'touched'
-              : 'no_touch';
-            return latest.reading.point;
+        const latest = this.readings.at(-1);
+        if (latest && this.current && matches(latest.reading, this.current)) {
+          // Only the most recent uninterrupted stationary interval counts.
+          // A displaced first frame can settle, and a later excursion starts
+          // a new interval even if the pointer returns to its original pixel.
+          for (let i = this.readings.length - 2; i >= 0; i--) {
+            const entry = this.readings[i];
+            if (entry.at < settledAt || !matches(entry.reading, latest.reading))
+              break;
+            if (latest.at - entry.at >= CONFIRM_INTERVAL_MS) {
+              this.evidence.outcome = latest.reading.point
+                ? 'touched'
+                : 'no_touch';
+              return latest.reading.point;
+            }
           }
         }
         if (performance.now() >= streamDeadline)

@@ -441,6 +441,8 @@ export class AutomaticCapture {
       {
         screen: config.screen,
         tool: config.tool,
+        cameraBoundaries: host.cameraBoundaries?.(),
+        screenToPage: (point) => project(imageToWeb, point),
         minimumTravelTipZMm: config.minimumTravelTipZMm,
         directTravel: config.directTravel,
       },

@@ -3,8 +3,19 @@
 // Phone transport, persistence and motion ownership
 // are supplied by the Arm Kit bridge; boundary verification remains in its workflow.
 import { randomUUID } from 'node:crypto';
-import { CALIBRATION_PHONE_POLICY } from '../../assisted-contracts.js';
-import { type CartesianPose, RobotArmError } from '../../contracts.js';
+import {
+  CAMERA_BOUNDARY_EPSILON_MM,
+  boundaryExcessMm,
+} from '../../application/teaching-constraints.js';
+import {
+  CALIBRATION_PHONE_POLICY,
+  needsQualityReview,
+} from '../../assisted-contracts.js';
+import {
+  type CameraKeepOut,
+  type CartesianPose,
+  RobotArmError,
+} from '../../contracts.js';
 import { contactPoint, flangePose, rotate, unit } from '../../domain.js';
 import {
   scaleAcceleration,
@@ -14,10 +25,12 @@ import { insideTaughtTravelSpace } from '../taught-position.js';
 import {
   type ScreenPoint2,
   affinePoint,
+  coverage,
   fitAffine,
   screenFrame,
 } from './geometry.js';
 import { fitSamplePlane } from './plane.js';
+import { touchCoverageReading } from './quality.js';
 import {
   type ApplicationContext,
   type AutoCalibrationProgress,
@@ -44,6 +57,7 @@ const FAST_LOCAL_STEPS = 6;
 const FAST_GRID_RETRY_INSET_MM = 3;
 const FAST_SLIDE_AUDIT_INSET_FRACTION = 0.2;
 const FAST_SLIDE_HEIGHT_SWEEP_MM = 10;
+const SLIDE_REPLACEMENT_BOUNDARY_MARGIN_MM = 0.5;
 const FAST_SLIDE_HEIGHT_COARSE_STEP_MM = 0.5;
 const FAST_RUN_RECOVERY_STEPS = 12;
 const FAST_GRID_POINT_RECOVERY_STEPS = 12;
@@ -177,6 +191,7 @@ export function auditTargets(
   sliding?: {
     firstContact: ScreenPoint2;
     auditPosition: (target: ScreenCalibTarget) => ScreenPoint2;
+    allowsAudit?: (point: ScreenPoint2) => boolean;
   },
 ): ScreenCalibTarget[] {
   const corners = targets.filter((target) => target.role === 'fit');
@@ -193,11 +208,20 @@ export function auditTargets(
   const positions = corners.map((corner) =>
     sliding ? sliding.auditPosition(corner) : corner.css,
   );
+  const allowed = positions.map(
+    (point) => sliding?.allowsAudit?.(point) ?? true,
+  );
   let best: [number, number] | undefined = sliding ? undefined : [0, 1];
   let bestArea = sliding ? 1e-6 : -1;
   for (let i = 0; i < corners.length; i++)
     for (let j = i + 1; j < corners.length; j++) {
-      if (sliding && (ys[i] - middleY) * (ys[j] - middleY) >= 0) continue;
+      if (
+        sliding &&
+        (!allowed[i] ||
+          !allowed[j] ||
+          (ys[i] - middleY) * (ys[j] - middleY) >= 0)
+      )
+        continue;
       const ax = (positions[i].x - reference.x) / width;
       const ay = (positions[i].y - reference.y) / height;
       const bx = (positions[j].x - reference.x) / width;
@@ -208,6 +232,12 @@ export function auditTargets(
         best = [i, j];
       }
     }
+  if (!best && allowed.includes(false))
+    throw new RobotArmError(
+      'CAMERA_BOUNDARY_EXCEEDED',
+      'The camera-side boundaries leave too little room for two height audit points',
+      409,
+    );
   if (!best)
     throw new RobotArmError(
       'CALIBRATION_QUALITY',
@@ -216,6 +246,162 @@ export function auditTargets(
     );
   return [corners[best[0]], corners[best[1]]].sort(
     (a, b) => a.css.y - b.css.y || a.css.x - b.css.x,
+  );
+}
+
+function slidingSweepStart(point: ScreenPoint2, inside: ScreenPoint2) {
+  const distance = Math.hypot(inside.x - point.x, inside.y - point.y);
+  if (distance <= 0.4) return;
+  const fraction = Math.min(FAST_SLIDE_HEIGHT_SWEEP_MM / distance, 0.5);
+  return {
+    x: point.x + (inside.x - point.x) * fraction,
+    y: point.y + (inside.y - point.y) * fraction,
+  };
+}
+
+function allowsCameraBoundaries(
+  point: ScreenPoint2,
+  boundaries: readonly CameraKeepOut[],
+) {
+  if (!boundaries.length) return true;
+  const excess = boundaryExcessMm({ ...point, z: 0 }, boundaries);
+  return Number.isFinite(excess) && excess <= CAMERA_BOUNDARY_EPSILON_MM;
+}
+
+function planSlidingGrid(
+  targets: ScreenCalibTarget[],
+  frame: ReturnType<typeof screenFrame>,
+  boundaries: readonly CameraKeepOut[],
+  screenToPage: ApplicationContext['screenToPage'],
+  directionSamples: readonly ScreenPoint2[],
+) {
+  if (
+    targets.every((target) =>
+      allowsCameraBoundaries(
+        affinePoint(frame.inverse, target.screen),
+        boundaries,
+      ),
+    )
+  )
+    return targets;
+
+  const center = {
+    x: (frame.pixelWidth - 1) / 2,
+    y: (frame.pixelHeight - 1) / 2,
+  };
+  const minX = Math.min(...targets.map(({ css }) => css.x));
+  const maxX = Math.max(...targets.map(({ css }) => css.x));
+  const minY = Math.min(...targets.map(({ css }) => css.y));
+  const maxY = Math.max(...targets.map(({ css }) => css.y));
+  const directionPositions = directionSamples.map((point) =>
+    affinePoint(frame.inverse, point),
+  );
+  type Candidate = {
+    target: ScreenCalibTarget;
+    robot: ScreenPoint2;
+    distance: number;
+  };
+  const candidates = targets.map((target): Candidate[] => {
+    const robot = affinePoint(frame.inverse, target.screen);
+    if (allowsCameraBoundaries(robot, boundaries))
+      return [{ target, robot, distance: 0 }];
+    if (!screenToPage) return [];
+    const toward = [
+      { x: center.x, y: target.screen.y },
+      { x: target.screen.x, y: center.y },
+      center,
+    ];
+    return toward.flatMap((end) => {
+      const endRobot = affinePoint(frame.inverse, end);
+      let fraction = 0;
+      let maxFraction = 1;
+      for (const boundary of boundaries) {
+        const delta = SLIDE_REPLACEMENT_BOUNDARY_MARGIN_MM;
+        const from = boundaryExcessMm({ ...robot, z: 0 }, [boundary]) + delta;
+        const to = boundaryExcessMm({ ...endRobot, z: 0 }, [boundary]) + delta;
+        if (
+          !Number.isFinite(from) ||
+          !Number.isFinite(to) ||
+          (from > 0 && to > 0)
+        )
+          return [];
+        if (from > 0) fraction = Math.max(fraction, from / (from - to));
+        else if (to > 0)
+          maxFraction = Math.min(maxFraction, from / (from - to));
+      }
+      if (!(fraction > 0 && fraction < 1 && fraction <= maxFraction)) return [];
+      const screen = {
+        x: target.screen.x + (end.x - target.screen.x) * fraction,
+        y: target.screen.y + (end.y - target.screen.y) * fraction,
+      };
+      const css = screenToPage(screen);
+      if (
+        !(
+          css.x >= minX - 1e-6 &&
+          css.x <= maxX + 1e-6 &&
+          css.y >= minY - 1e-6 &&
+          css.y <= maxY + 1e-6
+        )
+      )
+        return [];
+      const next = affinePoint(frame.inverse, screen);
+      if (!allowsCameraBoundaries(next, boundaries)) return [];
+      return [
+        {
+          target: { ...target, screen, css },
+          robot: next,
+          distance: Math.hypot(next.x - robot.x, next.y - robot.y),
+        },
+      ];
+    });
+  });
+
+  let best: ScreenCalibTarget[] | undefined;
+  let shortest = Number.POSITIVE_INFINITY;
+  const selected: Candidate[] = [];
+  const near = (a: ScreenPoint2, b: ScreenPoint2) =>
+    Math.hypot(a.x - b.x, a.y - b.y) < FAST_GRID_RETRY_INSET_MM;
+  const search = (distance: number) => {
+    if (distance >= shortest) return;
+    const next = candidates[selected.length];
+    if (!next) {
+      const planned = selected.map(({ target }) => target);
+      const fit = planned.filter(({ role }) => role === 'fit');
+      if (
+        fit.length < 4 ||
+        planned.length - fit.length < 2 ||
+        needsQualityReview(
+          touchCoverageReading(
+            coverage(
+              [...directionSamples, ...fit.map(({ screen }) => screen)],
+              frame,
+            ),
+          ),
+        )
+      )
+        return;
+      best = planned;
+      shortest = distance;
+      return;
+    }
+    for (const candidate of next) {
+      if (
+        selected.some(({ robot }) => near(robot, candidate.robot)) ||
+        (candidate.target.role === 'validation' &&
+          directionPositions.some((point) => near(point, candidate.robot)))
+      )
+        continue;
+      selected.push(candidate);
+      search(distance + candidate.distance);
+      selected.pop();
+    }
+  };
+  search(0);
+  if (best) return best;
+  throw new RobotArmError(
+    'CAMERA_BOUNDARY_EXCEEDED',
+    'The camera-side boundaries leave too little screen area for independent grid sampling',
+    409,
   );
 }
 
@@ -837,10 +1023,17 @@ export async function runAutoExploration(
             const lastTouchRecheck = await pressFromReference(touchZ);
             let confirmed = lastTouchRecheck;
             let clear = trial.measured;
+            let retried = false;
             if (!lastTouchRecheck.screen && previousTouchZ !== undefined) {
               clear = lastTouchRecheck.measured;
               touchZ = previousTouchZ;
               confirmed = await pressFromReference(touchZ);
+            }
+            if (!confirmed.screen && previousTouchZ === undefined) {
+              // A marginal first contact can miss once at its measured depth.
+              // Confirm a fresh release before trying that depth again.
+              confirmed = await pressFromReference(touchZ);
+              retried = true;
             }
             if (!confirmed.screen)
               throw new RobotArmError(
@@ -864,9 +1057,10 @@ export async function runAutoExploration(
               contact: contactBetween(clear, confirmed.measured),
               pressCommandZ: touchZ,
               pressedZ: confirmed.measured.z,
+              ...(retried && { recovered: true }),
               heightIntervalMm: [confirmed.measured.z, clear.z],
               screen: confirmed.screen,
-              weight,
+              weight: retried ? Math.min(weight, 0.5) : weight,
               zSource: 'measured',
             };
           }
@@ -1261,10 +1455,21 @@ export async function runAutoExploration(
       409,
     );
 
-  const gridTargets = fast
+  const originalGridTargets = fast
     ? fastExplorationTargets(targets.targets)
     : targets.targets;
   const slide = fast && options.collection === 'slide';
+  const cameraBoundaries = ctx.cameraBoundaries ?? [];
+  const gridTargets =
+    slide && cameraBoundaries.length
+      ? planSlidingGrid(
+          originalGridTargets,
+          initialFrame,
+          cameraBoundaries,
+          ctx.screenToPage,
+          probes.map(({ screen }) => screen),
+        )
+      : originalGridTargets;
   let useSlide = false;
   const preferredDirection = unit(
     rotate(start.orientation, tool.contactDirection),
@@ -1330,6 +1535,18 @@ export async function runAutoExploration(
     { x, y }: ScreenPoint2,
     { pressZ, surfaceZ }: ReturnType<typeof predictPoint>,
   ): Promise<SampledTouch> => {
+    const from = grid.at(-1)?.contact ?? probes.at(-1)?.contact;
+    if (
+      cameraBoundaries.length &&
+      (!from ||
+        !allowsCameraBoundaries(from, cameraBoundaries) ||
+        !allowsCameraBoundaries({ x, y }, cameraBoundaries))
+    )
+      throw new RobotArmError(
+        'CAMERA_BOUNDARY_EXCEEDED',
+        'The planned grid slide crosses a camera-side boundary',
+        409,
+      );
     const afterRecovery = grid.at(-1)?.recovered === true;
     if (afterRecovery) timing?.('slide-after-recovery-attempt', 0);
     const measured = await moveAtSlideHeight(
@@ -1372,15 +1589,36 @@ export async function runAutoExploration(
     x: point.x + (inside.x - point.x) * fraction,
     y: point.y + (inside.y - point.y) * fraction,
   });
-  const auditPosition = (target: ScreenCalibTarget) =>
+  const interiorPosition = (target: ScreenCalibTarget) =>
     inset(
       affinePoint(initialFrame.inverse, target.screen),
       FAST_SLIDE_AUDIT_INSET_FRACTION,
     );
+  const allowsAudit = (point: ScreenPoint2) => {
+    const start = slidingSweepStart(point, inside);
+    // The whole sweep stays inside every half-plane if both endpoints do.
+    return (
+      !!start &&
+      allowsCameraBoundaries(start, cameraBoundaries) &&
+      allowsCameraBoundaries(point, cameraBoundaries)
+    );
+  };
+  const auditPosition = (target: ScreenCalibTarget) => {
+    const point = interiorPosition(target);
+    if (!cameraBoundaries.length || allowsAudit(point)) return point;
+    const replacement = gridTargets.find(({ id }) => id === target.id);
+    return replacement ? interiorPosition(replacement) : point;
+  };
   const auditPoints = fast
     ? auditTargets(
-        gridTargets,
-        slide ? { firstContact: first.contact, auditPosition } : undefined,
+        originalGridTargets,
+        slide
+          ? {
+              firstContact: first.contact,
+              auditPosition,
+              ...(cameraBoundaries.length && { allowsAudit }),
+            }
+          : undefined,
       )
     : [];
   const auditIds = new Set(auditPoints.map((target) => target.id));
@@ -1396,20 +1634,30 @@ export async function runAutoExploration(
     seedZ: number,
     label: string,
   ): Promise<SampledTouch> => {
-    const distance = Math.hypot(inside.x - point.x, inside.y - point.y);
-    if (distance <= 0.4)
+    const sweepStart = slidingSweepStart(point, inside);
+    if (!sweepStart)
       throw new RobotArmError(
         'CALIBRATION_QUALITY',
         'The interior height sweep is too short to measure',
         409,
         { label },
       );
-    const sweepStart = inset(
-      point,
-      Math.min(FAST_SLIDE_HEIGHT_SWEEP_MM / distance, 0.5),
-    );
+    if (!allowsAudit(point))
+      throw new RobotArmError(
+        'CAMERA_BOUNDARY_EXCEEDED',
+        'The planned height sweep crosses a camera-side boundary',
+        409,
+        { label },
+      );
     const sweepAt = async (z: number) => {
       const current = contactPoint(await host.currentPose(), tool.offsetMm);
+      if (!allowsCameraBoundaries(current, cameraBoundaries))
+        throw new RobotArmError(
+          'CAMERA_BOUNDARY_EXCEEDED',
+          'The height sweep starts outside a camera-side boundary',
+          409,
+          { label },
+        );
       const liftZ = Math.max(
         current.z + RELEASE_LIFT_MM,
         seedZ + APPROACH_LIFT_MM,
@@ -1699,7 +1947,7 @@ export async function runAutoExploration(
           409,
           { recoveryPhase: 'height' },
         );
-      for (const target of gridTargets) {
+      for (const target of originalGridTargets) {
         const { x, y } = affinePoint(initialFrame.inverse, target.screen);
         deviationsMm.push(
           Math.abs(predictPoint(x, y).surfaceZ - predictHeights(x, y).surfaceZ),

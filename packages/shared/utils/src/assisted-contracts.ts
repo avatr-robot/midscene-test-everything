@@ -2,6 +2,7 @@ import type { CalibrationQualityReading } from './calibration-quality.js';
 import type {
   CalibrationProfile,
   CalibrationSession,
+  CameraKeepOut,
   CartesianPose,
   MotionAcceleration,
   MotionOptions,
@@ -605,6 +606,8 @@ export interface AutomaticCaptureMotionTiming {
 }
 
 export interface AutomaticCaptureHost {
+  /** The same camera-side constraints that the active collection will enforce. */
+  cameraBoundaries?(): readonly CameraKeepOut[] | undefined;
   preflight?(
     poses: CartesianPose[],
     motion?: Pick<MotionOptions, 'speed' | 'acceleration'>,

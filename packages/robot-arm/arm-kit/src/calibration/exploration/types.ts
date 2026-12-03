@@ -5,6 +5,7 @@ import type {
 } from '@midscene/robotics-shared/calibration-recovery';
 /** Narrow host boundary for the pinned upstream sampling algorithm. */
 import type {
+  CameraKeepOut,
   CartesianPose,
   InstallationTeaching,
   MotionAcceleration,
@@ -112,6 +113,8 @@ export interface ApplicationContext {
     visionTarget?: { cameraId: string; screenId: string };
   };
   tool: ToolProfile;
+  cameraBoundaries?: readonly CameraKeepOut[];
+  screenToPage?: (point: { x: number; y: number }) => { x: number; y: number };
   minimumTravelTipZMm?: number;
   /** Confirmed clearance for a straight approach to a stationary probe. */
   directTravel?: { teaching: InstallationTeaching; minimumTipZMm: number };

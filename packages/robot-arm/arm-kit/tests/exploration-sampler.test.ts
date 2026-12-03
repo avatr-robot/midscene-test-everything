@@ -33,8 +33,10 @@ describe('first-time automatic exploration', () => {
     'fast-local-recovery',
     'fast-tap',
     'fast-slide',
+    'fast-camera-limited-slide',
     'fast-resume-slide',
     'fast-reference-fallback-slide',
+    'fast-first-touch-recovery-slide',
     'fast-refine-stalled',
     'fast-adaptive-slide',
     'fast-audit-and-grid-recovery-slide',
@@ -83,13 +85,16 @@ describe('first-time automatic exploration', () => {
               screen: { x: number; y: number } | null;
             },
       };
+      const firstTouchRecovery = mode === 'fast-first-touch-recovery-slide';
       const startZ = mode === 'fast-reported-failure' ? -194.62645 : 60;
       const activationZ =
         mode === 'fast-reported-failure'
           ? -202.37645
           : mode === 'fast-offset-hysteresis' || mode === 'press-recovers'
             ? 30.7
-            : 30;
+            : firstTouchRecovery
+              ? 30.2
+              : 30;
       const auditAndGridRecovery =
         mode === 'fast-audit-and-grid-recovery-slide';
       const releaseZ =
@@ -105,7 +110,8 @@ describe('first-time automatic exploration', () => {
       let coarseTouchZ: number | undefined;
       let firstSlideTouchZ: number | undefined;
       const referenceFallback = mode === 'fast-reference-fallback-slide';
-      const testReferenceTouch = mode === 'fast-slide' || referenceFallback;
+      const testReferenceTouch =
+        mode === 'fast-slide' || referenceFallback || firstTouchRecovery;
       const firstTouchRecorded = new Error('First touch recorded');
       const firstSlidePresses: Array<{
         fromZ: number;
@@ -227,6 +233,8 @@ describe('first-time automatic exploration', () => {
                 priorPress?.touching &&
                 priorPress.toZ === toZ
               )
+                screen = null;
+              if (firstTouchRecovery && firstSlidePresses.length === 1)
                 screen = null;
               firstSlidePresses.push({
                 fromZ: contactPoint(motions.at(-2)!, f.tool.offsetMm).z,
@@ -395,6 +403,17 @@ describe('first-time automatic exploration', () => {
           physicalHeightMm: 0,
         },
       };
+      const cameraLimited = mode === 'fast-camera-limited-slide';
+      if (cameraLimited) {
+        ctx.cameraBoundaries = [
+          {
+            point: { x: 139, y: 0 },
+            normal: { x: Math.SQRT1_2, y: Math.SQRT1_2 },
+            source: 'derived-probe',
+          },
+        ];
+        ctx.screenToPage = ({ x, y }) => ({ x: x / 2.5, y: y / 2 });
+      }
       const session: CalibrationSession = { auto: {} };
       const constraints = {
         speed: {
@@ -424,7 +443,10 @@ describe('first-time automatic exploration', () => {
         },
         profileStore: {
           saveSession: async () => {
-            if (referenceFallback && session.auto?.collectedSamples?.length)
+            if (
+              (referenceFallback || firstTouchRecovery) &&
+              session.auto?.collectedSamples?.length
+            )
               throw firstTouchRecorded;
           },
         },
@@ -474,6 +496,7 @@ describe('first-time automatic exploration', () => {
             measured.positionMm.z +=
               activationZ - contactPoint(target, f.tool.offsetMm).z;
           const point = contactPoint(measured, f.tool.offsetMm);
+          if (cameraLimited) expect(point.x + point.y).toBeLessThanOrEqual(139);
           const previous = contactPoint(actualPose, f.tool.offsetMm);
           if (!finishedSampling) motions.push(target);
           if (point.z > previous.z && previous.z <= 30)
@@ -601,6 +624,26 @@ describe('first-time automatic exploration', () => {
           return;
         }
         const job = collect();
+        if (firstTouchRecovery) {
+          await expect(job).rejects.toBe(firstTouchRecorded);
+          const referenceZ = contactPoint(
+            pose(100, -50, startZ),
+            f.tool.offsetMm,
+          ).z;
+          expect(firstSlidePresses).toEqual(
+            [0.5, 0, 0].map((offset, index) => ({
+              fromZ: referenceZ,
+              toZ: firstSlideTouchZ! + offset,
+              touching: index === 2,
+            })),
+          );
+          const first = session.auto!.collectedSamples![0];
+          const [touchZ, clearZ] = first.heightIntervalMm!;
+          expect(touchZ).toBeCloseTo(firstSlideTouchZ! + 0.04);
+          expect(clearZ - touchZ).toBeCloseTo(0.5);
+          expect(first.pressedZMm).toBe(touchZ);
+          return;
+        }
         if (referenceFallback) {
           await expect(job).rejects.toBe(firstTouchRecorded);
           expect(firstSlideTouchZ).toBeDefined();
@@ -785,6 +828,13 @@ describe('first-time automatic exploration', () => {
           return;
         }
         const result = fit();
+        if (cameraLimited) {
+          const corrected = collection.grid.find(
+            ({ target }) => target.id === 'grid-0-2',
+          );
+          expect(corrected).toBeDefined();
+          expect(corrected?.target.screen).not.toEqual({ x: 900, y: 50 });
+        }
         // Timing events are the evidence a speed change is read from.
         expect(samplingTiming.get('movl')).toBeGreaterThan(0);
         expect(samplingTiming.get('phone-confirmation')).toBeGreaterThan(0);
@@ -897,13 +947,19 @@ describe('first-time automatic exploration', () => {
         } else if (slides && mode !== 'fast-vertical-fallback-slide') {
           const firstGridRecovered =
             mode === 'fast-adaptive-slide' || auditAndGridRecovery;
-          expect(methodsOf('fit')).toEqual([
-            firstGridRecovered ? 'stepped' : 'slide',
-            'slide',
-            'slide',
-            'slide',
-          ]);
-          expect(methodsOf('validation')).toEqual(Array(2).fill('slide'));
+          if (cameraLimited) {
+            expect(methodsOf('fit')).toHaveLength(4);
+            expect(methodsOf('fit')).toContain('slide');
+            expect(methodsOf('validation')).toHaveLength(2);
+          } else {
+            expect(methodsOf('fit')).toEqual([
+              firstGridRecovered ? 'stepped' : 'slide',
+              'slide',
+              'slide',
+              'slide',
+            ]);
+            expect(methodsOf('validation')).toEqual(Array(2).fill('slide'));
+          }
           expect(methodsOf('probe').slice(3)).toEqual([
             auditAndGridRecovery ? 'stepped' : 'slide',
             'slide',
@@ -924,7 +980,11 @@ describe('first-time automatic exploration', () => {
             expect(clearZ).toBeGreaterThan(touchedZ);
             expect(clearZ - touchedZ).toBeLessThanOrEqual(0.251);
           }
-          expect(result.evidence.validationHeightMaxMm).toBeUndefined();
+          if (cameraLimited)
+            expect(result.evidence.validationHeightMaxMm ?? 0).toBeLessThan(
+              0.25,
+            );
+          else expect(result.evidence.validationHeightMaxMm).toBeUndefined();
         }
         if (mode === 'fast-tap') {
           expect(result.evidence.validationHeightMaxMm).toBeUndefined();

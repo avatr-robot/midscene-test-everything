@@ -99,6 +99,25 @@ it('accepts a streamed no-touch result only after two frames', async () => {
   }
 });
 
+it('requires an uninterrupted stable window after a displaced touch frame', async () => {
+  const { observation, reply, host } = harness('target');
+  const center = { x: 10, y: 10 };
+  let frames = 0;
+  const timer = setInterval(() => {
+    if (observation.step?.phase === 'prepare') return reply('ready');
+    frames++;
+    reply('touched', frames === 3 ? { x: 25, y: 10 } : center);
+  }, 25);
+  try {
+    await expect(observation.measure(host, () => {}, 400)).resolves.toEqual(
+      center,
+    );
+    expect(frames).toBeGreaterThanOrEqual(7);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
 it('uses a fresh result step directly for an already painted coarse target', async () => {
   const { observation, reply, host } = harness('target', 'coarse-search');
   const timer = setInterval(() => reply('no_touch'), 20);

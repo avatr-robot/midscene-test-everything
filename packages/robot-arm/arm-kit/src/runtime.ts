@@ -10,6 +10,7 @@ import {
   cameraBoundaryExcessMm,
   hasTaughtBoundary,
   taughtCameraBoundary,
+  teachingBoundaries,
 } from './application/teaching-constraints.js';
 import type {
   AutomaticCaptureHost,
@@ -287,6 +288,20 @@ export class RobotArmRuntime extends RobotKernel {
     }
     const operationId = this.operation!.requestId;
     const signal = this.abort!.signal;
+    let probePreflight: LinearPreflightScope | undefined;
+    const currentProbePreflight = () => {
+      if (
+        !this.probeWindows.has(operationId) ||
+        !this.adapter.resolver.method('inverseKinematics')
+      )
+        return;
+      if (
+        !probePreflight ||
+        !this.adapter.isLinearPreflightCurrent(probePreflight)
+      )
+        probePreflight = this.adapter.createLinearPreflightScope(signal);
+      return probePreflight;
+    };
     const teachingInput = input.cameraId
       ? { ...input, cameraId: input.cameraId }
       : undefined;
@@ -339,7 +354,7 @@ export class RobotArmRuntime extends RobotKernel {
         if (!isRobotArmError(error) || !payloadEvidenceGap(error)) throw error;
       }
     };
-    const assertCollectionTarget = (pose: CartesianPose) => {
+    const collectionBoundaries = () => {
       const envelope = limitsLocked
         ? pinnedEnvelope
         : this.envelopeLimits(input);
@@ -349,15 +364,19 @@ export class RobotArmRuntime extends RobotKernel {
         pinnedEnvelope = envelope;
         limitsLocked = true;
       }
-      if (envelope) assertBoundaries(pose, envelope.boundaries, { tool });
-      else if (initialTeaching && hasTaughtBoundary(initialTeaching))
-        assertCameraBoundary(pose, initialTeaching, { tool });
-      else if (!probing)
+      if (envelope) return envelope.boundaries;
+      if (initialTeaching && hasTaughtBoundary(initialTeaching))
+        return teachingBoundaries(initialTeaching);
+      if (!probing)
         throw new RobotArmError(
           'CAMERA_ENVELOPE_REQUIRED',
           'Measure the camera-side envelope before moving the robot.',
           409,
         );
+    };
+    const assertCollectionTarget = (pose: CartesianPose) => {
+      const boundaries = collectionBoundaries();
+      if (boundaries) assertBoundaries(pose, boundaries, { tool });
     };
     let recheckingPayload = false;
     const setPayloadRecheck = (waiting: boolean) => {
@@ -375,6 +394,10 @@ export class RobotArmRuntime extends RobotKernel {
       const host: Parameters<typeof work>[0] = {
         signal,
         check,
+        cameraBoundaries: () => {
+          check();
+          return collectionBoundaries();
+        },
         stop: () => this.adapter.stop(),
         preflight: async (poses, motion) => {
           for (const pose of poses) {
@@ -387,6 +410,7 @@ export class RobotArmRuntime extends RobotKernel {
               pose,
               captureMotion(motion),
               robot.workspace,
+              currentProbePreflight(),
             );
           }
           check();
@@ -451,11 +475,13 @@ export class RobotArmRuntime extends RobotKernel {
           if (trace) options.traceCompletion = true;
           if (extraReadback)
             options.freshPayloadReadbackKg = tool.payload?.massKg;
+          const preflight = currentProbePreflight();
           await this.adapter.preflightCartesian(
             'linear',
             pose,
             options,
             robot.workspace,
+            preflight,
           );
           checkSubmission();
           const previousMotionSubmitted = this.motionSubmitted;
@@ -469,6 +495,7 @@ export class RobotArmRuntime extends RobotKernel {
               {
                 check: checkSubmission,
                 signal,
+                preflight,
                 accepting: (promise) => {
                   this.accepting = promise;
                   if (recheckingPayload)

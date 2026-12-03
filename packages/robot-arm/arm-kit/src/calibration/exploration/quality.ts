@@ -12,6 +12,17 @@ import { SAMPLED_SURFACE_LIMIT_MM } from '../surface.js';
 /** Fast mode assumes a horizontal screen; this is the tilt budget it may keep. */
 const FAST_MEASURED_HEIGHT_RANGE_MM = 6;
 
+export function touchCoverageReading(
+  coverage: number,
+): CalibrationQualityReading {
+  return {
+    label: 'Touch coverage',
+    percent: coverage * 100,
+    targetPercent: 60,
+    minimum: true,
+  };
+}
+
 /** XY errors use the measured short edge. Z errors use the supported surface compensation range. */
 export function explorationQualityWarnings(
   screen: Pick<ScreenProfile, 'physicalWidthMm' | 'physicalHeightMm'>,
@@ -31,12 +42,7 @@ export function explorationQualityWarnings(
       percent: (evidence.validationMaxMm / short) * 100,
       targetPercent: 2,
     },
-    {
-      label: 'Touch coverage',
-      percent: evidence.coverage * 100,
-      targetPercent: 60,
-      minimum: true,
-    },
+    touchCoverageReading(evidence.coverage),
     {
       label: 'Plane RMS',
       percent:
