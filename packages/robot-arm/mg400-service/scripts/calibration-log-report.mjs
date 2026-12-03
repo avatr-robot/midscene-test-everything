@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Aggregate the two per-attempt timing lines the calibration workflow writes.
+ * Aggregate the timing lines the calibration workflow writes.
  *
  * Sampling (one line per attempt):
  *   Automatic sampling timing {"attemptId":"...","deviceId":"...","timing":{
@@ -12,6 +12,10 @@
  *     "timing":{"observe":{"count":17,"ms":71800},"verify":{...},...},
  *     "servo":{"steps":13,"probeSteps":2,"servoSteps":11,"moveMs":8321,...},
  *     "steps":[{"index":1,"kind":"probe-x","moveMs":600,"observeMs":6455,...}]}
+ *
+ * Camera-side envelope (one line per search that enters this stage):
+ *   Camera-side envelope timing {"attemptId":"...","path":"full-probe",
+ *     "ok":true,"totalMs":8500,"phases":{"clearance":{"count":1,"ms":1500}},...}
  *
  * The sampling events are nested on purpose (`movl` contains probe moves and
  * point travel), so this report prints them as recorded and derives a sampling
@@ -40,6 +44,7 @@ if (!files.length) {
 const SAMPLING_EVENTS = ['movl', 'phone-confirmation'];
 const SAMPLING_MARKER = 'Automatic sampling timing ';
 const REFERENCE_MARKER = 'Reference positioning timing ';
+const ENVELOPE_MARKER = 'Camera-side envelope timing ';
 
 /** Reads the JSON object that follows a log marker on one line. */
 function payloadAfter(line, marker) {
@@ -55,6 +60,7 @@ function payloadAfter(line, marker) {
 
 const attempts = new Map();
 const references = new Map();
+const envelopeRows = [];
 for (const file of files) {
   const text = await readFile(file, 'utf8');
   for (const line of text.split(/\r?\n/)) {
@@ -74,6 +80,12 @@ for (const file of files) {
         existing.events[event] = entry;
       }
       attempts.set(payload.attemptId, existing);
+      continue;
+    }
+    if (line.includes(ENVELOPE_MARKER)) {
+      const payload = payloadAfter(line, ENVELOPE_MARKER);
+      if (payload?.attemptId && payload.path)
+        envelopeRows.push({ ...payload, source: file });
       continue;
     }
     if (line.includes(REFERENCE_MARKER)) {
@@ -115,21 +127,30 @@ const referenceRows = [...references.values()].map((reference) => ({
   verifyMs: reference.timing.verify?.ms ?? 0,
   captureMs: reference.timing.capture?.ms ?? 0,
 }));
-if (!rows.length && !referenceRows.length) {
+if (!rows.length && !referenceRows.length && !envelopeRows.length) {
   console.error(`No calibration timing lines found in ${files.join(', ')}`);
   process.exit(1);
 }
 
 if (asJson) {
   console.log(
-    JSON.stringify({ sampling: rows, reference: referenceRows }, null, 2),
+    JSON.stringify(
+      {
+        sampling: rows,
+        reference: referenceRows,
+        cameraEnvelope: envelopeRows,
+      },
+      null,
+      2,
+    ),
   );
   process.exit(0);
 }
 
 const seconds = (ms) => (ms / 1000).toFixed(1);
 const event = (row, name) => row.events[name] ?? { count: 0, ms: 0 };
-const row = (cells) => cells.map((cell) => String(cell).padEnd(12)).join('');
+const row = (cells, width = 12) =>
+  cells.map((cell) => String(cell).padEnd(width)).join('');
 const average = (values) =>
   values.length
     ? values.reduce((total, value) => total + value, 0) / values.length
@@ -221,4 +242,46 @@ if (referenceRows.length) {
       `avg motion/step: ${Math.round(average(perStep('moveMs')))} ms  ` +
       `avg total: ${seconds(average(referenceRows.map((reference) => reference.totalMs)))} s`,
   );
+}
+
+if (envelopeRows.length) {
+  if (rows.length || referenceRows.length) console.log('');
+  console.log('camera-side envelope');
+  console.log(
+    row(['attempt', 'path', 'result', 'moves', 'rounds', 'total s'], 18),
+  );
+  for (const envelope of envelopeRows) {
+    console.log(
+      row(
+        [
+          envelope.attemptId.slice(0, 10),
+          envelope.path,
+          envelope.ok ? 'ok' : 'failed',
+          envelope.moves ?? '-',
+          envelope.attempts ?? '-',
+          seconds(envelope.totalMs),
+        ],
+        18,
+      ),
+    );
+    const phases = Object.entries(envelope.phases ?? {}).map(
+      ([phase, { count, ms }]) => `${phase} ${seconds(ms)}s (${count})`,
+    );
+    if (phases.length) console.log(`  ${phases.join('  ')}`);
+    if (!envelope.ok && envelope.failure)
+      console.log(`  ! ${envelope.failure}`);
+  }
+  console.log('');
+  for (const path of new Set(envelopeRows.map((envelope) => envelope.path))) {
+    const group = envelopeRows.filter((envelope) => envelope.path === path);
+    const succeeded = group.filter((envelope) => envelope.ok).length;
+    const durations = group
+      .map((envelope) => envelope.totalMs)
+      .sort((a, b) => a - b);
+    const percentile = (p) => durations[Math.ceil(p * durations.length) - 1];
+    console.log(
+      `${path}: ${succeeded}/${group.length} succeeded  ` +
+        `P50 ${seconds(percentile(0.5))} s  P95 ${seconds(percentile(0.95))} s`,
+    );
+  }
 }
