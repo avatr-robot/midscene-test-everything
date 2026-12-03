@@ -239,17 +239,44 @@
 .robot-calibration-screen-heading {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   min-width: 0;
 
+  > .robot-batch-index,
+  > .ant-btn {
+    flex: none;
+  }
+}
+.robot-calibration-screen-identity {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 3px;
+  min-width: 0;
+
   .ant-typography {
-    min-width: 0;
+    max-width: 100%;
     overflow: hidden;
     font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
     text-overflow: ellipsis;
   }
+
+  .calib-tag {
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+.robot-calibration-screen-first {
+  flex: none;
+  padding-inline: 7px;
+  color: var(--midscene-accent);
+  font-size: 12px;
+  font-weight: 600;
 }
 .robot-calibration-batch {
   display: flex;
@@ -335,9 +362,6 @@
   font-size: 12px;
   font-weight: 600;
   line-height: 1.35;
-  font-variant-numeric: tabular-nums;
-}
-.robot-calibration-screen-heading .ant-typography {
   font-variant-numeric: tabular-nums;
 }
 .robot-batch-note {

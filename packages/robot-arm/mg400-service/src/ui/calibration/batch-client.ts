@@ -70,13 +70,19 @@ export class BatchClient {
     command: CalibrationBatchCommand,
     referenceModel?: VlmModelSettings,
   ) {
-    return this.request<CalibrationBatchState>('command', {
-      id,
-      command: command.action,
-      revision: command.revision,
-      referenceModel,
-      ...(command.assertedClearance ? { assertedClearance: true } : {}),
-    });
+    // A stop or retry must be sent even when a polling request holds the slot.
+    return priorityMarkerRequest<CalibrationBatchState>(
+      '/api/calibration-batch',
+      {
+        action: 'command',
+        cameraId: this.cameraId,
+        id,
+        command: command.action,
+        revision: command.revision,
+        referenceModel,
+        ...(command.assertedClearance ? { assertedClearance: true } : {}),
+      },
+    );
   }
   clearCalibrationBatches() {
     return this.request<void>('clear');

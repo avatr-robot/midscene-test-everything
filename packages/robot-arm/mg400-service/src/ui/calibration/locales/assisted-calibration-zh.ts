@@ -410,7 +410,7 @@ export const assistedCalibrationZh: Record<string, string> = {
   'Mean Error': '平均误差',
   'Review calibration measurements': '请复核以下标定测量值',
   'Calibration quality warning': '标定质量提示',
-  'Got it': '知道了',
+  'Got it': '我知道了',
   'Review targets allow {0}% relative measurement error.':
     '以下建议值均有 {0}% 的相对容差。',
   '{0} {1}% (target ≥{2}%)': '{0} {1}%（建议 ≥{2}%）',

@@ -251,6 +251,8 @@ const teachingBoundaryZh: Record<string, string> = {
   'Record current safe position': '记录当前位置为安全位置',
   'Accept and save this screen': '接受并保存当前屏幕',
   'Retry current screen and continue': '重试当前屏幕后继续',
+  'Confirm travel clearance at this pose and retry':
+    '确认当前位姿横移净空并重试',
   'Skip current screen and continue': '跳过当前屏幕后继续',
   'Attempts: {0}': '尝试次数：{0}',
   'Run history': '运行记录',

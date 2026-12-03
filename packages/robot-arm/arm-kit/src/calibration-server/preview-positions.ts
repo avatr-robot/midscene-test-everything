@@ -21,6 +21,7 @@ import type {
   CameraCorrection,
   CameraKeepOut,
   CartesianPose,
+  InstallationEnvelope,
   InstallationTeaching,
   ProfileData,
   ScreenPoint,
@@ -380,6 +381,42 @@ function previewBoundaries(
   return [...overhead, ...other];
 }
 
+function probeOverheadBoundaries(
+  correction: CameraCorrection,
+  envelope: InstallationEnvelope,
+): CalibrationBoundaryOverlay[] {
+  const overhead = envelope.cameras.find(
+    (camera) =>
+      camera.role === 'overhead' && camera.cameraId === envelope.cameraId,
+  );
+  const homography = overhead?.probeHomography;
+  const reference = overhead?.probeReference;
+  const { sourceWidth, sourceHeight } = correction;
+  if (
+    !homography ||
+    homography.length !== 9 ||
+    !homography.every(Number.isFinite) ||
+    !reference ||
+    ![reference.x, reference.y].every(Number.isFinite) ||
+    ![sourceWidth, sourceHeight].every(
+      (size) => Number.isFinite(size) && size > 0,
+    )
+  )
+    return [];
+  // The stored fit reports 0–1000 in each axis. The preview draws raw pixels.
+  const h = [
+    ...homography.slice(0, 3).map((value) => (value * sourceWidth) / 1000),
+    ...homography.slice(3, 6).map((value) => (value * sourceHeight) / 1000),
+    ...homography.slice(6),
+  ];
+  return previewBoundaries(envelope.boundaries, envelope.cameraId).flatMap(
+    (boundary) => {
+      const overlay = projectBoundary(h, boundary, reference, true);
+      return overlay ? [overlay] : [];
+    },
+  );
+}
+
 /** The half-planes a teaching protects; older teachings carry only one. */
 function teachingBoundaries(
   teaching: InstallationTeaching,
@@ -496,7 +533,22 @@ export function calibrationPreviewPositions(
       if (envelope) return;
       return sidePreviewPositions(options.side, boundaries, fit);
     }
-    return projectPreviewPositions(correction, poses, fit, boundaries);
+    const projected = projectPreviewPositions(
+      correction,
+      poses,
+      fit,
+      boundaries,
+    );
+    if (envelope?.fidelity !== 'probe') return projected;
+    const overlays = probeOverheadBoundaries(correction, envelope);
+    const primary = overlays[0];
+    if (!primary) return projected;
+    const { start, end, allowed } = primary;
+    return {
+      ...projected,
+      boundaries: overlays,
+      cameraBoundaryLine: { start, end, allowed },
+    };
   };
   const overheadCameraId = camera.camera.id;
   // A candidate can temporarily hold the starting pose as its observation pose.

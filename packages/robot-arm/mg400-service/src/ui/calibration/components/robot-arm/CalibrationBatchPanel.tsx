@@ -2,6 +2,7 @@ import type {
   CalibrationBatchCommand,
   CalibrationBatchPlan,
   CalibrationBatchState,
+  CalibrationQualityReading,
   CalibrationReferenceGuidance,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
@@ -176,6 +177,45 @@ function itemTone(status: string): CalibrationTone {
   return 'wait';
 }
 
+function BatchQualityPopover({
+  warnings,
+}: {
+  warnings: CalibrationQualityReading[];
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dismiss = () => {
+    setOpen(false);
+    trigger.current?.focus();
+  };
+  return (
+    <Popover
+      trigger="click"
+      placement="right"
+      open={open}
+      onOpenChange={setOpen}
+      content={
+        <div className="robot-batch-quality-popover">
+          <CalibrationQualityWarnings
+            warnings={warnings}
+            advisory
+            onDismiss={dismiss}
+          />
+        </div>
+      }
+    >
+      <button
+        ref={trigger}
+        type="button"
+        className="robot-batch-quality"
+        aria-expanded={open}
+      >
+        {t('Quality warning')} · {warnings.length}
+      </button>
+    </Popover>
+  );
+}
+
 export interface CalibrationBatchPanelHandle {
   /** Opens the batch confirmation for the current camera. */
   open: () => void;
@@ -198,6 +238,7 @@ export const CalibrationBatchPanel = forwardRef<
     /** Screens of the selected camera, already fetched by the workspace. */
     screens: readonly WorkstationScreenState[];
     selectableScreenIds?: readonly string[];
+    pendingScreenId?: string;
     screenSelectionDisabled: boolean;
     onSelectScreen(screenId: string): void;
     showBatchResults: boolean;
@@ -221,6 +262,7 @@ export const CalibrationBatchPanel = forwardRef<
     firstScreenId,
     screens,
     selectableScreenIds,
+    pendingScreenId,
     screenSelectionDisabled,
     onSelectScreen,
     showBatchResults,
@@ -406,7 +448,10 @@ export const CalibrationBatchPanel = forwardRef<
       });
       setPlan(undefined);
     });
-  const command = (action: CalibrationBatchCommand['action']) => {
+  const command = (
+    action: CalibrationBatchCommand['action'],
+    assertedClearance = false,
+  ) => {
     if (!batch) return;
     void perform(() => {
       if (action === 'enter-drag') speakCalibration('beforeDrag', 2);
@@ -427,6 +472,7 @@ export const CalibrationBatchPanel = forwardRef<
         {
           action,
           revision: batch.revision,
+          ...(assertedClearance && { assertedClearance }),
         },
         batch.automaticReference && (action === 'retry' || action === 'skip')
           ? loadVlmModelSettings()
@@ -458,6 +504,7 @@ export const CalibrationBatchPanel = forwardRef<
     </Button>
   );
   const showQueue = Boolean(batch && (busyBatch || showBatchResults));
+  const canChooseFirstScreen = Boolean(selectableScreenIds?.length);
   const plannedScreens =
     previewPlan?.plan.cameraId === cameraId &&
     previewPlan?.firstScreenId === firstScreenId
@@ -466,6 +513,8 @@ export const CalibrationBatchPanel = forwardRef<
   const plannedPositions = new Map<string, number>(
     plannedScreens?.map((screen, index) => [screen.screenId, index]),
   );
+  if (!plannedScreens && canChooseFirstScreen && firstScreenId)
+    plannedPositions.set(firstScreenId, 0);
   const plannedPosition = (id: string) =>
     plannedPositions.get(id) ?? plannedPositions.size;
   const orderedScreens = [...screens].sort(
@@ -509,7 +558,10 @@ export const CalibrationBatchPanel = forwardRef<
     batch?.status !== 'completed' &&
     !batch?.sharedSafePositionVerified;
   const screenList = (
-    <div className="robot-calibration-screen-list">
+    <div
+      className="robot-calibration-screen-list"
+      aria-busy={pendingScreenId !== undefined}
+    >
       {orderedScreens.map((screen) => {
         const calibrationProfileId = screen.calibrationProfileId;
         const deleted =
@@ -528,35 +580,43 @@ export const CalibrationBatchPanel = forwardRef<
         const startsHere =
           position !== undefined && plannedScreens?.[position]?.startsHere;
         const selected = screen.screenId === firstScreenId;
-        const heading = (
-          <>
-            {plannedPositions.size > 1 && position !== undefined && (
-              <span className="robot-batch-index">{position + 1}</span>
-            )}
-            <Typography.Text strong>{screen.name}</Typography.Text>
-            <span className={`calib-tag calib-tag--${status.tone}`}>
-              {status.label}
-            </span>
-          </>
-        );
         return (
           <div
             className={`robot-calibration-screen${selected ? ' is-current' : ''}`}
             key={screen.screenId}
           >
-            {selectableScreenIds?.includes(screen.screenId) ? (
-              <button
-                type="button"
-                className="robot-calibration-screen-heading robot-calibration-screen-select"
-                aria-pressed={selected}
-                disabled={screenSelectionDisabled || busyBatch || working}
-                onClick={() => onSelectScreen(screen.screenId)}
-              >
-                {heading}
-              </button>
-            ) : (
-              <div className="robot-calibration-screen-heading">{heading}</div>
-            )}
+            <div className="robot-calibration-screen-heading">
+              {(canChooseFirstScreen || plannedPositions.size > 1) &&
+                position !== undefined && (
+                  <span className="robot-batch-index">{position + 1}</span>
+                )}
+              <div className="robot-calibration-screen-identity">
+                <Typography.Text strong title={screen.name}>
+                  {screen.name}
+                </Typography.Text>
+                <span className={`calib-tag calib-tag--${status.tone}`}>
+                  {status.label}
+                </span>
+              </div>
+              {canChooseFirstScreen &&
+                selectableScreenIds?.includes(screen.screenId) &&
+                (selected ? (
+                  <span className="robot-calibration-screen-first">
+                    {t('First screen')}
+                  </span>
+                ) : (
+                  <Button
+                    size="small"
+                    type="link"
+                    aria-label={t('Set as first ({0})', [screen.name])}
+                    disabled={screenSelectionDisabled || busyBatch || working}
+                    loading={pendingScreenId === screen.screenId}
+                    onClick={() => onSelectScreen(screen.screenId)}
+                  >
+                    {t('Set as first')}
+                  </Button>
+                ))}
+            </div>
             {startsHere && plannedPositions.size > 1 && (
               <Typography.Text type="secondary">
                 {t('Starts here')}
@@ -618,7 +678,9 @@ export const CalibrationBatchPanel = forwardRef<
       {stopTarget && stopButton && createPortal(stopButton, stopTarget)}
       <div className="robot-calibration-batch-summary">
         <Typography.Text>
-          {t('{0} screens detected', [String(screens.length)])}
+          {canChooseFirstScreen && !showQueue
+            ? t('Calibration order')
+            : t('{0} screens detected', [String(screens.length)])}
         </Typography.Text>
         {showQueue && !isActive && (
           <Button
@@ -718,22 +780,10 @@ export const CalibrationBatchPanel = forwardRef<
                     item.status === 'completed' &&
                     item.qualityWarnings &&
                     item.qualityWarnings.length > 0 && (
-                      <Popover
-                        trigger="click"
-                        placement="right"
-                        content={
-                          <div className="robot-batch-quality-popover">
-                            <CalibrationQualityWarnings
-                              warnings={item.qualityWarnings}
-                              advisory
-                            />
-                          </div>
-                        }
-                      >
-                        <button type="button" className="robot-batch-quality">
-                          {t('Quality warning')} · {item.qualityWarnings.length}
-                        </button>
-                      </Popover>
+                      <BatchQualityPopover
+                        key={batch.id}
+                        warnings={item.qualityWarnings}
+                      />
                     )}
                   {!compactQueue && item.runIds.length > 0 && (
                     <details className="robot-batch-history">
@@ -855,6 +905,18 @@ export const CalibrationBatchPanel = forwardRef<
                   {t('Confirm Placement')}
                 </Button>
               ))}
+            {row?.placementFallback === 'clearance' &&
+              !parkingOnly &&
+              !debugging &&
+              (row.status === 'awaiting-placement' ||
+                ['stopped', 'failed'].includes(batch.status)) && (
+                <Button
+                  disabled={working || disabled}
+                  onClick={() => command('retry', true)}
+                >
+                  {t('Confirm travel clearance at this pose and retry')}
+                </Button>
+              )}
             {batch.status === 'waiting' &&
               row &&
               ['awaiting-placement', 'awaiting-acceptance'].includes(
@@ -956,7 +1018,9 @@ export const CalibrationBatchPanel = forwardRef<
       )}
       {compactQueue ? null : showQueue ? (
         <details>
-          <summary>{t('Screen Details')}</summary>
+          <summary>
+            {t(canChooseFirstScreen ? 'Calibration order' : 'Screen Details')}
+          </summary>
           {screenList}
         </details>
       ) : (

@@ -251,6 +251,67 @@ function GuidedContent({
   const [batch, setBatch] = useState<CalibrationBatchState | null>();
   const [referenceGuidance, setReferenceGuidance] =
     useState<CalibrationReferenceGuidance>();
+  const boundaryPreviewRequest = useRef<AbortController>();
+  useEffect(() => () => boundaryPreviewRequest.current?.abort(), [cameraId]);
+  const updateReferenceGuidance = useCallback(
+    (next?: CalibrationReferenceGuidance) => {
+      setReferenceGuidance(next);
+      if (
+        referenceGuidance?.phase !== 'probing-camera-sides' ||
+        !next ||
+        next.screenId !== referenceGuidance.screenId ||
+        ['probing-camera-sides', 'manual-placement', 'failed'].includes(
+          next.phase,
+        )
+      )
+        return;
+
+      // The reference search can move on only after the probe saves its limits.
+      // Refresh the overlays without waiting for another configuration poll.
+      boundaryPreviewRequest.current?.abort();
+      const abort = new AbortController();
+      boundaryPreviewRequest.current = abort;
+      void markerRequest<{ screens: BoundScreen[] }>(
+        '/api/screens',
+        undefined,
+        abort.signal,
+      )
+        .then(({ screens: latest }) => {
+          if (abort.signal.aborted) return;
+          const screensById = new Map(
+            latest
+              .filter((screen) => screen.cameraId === cameraId)
+              .map((screen) => [screen.id, screen]),
+          );
+          setScreens((current) =>
+            current.map((screen) => {
+              const latestScreen = screensById.get(screen.id);
+              const correction = latestScreen?.correction;
+              const preview = latestScreen?.previewPositions;
+              if (
+                screen.cameraId !== cameraId ||
+                !screen.correction ||
+                !correction ||
+                correction.sourceWidth !== screen.correction.sourceWidth ||
+                correction.sourceHeight !== screen.correction.sourceHeight ||
+                !preview?.boundaries?.length
+              )
+                return screen;
+              return {
+                ...screen,
+                previewPositions: {
+                  ...screen.previewPositions,
+                  boundaries: preview.boundaries,
+                  cameraBoundaryLine: preview.cameraBoundaryLine,
+                },
+              };
+            }),
+          );
+        })
+        .catch(() => undefined);
+    },
+    [cameraId, referenceGuidance],
+  );
   const batchRunning = Boolean(
     batch && ['running', 'waiting', 'stopping'].includes(batch.status),
   );
@@ -321,6 +382,7 @@ function GuidedContent({
   const savedScreens = screens.filter(
     (s) => s.cameraId === cameraId && s.hasCorrection,
   );
+  const multipleScreens = savedScreens.length > 1;
   const phoneCameras = useMemo(
     () => [
       {
@@ -435,10 +497,19 @@ function GuidedContent({
     phoneReadiness.connection?.devices ?? [],
     selectedId,
   );
+  // A phone can briefly disappear while its bound page reconnects.
+  const keepBatchStartScreen =
+    step === 3 &&
+    multipleScreens &&
+    savedScreens.some((screen) => screen.id === selectedId);
   useEffect(() => {
-    if (connectedScreenId && connectedScreenId !== selectedId)
+    if (
+      !keepBatchStartScreen &&
+      connectedScreenId &&
+      connectedScreenId !== selectedId
+    )
       selectScreen(connectedScreenId);
-  }, [connectedScreenId, selectScreen, selectedId]);
+  }, [connectedScreenId, keepBatchStartScreen, selectScreen, selectedId]);
   const currentStep = useRef(step);
   currentStep.current = step;
   const eyeLevelFocusKey = useRef<string>();
@@ -539,15 +610,20 @@ function GuidedContent({
         (completed && openingScreen && initialStep !== 1 && next.correction)
       )
         setStep(3);
-      else if (
-        currentStep.current === 3 &&
-        (!next.correction || (!completed && next.mappingReady === false))
-      ) {
-        if (!next.correction || next.mappingReady === false) {
-          if (next.correction && next.perspectiveValidity?.state !== 'invalid')
-            resumeCalibration.current = screenId;
-          setStep(1);
-        } else {
+      else if (currentStep.current === 3) {
+        const hasUsableCorrection =
+          Boolean(next.correction) &&
+          next.perspectiveValidity?.state !== 'invalid';
+        // The batch can restore page mappings during preparation.
+        const canDeferPageMapping =
+          Boolean(next.input) &&
+          hasUsableCorrection &&
+          selectable.some(
+            (screen) => screen.id !== screenId && screen.hasCorrection,
+          );
+        const needsPageMapping = !completed && next.mappingReady === false;
+        if (!next.correction || (needsPageMapping && !canDeferPageMapping)) {
+          if (hasUsableCorrection) resumeCalibration.current = screenId;
           setStep(1);
         }
       }
@@ -860,9 +936,21 @@ function GuidedContent({
           return [];
         let previewPositions;
         if (entry.id === activeId && !outlineBlocked) {
-          previewPositions = activeConfig
-            ? activeConfig.previewPositions
-            : entry.previewPositions;
+          previewPositions =
+            activeConfig?.previewPositions ?? entry.previewPositions;
+          const listedBoundaries = entry.previewPositions?.boundaries;
+          // During sampling the screen list can see a newly saved envelope
+          // before the selected screen's configuration request returns it.
+          if (
+            step === 3 &&
+            listedBoundaries?.length &&
+            entry.correction?.sourceWidth === quad.sourceWidth &&
+            entry.correction?.sourceHeight === quad.sourceHeight
+          )
+            previewPositions = {
+              ...previewPositions,
+              boundaries: listedBoundaries,
+            };
           if (!previewPositions?.boundaries?.length) {
             // A calibrated neighbour can locate the shared limit in this frame.
             const boundaries = knownScreens.find(
@@ -1616,7 +1704,6 @@ function GuidedContent({
     requestScreen(id);
     identifyScreen(cameraId, id);
   };
-  const multipleScreens = savedScreens.length > 1;
   const canFinish =
     savedScreens.length > 0 &&
     savedScreens.every((screen) =>
@@ -2006,6 +2093,7 @@ function GuidedContent({
                         ? screenOptions.map(({ id }) => id)
                         : undefined
                     }
+                    pendingScreenId={switching ? requestedId : undefined}
                     screenSelectionDisabled={screenSelectionDisabled}
                     onSelectScreen={chooseScreen}
                     showBatchResults={!singleActive && !singleQueued}
@@ -2029,7 +2117,7 @@ function GuidedContent({
                       logoDrawingBusy
                     }
                     onChanged={refresh}
-                    onReferenceGuidance={setReferenceGuidance}
+                    onReferenceGuidance={updateReferenceGuidance}
                   />
                 </div>
               )}

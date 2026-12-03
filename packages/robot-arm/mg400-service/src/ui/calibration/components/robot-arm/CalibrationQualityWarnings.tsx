@@ -4,20 +4,18 @@ import type {
 } from '@midscene/robotics-shared/assisted-contracts';
 import { CALIBRATION_RELATIVE_SLACK } from '@midscene/robotics-shared/assisted-contracts';
 import { Alert, Button, Typography } from 'antd';
-import { useState } from 'react';
 import { t } from '../../i18n';
 
 export function CalibrationQualityWarnings({
   warnings,
   advisory = false,
-  dismissible = false,
+  onDismiss,
 }: {
   warnings?: CalibrationQualityReading[];
   advisory?: boolean;
-  dismissible?: boolean;
+  onDismiss?: () => void;
 }) {
-  const [dismissed, setDismissed] = useState(false);
-  if (dismissed || !warnings?.length) return null;
+  if (!warnings?.length) return null;
   return (
     <Alert
       type="warning"
@@ -44,8 +42,8 @@ export function CalibrationQualityWarnings({
               </li>
             ))}
           </ul>
-          {dismissible && (
-            <Button size="small" onClick={() => setDismissed(true)}>
+          {onDismiss && (
+            <Button size="small" onClick={onDismiss}>
               {t('Got it')}
             </Button>
           )}

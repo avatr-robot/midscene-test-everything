@@ -20,6 +20,10 @@ const calibrationZh: Record<string, string> = {
     '请把笔尖移到两路相机都能看清、且远离画面边缘的位置，再重试相机边界测量。',
   'The robot did not advance toward the camera probe target. Retry the probe.':
     '机械臂未向相机探测目标移动，请重试相机边界测量。',
+  'The probe could not reach enough safe positions to measure both camera sides.':
+    '机械臂可安全到达的探测点不足，无法确认双相机边界。',
+  'The probe could not determine a consistent camera-side envelope across the screen group.':
+    '自动探测未能确认覆盖整个屏幕组的稳定相机边界。',
   'The cameras could not see enough of the probe pattern. Move the stylus slightly toward the center of the camera views and retry.':
     '两路相机能看到的探测范围不足。请将笔尖稍向画面中心移动后重试。',
   'The probe ended outside the measured camera-side envelope. Move the stylus over the screens and retry.':
@@ -28,6 +32,14 @@ const calibrationZh: Record<string, string> = {
     '双相机侧边界未能稳定测出。请确保两路相机都能看清笔尖后重试。',
   'A screen outline changed while the camera-side envelope was measured. Retry the probe.':
     '测量相机边界时屏幕轮廓发生变化，请重新测量。',
+  'The camera-side boundaries leave too little room for two height audit points':
+    '相机边界内的空间不足，无法选出两个测高点。',
+  'The camera-side boundaries leave too little screen area for independent grid sampling':
+    '相机边界内的屏幕区域不足，无法保留独立的验证点。',
+  'The planned height sweep crosses a camera-side boundary':
+    '计划的测高路径超出相机边界。',
+  'The height sweep starts outside a camera-side boundary':
+    '测高开始时，笔尖处于相机边界外。',
   'The visible start leaves no room to lift clear of the screens.':
     '当前可见起点没有足够空间抬升越过屏幕。',
   'The robot did not settle after lifting from the visible start.':
@@ -42,7 +54,9 @@ const calibrationZh: Record<string, string> = {
   'Automatic reference positioning is unavailable. Place the stylus above the screen by hand, then confirm the placement.':
     '自动参考位定位不可用。请人工把笔尖放到目标屏幕上方，再点「确认摆位」。',
   'The cameras could not confirm travel clearance. Move the stylus above the screen and retry.':
-    '双相机未能确认横移净空。请把笔尖移到目标屏幕上方后重试。',
+    '双相机暂未确认横移净空。可在当前位姿重试，或在现场查看所有屏幕和横移区域后确认净空。',
+  'Travel clearance is uncertain. Retry at this pose, or confirm clearance after inspecting all screens and the travel area.':
+    '双相机暂未确认横移净空。可在当前位姿重试，或在现场查看所有屏幕和横移区域后确认净空。',
   'Installation Safe Start': '安装安全起点',
   'Safe start height — side view': '安全起点高度 · 侧视',
   'Record a safe start clear of the screens at a height that lets the tip pass above them and leaves room for the first probe.':
@@ -104,6 +118,9 @@ const calibrationZh: Record<string, string> = {
   'The path between screens is clear.': '屏幕之间和运动路径无障碍。',
   'Waiting for reference guidance': '等待参考位引导',
   'Calibration order': '标定顺序',
+  'First screen': '首屏',
+  'Set as first': '设为首屏',
+  'Set as first ({0})': '设为首屏（{0}）',
   'Review batch plan': '查看批量计划',
   'Batch plan · {0} screens': '批量计划 · {0} 块屏幕',
   'Calibrate selected screen': '仅标定当前屏',

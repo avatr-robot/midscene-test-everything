@@ -265,7 +265,7 @@ it('draws the derived envelope instead of a hand-taught boundary', async () => {
   }
 });
 
-it('projects the measured envelope only in the fitted screen plane', async () => {
+it('shows estimated overhead boundaries before fitting the screen plane', async () => {
   const f = await fixture();
   try {
     const selection = {
@@ -315,10 +315,21 @@ it('projects the measured envelope only in the fitted screen plane', async () =>
       isBindingCurrent: () => true,
     } as unknown as CameraSession;
     const side = { ...sideRegion, cameraId: 'side' };
-    expect(
-      calibrationPreviewPositions(f.runtime, camera, 'new', { selection })
-        ?.boundaries,
-    ).toBeUndefined();
+    const estimated = calibrationPreviewPositions(f.runtime, camera, 'new', {
+      selection,
+    });
+    expect(estimated?.boundaries).toHaveLength(2);
+    expect(estimated?.boundaries?.[0]).toMatchObject({
+      role: 'overhead',
+      estimated: true,
+    });
+    expect(estimated?.boundaries?.[0].start.x).toBeCloseTo(172.8);
+    expect(estimated?.boundaries?.[0].start.y).toBeCloseTo(288);
+    expect(estimated?.boundaries?.[1]).toMatchObject({
+      role: 'side',
+      estimated: true,
+    });
+    expect(estimated?.boundaries?.[1].start.x).toBeCloseTo(339.2);
     expect(
       calibrationPreviewPositions(f.runtime, camera, 'new', {
         selection,
@@ -336,7 +347,7 @@ it('projects the measured envelope only in the fitted screen plane', async () =>
     expect(
       calibrationPreviewPositions(f.runtime, camera, 'phone', { selection })
         ?.boundaries,
-    ).toBeUndefined();
+    ).toEqual(estimated?.boundaries);
     const envelope = f.store.installationEnvelope(selection)!;
     await f.store.saveInstallationEnvelope({
       ...envelope,
