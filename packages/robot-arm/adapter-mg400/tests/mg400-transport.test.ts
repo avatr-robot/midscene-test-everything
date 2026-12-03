@@ -1470,6 +1470,35 @@ describe('MG400 reachability pre-check', () => {
       await f.cleanup();
     }
   });
+  it('reports an unreachable target during scoped Cartesian preflight', async () => {
+    const f = await controller({ inverseSolution: 'reject' });
+    try {
+      const boundary = new RobotDriverBoundary(f.adapter);
+      await boundary.connect();
+      await boundary.enable();
+      const scope = boundary.createLinearPreflightScope(
+        new AbortController().signal,
+      );
+      await expect(
+        boundary.preflightCartesian(
+          'linear',
+          pose(999, 0, 80),
+          {
+            speed: { kind: 'ratio', value: 0.1 },
+            acceleration: { kind: 'ratio', value: 0.1 },
+          },
+          undefined,
+          scope,
+        ),
+      ).rejects.toMatchObject({
+        code: 'UNREACHABLE_TARGET',
+        details: { vendorCode: -1 },
+      });
+      expect(f.commands.some((c) => c.startsWith('MovL('))).toBe(false);
+    } finally {
+      await f.cleanup();
+    }
+  });
   for (const dialect of ['malformed', 'silent'] as const)
     it(`blocks motion after ${dialect} reachability response`, async () => {
       const f = await controller({ inverseSolution: dialect });

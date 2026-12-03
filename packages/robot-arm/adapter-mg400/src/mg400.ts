@@ -1106,7 +1106,23 @@ export class Mg400Adapter implements RobotArmAdapter {
     const command = buildMg400ReachabilityCommand(pose);
     const generation = this.generation;
     const payloadGeneration = this.payloadApplication.read().generation;
-    const joints = parseMg400Joints(await this.dashboard.send(command));
+    let joints: number[];
+    try {
+      joints = parseMg400Joints(await this.dashboard.send(command));
+    } catch (error) {
+      if (
+        isRobotArmError(error) &&
+        error.code === 'VENDOR_ERROR' &&
+        error.details?.vendorCode === -1
+      )
+        throw new RobotArmError(
+          'UNREACHABLE_TARGET',
+          'Controller rejected target; no motion sent',
+          422,
+          error.details,
+        );
+      throw error;
+    }
     if (
       scope &&
       !scope.signal.aborted &&

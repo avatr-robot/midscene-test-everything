@@ -211,6 +211,9 @@ export class RobotDriverBoundary {
       ? preflight
       : undefined;
   }
+  isLinearPreflightCurrent(scope: LinearPreflightScope): boolean {
+    return this.linearPreflight(scope) !== undefined;
+  }
   linearPreflightTiming(scope: LinearPreflightScope | undefined) {
     const timing = this.linearPreflight(scope)?.timing;
     return (
@@ -715,8 +718,16 @@ export class RobotDriverBoundary {
     pose: CartesianPose,
     options: MotionOptions,
     workspace?: Workspace,
+    scope?: LinearPreflightScope,
   ): Promise<void> {
-    return this.preflightTarget(kind, pose, options, workspace);
+    return this.preflightTarget(
+      kind,
+      pose,
+      options,
+      workspace,
+      kind === 'linear' ? scope : undefined,
+      true,
+    );
   }
   private async preflightTarget(
     kind: 'linear' | 'ptp',
@@ -724,11 +735,12 @@ export class RobotDriverBoundary {
     options: MotionOptions,
     workspace?: Workspace,
     scope?: LinearPreflightScope,
+    checkReadiness = !scope,
   ): Promise<void> {
     const generation = this.generation;
     const preflight = this.linearPreflight(scope);
     this.validateCartesian(kind, pose, options, workspace);
-    if (!scope) await this.assertReady();
+    if (checkReadiness) await this.assertReady();
     await this.assertCartesianFreedom(pose);
     const signature = poseSignature(pose);
     const inverse = this.resolver.method('inverseKinematics');
@@ -754,7 +766,7 @@ export class RobotDriverBoundary {
         );
       await reachability(structuredClone(pose));
     }
-    if (!scope) await this.assertReady();
+    if (checkReadiness) await this.assertReady();
     if (
       generation !== this.generation ||
       (scope && (!preflight || this.linearPreflight(scope) !== preflight))
@@ -830,7 +842,7 @@ export class RobotDriverBoundary {
     );
     const signature = poseSignature(pose);
     const evidence =
-      kind === 'linear' && !workspace ? this.linearPreflight(scope) : undefined;
+      kind === 'linear' ? this.linearPreflight(scope) : undefined;
     const planned = evidence?.inversePoses.has(signature)
       ? evidence
       : undefined;
@@ -842,8 +854,8 @@ export class RobotDriverBoundary {
       // Spend any ticket up front: this move owns it, and a failed preflight
       // must not leave a stale target for the next move to skip.
       this.preflighted = undefined;
-      if (!workspace && !preflighted && !planned)
-        await this.preflightCartesian(kind, pose, options);
+      if ((!workspace || scope) && !preflighted && !planned)
+        await this.preflightCartesian(kind, pose, options, workspace);
       await this.assertCartesianFreedom(pose);
       await this.assertReady();
     } catch (error) {
@@ -855,6 +867,7 @@ export class RobotDriverBoundary {
     }
     if (
       generation !== this.generation ||
+      scope?.signal.aborted ||
       (planned && this.linearPreflight(scope) !== planned)
     )
       throw new RobotArmError(
