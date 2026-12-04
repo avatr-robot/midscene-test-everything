@@ -2337,9 +2337,10 @@ export class CameraImagingController {
     // requesting its snapshot. Re-entering the queue here deadlocks the capture.
     if (this.markerImagingScope.getStore()) return;
     await this.enqueue(async () => {
-      if (screenId && screenId !== this.activeScreenId)
-        await this.activateScreenUnlocked(screenId);
-      if (!this.applied || !this.controls) return;
+      if (screenId) await this.activateScreenUnlocked(screenId);
+      // A still-photo exposure pass needs the screen ROI and hardware controls,
+      // not a fully calibrated tone/focus profile.
+      if (!this.controls) return;
       await this.ensureExposureForCapture();
     });
   }
@@ -2353,8 +2354,7 @@ export class CameraImagingController {
     screenId?: string,
   ): Promise<CameraImagingStatus> {
     return this.enqueue(async () => {
-      if (screenId && screenId !== this.activeScreenId)
-        await this.activateScreenUnlocked(screenId);
+      if (screenId) await this.activateScreenUnlocked(screenId);
       if (!this.applied || !this.controls) return this.status(screenId);
 
       await this.ensureExposureForCapture();
@@ -2605,10 +2605,9 @@ export class CameraImagingController {
       const values = await controls.read();
       const exposure = values.exposure;
       if (!exposure?.supportsManual) return false;
-      const window = resolveFrameSafeExposureWindow(
-        exposure,
-        this.stream.getInfo().fps,
-      );
+      const window = background
+        ? resolveFrameSafeExposureWindow(exposure, this.stream.getInfo().fps)
+        : resolveExposureWindow(exposure);
       if (!window) return false;
       const step = Math.max(1, Math.abs(exposure.step || 1));
       const stepUnits = Math.max(

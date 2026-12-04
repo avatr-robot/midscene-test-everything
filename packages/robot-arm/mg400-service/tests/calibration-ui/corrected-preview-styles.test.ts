@@ -55,3 +55,29 @@ it('scrolls a tall corrected preview instead of shrinking its width', async () =
   expect(canvas).toContain('height: auto');
   expect(canvas).toContain('max-height: none');
 });
+
+it('keeps the corrected preview box at the configured output aspect ratio', async () => {
+  const source = await readFile(
+    new URL(
+      '../../src/ui/components/PerspectiveCorrectionDialog.less',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const { css } = await less.render(source);
+  const outputs = [...css.matchAll(/\.range-output\s*\{([^}]*)\}/g)].map(
+    (match) => match[1]?.replace(/\s+/g, ' '),
+  );
+  const frame = /\.corrected-preview-frame\s*\{([^}]*)\}/
+    .exec(css)?.[1]
+    ?.replace(/\s+/g, ' ');
+  expect(
+    outputs.some((output) => output?.includes('container-type: size')),
+  ).toBe(true);
+  expect(frame).toContain(
+    'width: min(100%, calc(100cqh * var(--corrected-preview-aspect-ratio)))',
+  );
+  expect(frame).toContain(
+    'aspect-ratio: var(--corrected-preview-aspect-ratio)',
+  );
+});

@@ -8,7 +8,7 @@ import type {
   CameraControlValue,
   CameraHardwareControl,
 } from '@midscene/robotics-vision/camera/types';
-import { describe, expect, it } from '@rstest/core';
+import { describe, expect, it, rstest } from '@rstest/core';
 import sharp from 'sharp';
 import {
   classifyExposureExtreme,
@@ -2535,15 +2535,15 @@ describe('camera imaging', () => {
     controller.currentExposureReading = async () => {
       readings++;
       return {
-        selected: control.values.gain.value === 0 ? dark : target,
+        selected: control.values.exposure.value >= -3 ? target : dark,
         updatedAt: Date.now(),
       };
     };
     try {
       await imaging.beforeCapture();
       expect(readings).toBeGreaterThanOrEqual(3);
-      expect(control.values.exposure.value).toBe(-5);
-      expect(control.values.gain.value).toBe(1);
+      expect(control.values.exposure.value).toBe(-3);
+      expect(control.values.gain.value).toBe(0);
     } finally {
       await imaging.close();
       await rm(directory, { recursive: true, force: true });
@@ -2724,6 +2724,41 @@ describe('camera imaging', () => {
     }
   }, 10_000);
 
+  it('runs capture exposure when the same screen profile is no longer applied', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
+    const control = new FakeCameraControl();
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      { getInfo: () => ({ state: 'running', fps: 30 }) } as never,
+      directory,
+      control,
+    );
+    const internal = imaging as unknown as {
+      activeScreenId?: string;
+      applied: boolean;
+      controls?: FakeCameraControl;
+      activateScreenUnlocked(screenId: string): Promise<void>;
+      ensureExposureForCapture(): Promise<void>;
+    };
+    internal.activeScreenId = 'screen';
+    internal.applied = false;
+    internal.controls = control;
+    const activate = rstest
+      .spyOn(internal, 'activateScreenUnlocked')
+      .mockResolvedValue(undefined);
+    const captureExposure = rstest
+      .spyOn(internal, 'ensureExposureForCapture')
+      .mockResolvedValue(undefined);
+    try {
+      await imaging.beforeCapture('screen');
+      expect(activate).toHaveBeenCalledWith('screen');
+      expect(captureExposure).toHaveBeenCalledOnce();
+    } finally {
+      await imaging.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('restores the locked exposure even when a reduced-exposure capture fails', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
     const control = new FakeCameraControl();
@@ -2895,6 +2930,58 @@ describe('camera imaging', () => {
       expect(control.values.exposure.value).toBe(-4);
       expect(control.values.focus.mode).toBe('auto');
       expect(control.values.brightness.value).toBe(128);
+      expect(control.values.gain.value).toBe(0);
+    } finally {
+      await imaging.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('allows still capture to use the full hardware exposure range', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
+    const control = new FakeCameraControl();
+    control.values.exposure = {
+      ...control.values.exposure,
+      value: -5,
+      mode: 'manual',
+    };
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      { getInfo: () => ({ state: 'running', fps: 30 }) } as never,
+      directory,
+      control,
+    );
+    Object.assign(imaging as unknown as Record<string, unknown>, {
+      controls: control,
+    });
+    const internal = imaging as unknown as {
+      applyExposureAdjustment(
+        metrics: Record<string, number>,
+        direction: 'too-dark',
+        background: boolean,
+      ): Promise<boolean>;
+    };
+    try {
+      expect(
+        await internal.applyExposureAdjustment(
+          {
+            mean: 10,
+            stddev: 5,
+            brightRatio: 0,
+            darkRatio: 0.9,
+            p95: 25,
+            p99: 30,
+            overExposedRatio: 0,
+            underExposedRatio: 0.7,
+            hiTileRatio: 0,
+            hiComponentCount: 0,
+            hiComponentLargestShare: 0,
+          },
+          'too-dark',
+          false,
+        ),
+      ).toBe(true);
+      expect(control.values.exposure.value).toBe(-2);
       expect(control.values.gain.value).toBe(0);
     } finally {
       await imaging.close();
