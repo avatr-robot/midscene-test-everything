@@ -99,6 +99,7 @@ export interface CalibrationHostOptions {
   phoneBatchProgress?: () => CalibrationPageReply['batchProgress'];
   onImagingPattern?: (request?: string) => Promise<void>;
   probeScreenCorrections?: AssistedCalibrationOptions['probeScreenCorrections'];
+  allowManualCameraBoundary?: AssistedCalibrationOptions['allowManualCameraBoundary'];
 }
 
 export interface ReferenceObservation {
@@ -170,6 +171,7 @@ export class CalibrationHost {
       markerCodes: options.markerCodes,
       onImagingPattern: options.onImagingPattern,
       probeScreenCorrections: options.probeScreenCorrections,
+      allowManualCameraBoundary: options.allowManualCameraBoundary,
       onPhoneObservation: (update) => this.observePhone(update),
       referencePosition: () => {
         const saved = this.currentScreenCalibration();
@@ -1633,18 +1635,25 @@ export class CalibrationHost {
           case 'capture':
             send(
               200,
-              await runtime.captureInstallationPoint(binding, input.point),
+              await runtime.captureInstallationPoint(
+                binding,
+                input.point,
+                Boolean(await this.options.allowManualCameraBoundary?.()),
+              ),
             );
             break;
           case 'save':
             send(
               200,
-              await runtime.teachInstallation({
-                binding,
-                draftId: input.draftId,
-                corridorConfirmed: input.corridorConfirmed,
-                safeStartOnly: input.safeStartOnly === true,
-              }),
+              await runtime.teachInstallation(
+                {
+                  binding,
+                  draftId: input.draftId,
+                  corridorConfirmed: input.corridorConfirmed,
+                  safeStartOnly: input.safeStartOnly === true,
+                },
+                Boolean(await this.options.allowManualCameraBoundary?.()),
+              ),
             );
             break;
           case 'enter-drag':
@@ -1654,7 +1663,9 @@ export class CalibrationHost {
             send(200, {});
             break;
           case 'exit-drag':
-            await runtime.exitDragMode();
+            await runtime.exitDragMode(
+              Boolean(await this.options.allowManualCameraBoundary?.()),
+            );
             send(200, {});
             break;
           case 'position':

@@ -66,6 +66,14 @@ const MARKER_RECOVERY_MIN_MARGIN = 0.035;
 const MARKER_RECOVERY_MIN_TRIANGLE_ALTITUDE_PX = 2;
 const calibrationDictionary = new AR.Dictionary(MARKER_CALIBRATION_DICTIONARY);
 const markerTemplates = new Map<number, Uint8Array>();
+export interface MarkerDetectionOptions {
+  /**
+   * A lone overhead camera is allowed to anchor the page transform from one
+   * fully decoded marker. Dual-camera calibration keeps the stricter
+   * three-marker recovery path.
+   */
+  recoverFromSingleMarker?: boolean;
+}
 
 function center(corners: readonly ImagePoint[]): ImagePoint {
   return {
@@ -439,8 +447,12 @@ function recoverMarkerFromLayout(
   target: MarkerCalibrationMarker,
   transform: number[],
   detected: readonly DetectedArUcoMarker[],
+  includeDetectedIds: boolean,
 ): MarkerRecoveryCandidate | undefined {
-  const ids = layout.markers.map((marker) => marker.id);
+  const ids = [
+    ...layout.markers.map((marker) => marker.id),
+    ...(includeDetectedIds ? detected.map((marker) => marker.id) : []),
+  ];
   let best: MarkerRecoveryCandidate | undefined;
   for (const offsetX of MARKER_RECOVERY_OFFSETS) {
     for (const offsetY of MARKER_RECOVERY_OFFSETS) {
@@ -458,12 +470,13 @@ function recoverMarkerFromLayout(
         } catch {
           continue;
         }
-        if (!scores?.length || scores[0].id !== target.id) continue;
+        if (!scores?.length) continue;
         const bestScore = scores[0];
         const second = scores.find((score) => score.id !== target.id);
         const margin = second
           ? second.error - bestScore.error
           : Number.POSITIVE_INFINITY;
+        if (bestScore.id !== target.id) continue;
         if (
           bestScore.error > MARKER_RECOVERY_MAX_ERROR ||
           margin < MARKER_RECOVERY_MIN_MARGIN
@@ -516,6 +529,7 @@ function recoverMarkersFromLayouts(
   image: RasterImage,
   layouts: readonly MarkerCalibrationLayout[],
   detected: readonly DetectedArUcoMarker[],
+  options: MarkerDetectionOptions = {},
 ): DetectedArUcoMarker[] {
   const recovered = new Map<number, MarkerRecoveryCandidate>();
   for (const layout of layouts) {
@@ -533,7 +547,7 @@ function recoverMarkersFromLayouts(
       const marker = detectedById.get(layoutMarker.id);
       return marker ? [{ layout: layoutMarker, detected: marker }] : [];
     });
-    if (visible.length < 3) continue;
+    if (visible.length < (options.recoverFromSingleMarker ? 1 : 3)) continue;
     const initialTransforms: number[][] = [];
     if (visible.length >= 4) {
       try {
@@ -574,7 +588,35 @@ function recoverMarkersFromLayouts(
         }
       }
     }
+    if (
+      !initialTransforms.length &&
+      options.recoverFromSingleMarker &&
+      visible.length < 3
+    ) {
+      for (const marker of visible) {
+        const source = markerCornersInScreen(
+          marker.layout.center,
+          marker.layout.side * MARKER_BLACK_SQUARE_RATIO,
+        );
+        for (let shift = 0; shift < 4; shift += 1) {
+          try {
+            initialTransforms.push(
+              computeHomography(
+                source,
+                source.map(
+                  (_, index) => marker.detected.corners[(index + shift) % 4],
+                ),
+              ),
+            );
+          } catch {
+            // A malformed marker outline cannot anchor the rest of the layout.
+          }
+        }
+      }
+    }
     const transforms = initialTransforms.flatMap((initial) => {
+      if (options.recoverFromSingleMarker && visible.length < 3)
+        return [initial];
       try {
         return [markerHomographyFromVisible(visible, initial)];
       } catch {
@@ -594,6 +636,7 @@ function recoverMarkersFromLayouts(
           target,
           transform,
           [...detected, ...recovered.values()],
+          options.recoverFromSingleMarker === true,
         );
         if (!candidate) continue;
         const existing = recovered.get(candidate.id);
@@ -712,14 +755,23 @@ export class MarkerCalibrationDetector {
     dictionaryName: MARKER_CALIBRATION_DICTIONARY,
     maxHammingDistance: 5,
   });
+  private readonly singleRasterCache = new WeakMap<
+    Buffer,
+    Promise<RasterImage>
+  >();
 
-  async detectFrame(jpeg: Buffer, layout: MarkerCalibrationLayout) {
+  async detectFrame(
+    jpeg: Buffer,
+    layout: MarkerCalibrationLayout,
+    options: MarkerDetectionOptions = {},
+  ) {
     const expectedIds = new Set(layout.markers.map((marker) => marker.id));
     const decoded = await this.decodeFrame(
       jpeg,
       expectedIds,
       [expectedIds],
       [layout],
+      options,
     );
     return this.detectDecodedFrame(decoded, layout);
   }
@@ -729,28 +781,59 @@ export class MarkerCalibrationDetector {
     expectedIds: ReadonlySet<number>,
     groups: readonly ReadonlySet<number>[] = [expectedIds],
     layouts: readonly MarkerCalibrationLayout[] = [],
+    options: MarkerDetectionOptions = {},
   ): Promise<DecodedMarkerFrame> {
-    const prepare = async (enhanced: boolean) => {
-      let pipeline = sharp(jpeg, {
-        limitInputPixels: 16_777_216,
-      }).toColourspace('srgb');
-      // A second, contrast-normalised and sharpened pass recovers markers on a
-      // dim, glossy or slightly defocused display. It only runs when the plain
-      // pass cannot see enough markers, so normal captures are unaffected.
-      if (enhanced) pipeline = pipeline.normalise().sharpen();
-      const decoded = await pipeline
-        .ensureAlpha()
-        .raw()
-        .toBuffer({ resolveWithObject: true });
-      return {
-        width: decoded.info.width,
-        height: decoded.info.height,
-        data: new Uint8Array(
-          decoded.data.buffer,
-          decoded.data.byteOffset,
-          decoded.data.byteLength,
-        ),
-      };
+    const prepare = async (mode: 'plain' | 'enhanced' | 'single') => {
+      if (mode === 'single') {
+        const cached = this.singleRasterCache.get(jpeg);
+        if (cached) return cached;
+      }
+      const pending = (async () => {
+        let pipeline: sharp.Sharp;
+        if (mode === 'single') {
+          const contrast = await sharp(jpeg, {
+            limitInputPixels: 16_777_216,
+          })
+            .grayscale()
+            .linear(1.8, -80)
+            .normalise()
+            .sharpen({ sigma: 1.2 })
+            .toColourspace('srgb')
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+          pipeline = sharp(contrast.data, {
+            raw: {
+              width: contrast.info.width,
+              height: contrast.info.height,
+              channels: contrast.info.channels,
+            },
+          });
+        } else {
+          pipeline = sharp(jpeg, {
+            limitInputPixels: 16_777_216,
+          }).toColourspace('srgb');
+        }
+        // A second, contrast-normalised and sharpened pass recovers markers on
+        // a dim, glossy or slightly defocused display. It only runs when the
+        // plain pass cannot see enough markers, so normal captures are
+        // unaffected.
+        if (mode !== 'plain') pipeline = pipeline.normalise().sharpen();
+        const decoded = await pipeline
+          .ensureAlpha()
+          .raw()
+          .toBuffer({ resolveWithObject: true });
+        return {
+          width: decoded.info.width,
+          height: decoded.info.height,
+          data: new Uint8Array(
+            decoded.data.buffer,
+            decoded.data.byteOffset,
+            decoded.data.byteLength,
+          ),
+        };
+      })();
+      if (mode === 'single') this.singleRasterCache.set(jpeg, pending);
+      return pending;
     };
     const detectOn = (image: {
       width: number;
@@ -786,23 +869,24 @@ export class MarkerCalibrationDetector {
           expectedMarkerCount(markers, ids) >=
           MARKER_CALIBRATION_MIN_VISIBLE_MARKERS,
       );
-    let source = await prepare(false);
+    let source = await prepare('plain');
     let detected = detectOn(source);
     const baseCount = expectedMarkerCount(detected, expectedIds);
     let enhancedSource: RasterImage | undefined;
     if (!enough(detected)) {
-      enhancedSource = await prepare(true);
+      enhancedSource = await prepare('enhanced');
       const enhancedMarkers = detectOn(enhancedSource);
       detected = merge(detected, enhancedMarkers);
       if (expectedMarkerCount(enhancedMarkers, expectedIds) > baseCount)
         source = enhancedSource;
     }
-    detected = recoverMarkersFromLayouts(source, layouts, detected);
+    detected = recoverMarkersFromLayouts(source, layouts, detected, options);
     if (enhancedSource && source !== enhancedSource) {
       const enhancedRecovery = recoverMarkersFromLayouts(
         enhancedSource,
         layouts,
         detected,
+        options,
       );
       if (
         expectedMarkerCount(enhancedRecovery, expectedIds) >
@@ -810,6 +894,27 @@ export class MarkerCalibrationDetector {
       ) {
         detected = enhancedRecovery;
         source = enhancedSource;
+      }
+    }
+    if (
+      options.recoverFromSingleMarker &&
+      !enough(detected) &&
+      layouts.length
+    ) {
+      const singleSource = await prepare('single');
+      const singleMarkers = detectOn(singleSource);
+      const singleRecovery = recoverMarkersFromLayouts(
+        singleSource,
+        layouts,
+        merge(detected, singleMarkers),
+        options,
+      );
+      if (
+        expectedMarkerCount(singleRecovery, expectedIds) >
+        expectedMarkerCount(detected, expectedIds)
+      ) {
+        detected = singleRecovery;
+        source = singleSource;
       }
     }
     if (!enough(detected)) {
@@ -829,7 +934,12 @@ export class MarkerCalibrationDetector {
         );
         // A mirrored capture only becomes comparable with the page layout
         // after its corners are mapped back into the source frame.
-        detected = recoverMarkersFromLayouts(source, layouts, detected);
+        detected = recoverMarkersFromLayouts(
+          source,
+          layouts,
+          detected,
+          options,
+        );
         if (enough(detected)) break;
       }
     }

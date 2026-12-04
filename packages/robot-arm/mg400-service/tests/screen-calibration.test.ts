@@ -269,6 +269,99 @@ it('clears every perspective and mapping for one camera', async () => {
     expect(phone.targetHost.service.setup().mapping).toBeUndefined();
   }
 });
+it('clears requested single-camera teaching even when extra camera sessions exist', async () => {
+  const f = await fixture();
+  const phone = await f.connect();
+  const robot = f.store.list().robots[0]!;
+  const tool = f.store.list().tools[0]!;
+  const pose = {
+    positionMm: { x: 100, y: 50, z: 80 },
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+    frame: 'base' as const,
+  };
+  await f.store.saveInstallationTeaching({
+    id: 'mount',
+    recordedAt: new Date().toISOString(),
+    robotProfileId: robot.id,
+    toolProfileId: tool.id,
+    cameraId: 'cam',
+    robotGeometryRevision: robot.geometryRevision,
+    toolGeometryRevision: tool.geometryRevision,
+    referencePose: pose,
+    poses: { reference: pose },
+    corridorConfirmed: true,
+  });
+  await f.store.saveInstallationTeachingDraft({
+    id: 'draft',
+    context: 'single-camera-test',
+    robotProfileId: robot.id,
+    toolProfileId: tool.id,
+    screenProfileId: phone.targetId,
+    cameraId: 'cam',
+    poses: { reference: pose },
+  });
+  (
+    f.devices.cameras as unknown as {
+      activeCameraIds: () => string[];
+    }
+  ).activeCameraIds = () => ['cam', 'side'];
+
+  await f.service.pageAction({
+    action: 'clear-perspectives',
+    cameraId: 'cam',
+    resetInstallationTeaching: true,
+  });
+
+  expect(
+    f.store.installationTeaching({
+      robotProfileId: robot.id,
+      toolProfileId: tool.id,
+      cameraId: 'cam',
+    }),
+  ).toBeUndefined();
+  expect(f.store.list().installationTeachingDrafts).toEqual([]);
+});
+it('keeps installation teaching when clearing a dual-camera perspective', async () => {
+  const f = await fixture();
+  await f.connect();
+  const robot = f.store.list().robots[0]!;
+  const tool = f.store.list().tools[0]!;
+  const pose = {
+    positionMm: { x: 100, y: 50, z: 80 },
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+    frame: 'base' as const,
+  };
+  await f.store.saveInstallationTeaching({
+    id: 'mount',
+    recordedAt: new Date().toISOString(),
+    robotProfileId: robot.id,
+    toolProfileId: tool.id,
+    cameraId: 'cam',
+    robotGeometryRevision: robot.geometryRevision,
+    toolGeometryRevision: tool.geometryRevision,
+    referencePose: pose,
+    poses: { reference: pose },
+    corridorConfirmed: true,
+  });
+  (
+    f.devices.cameras as unknown as {
+      activeCameraIds: () => string[];
+    }
+  ).activeCameraIds = () => ['cam', 'side'];
+
+  await f.service.pageAction({
+    action: 'clear-perspectives',
+    cameraId: 'cam',
+  });
+
+  expect(
+    f.store.installationTeaching({
+      robotProfileId: robot.id,
+      toolProfileId: tool.id,
+      cameraId: 'cam',
+    }),
+  ).toBeDefined();
+});
 it('keeps unselected screen perspectives when clearing only online screens', async () => {
   const f = await fixture();
   const phones = [await f.connect(), await f.connect()];

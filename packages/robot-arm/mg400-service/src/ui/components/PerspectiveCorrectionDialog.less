@@ -71,8 +71,25 @@
     /* A definite track makes the canvas max-height resolve, not just max-width. */
     grid-template: minmax(0, 1fr) / minmax(0, 1fr);
     place-items: start center;
+    container-type: size;
     overflow: auto;
     overscroll-behavior: contain;
+  }
+  .corrected-preview-frame {
+    display: grid;
+    place-items: center;
+    width: min(100%, calc(100cqh * var(--corrected-preview-aspect-ratio)));
+    max-width: 100%;
+    max-height: 100%;
+    aspect-ratio: var(--corrected-preview-aspect-ratio);
+    overflow: hidden;
+    border-radius: 10px;
+  }
+  .corrected-preview-frame .corrected-preview-canvas {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
   }
   .camera-corner-editor {
     display: grid;

@@ -268,11 +268,16 @@ export class ScreenCalibClient {
   deletePerspective(cameraId: string, id: string) {
     return this.request<void>('delete-perspective', { cameraId, id });
   }
-  clearCameraPerspectives(cameraId: string, screenIds?: string[]) {
+  clearCameraPerspectives(
+    cameraId: string,
+    screenIds?: string[],
+    resetInstallationTeaching = false,
+  ) {
     return priorityMarkerRequest<void>('/api/screen-pages', {
       cameraId,
       action: 'clear-perspectives',
       screenIds,
+      ...(resetInstallationTeaching ? { resetInstallationTeaching } : {}),
     });
   }
   renameScreen(cameraId: string, id: string, name: string) {

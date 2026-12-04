@@ -1,5 +1,5 @@
 import type { CameraCorrection } from '@midscene/robotics-shared/contracts';
-import { useEffect, useRef } from 'react';
+import { type CSSProperties, useEffect, useRef } from 'react';
 import { label as defaultLabel } from './labels.js';
 import { type PreviewPixels, rectifyPreview } from './rectify-preview.js';
 
@@ -90,14 +90,28 @@ export function CorrectedPreview({
     };
   }, [correction, size, src]);
 
+  const aspectRatio = size.width / size.height;
+  const aspectRatioValue = Number.isFinite(aspectRatio)
+    ? Math.max(0.01, aspectRatio)
+    : 1;
   return (
     <div className="range-output">
-      <canvas
-        ref={canvas}
-        className="corrected-preview-canvas"
-        role="img"
-        aria-label={translate('Corrected View')}
-      />
+      <div
+        className="corrected-preview-frame"
+        style={
+          {
+            '--corrected-preview-aspect-ratio': aspectRatioValue,
+            aspectRatio: `${size.width} / ${size.height}`,
+          } as CSSProperties
+        }
+      >
+        <canvas
+          ref={canvas}
+          className="corrected-preview-canvas"
+          role="img"
+          aria-label={translate('Corrected View')}
+        />
+      </div>
     </div>
   );
 }

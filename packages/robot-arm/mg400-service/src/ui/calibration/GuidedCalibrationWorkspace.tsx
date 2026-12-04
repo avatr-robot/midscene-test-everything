@@ -48,7 +48,13 @@ import {
   useRef,
   useState,
 } from 'react';
-import { activateCameraImaging, focusEyeLevelCamera } from '../cameras';
+import {
+  type CalibrationCameraMode,
+  activateCameraImaging,
+  calibrationCameraMode,
+  focusEyeLevelCamera,
+  useCameras,
+} from '../cameras';
 import { createRawProjection } from '../preview/projection';
 import { useArmTheme } from '../theme';
 import {
@@ -63,6 +69,13 @@ import { CalibrationSetup } from './CalibrationSetup';
 import { CameraCornerEditor } from './CameraCornerEditor';
 import { CorrectedPreview } from './CorrectedPreview';
 import { BatchClient } from './batch-client';
+import {
+  calibrationNavigationSteps,
+  hasCompleteSingleCameraTeaching,
+  showsTeachingPositions,
+  stepAfterCameraMapping,
+} from './calibration-flow';
+import { clearCameraPerspective } from './clear-perspective';
 import { createCalibrationClient } from './client';
 import { MarkerCalibrationDialog } from './components/MarkerCalibrationDialog';
 import { MultiScreenCalibrationReviewDialog } from './components/MultiScreenCalibrationReviewDialog';
@@ -74,6 +87,7 @@ import {
 import { ExplorationQualitySummary } from './components/robot-arm/CalibrationQualityWarnings';
 import { CameraMappingStep } from './components/robot-arm/CameraMappingStep';
 import { ExplorationProgress } from './components/robot-arm/ExplorationProgress';
+import { InstallationTeaching } from './components/robot-arm/InstallationTeaching';
 import { PhoneConnectDialog } from './components/robot-arm/PhoneConnectDialog';
 import { ProbeStartPreview } from './components/robot-arm/ProbeStartPreview';
 import {
@@ -296,6 +310,12 @@ function GuidedContent({
 }) {
   const language = useLanguage();
   const { message, modal } = App.useApp();
+  const workspaceCameras = useCameras((state) => state.cameras);
+  const cameraMode: CalibrationCameraMode = useMemo(
+    () => calibrationCameraMode(workspaceCameras),
+    [workspaceCameras],
+  );
+  const dualCameraMode = cameraMode === 'dual';
   const [selectedId, setSelectedId] = useState(id);
   // Keep the displayed device until the requested device and its attempt are ready.
   const [requestedId, setRequestedId] = useState(id);
@@ -316,6 +336,12 @@ function GuidedContent({
     loadedConfig?.deviceId === selectedId ? loadedConfig : undefined;
   const camera =
     loadedConfig?.camera.id === cameraId ? loadedConfig.camera : undefined;
+  const singleCameraTeachingReady =
+    !dualCameraMode &&
+    hasCompleteSingleCameraTeaching(
+      config?.installationTaught,
+      Boolean(config?.previewPositions?.cameraBoundaryLine),
+    );
   const flow = useRef<HTMLDivElement>(null);
   const footerShell = useRef<HTMLElement>(null);
   const previousHeight = useRef({ flow: 0, footer: 0 });
@@ -326,9 +352,12 @@ function GuidedContent({
   const [error, setError] = useState<string>();
   const [mappingError, setMappingError] = useState<string>();
   const [singleFailure, setSingleFailure] = useState<SingleStatus>();
+  const [teachingRevision, setTeachingRevision] = useState(0);
   const [loadError, setLoadError] = useState<string>();
   const [imagingSwitchError, setImagingSwitchError] = useState<string>();
   const [closing, setClosing] = useState(false);
+  const [illustrationContainer, setIllustrationContainer] =
+    useState<HTMLDivElement | null>(null);
   const [footer, setFooter] = useState<HTMLDivElement | null>(null);
   const [batchStopTarget, setBatchStopTarget] = useState<HTMLDivElement | null>(
     null,
@@ -710,7 +739,13 @@ function GuidedContent({
             resumeCalibration.current = screenId;
           setStep(1);
         } else {
-          setStep(3);
+          const teachingReady =
+            dualCameraMode ||
+            hasCompleteSingleCameraTeaching(
+              next.installationTaught,
+              Boolean(next.previewPositions?.cameraBoundaryLine),
+            );
+          setStep(stepAfterCameraMapping(cameraMode, teachingReady));
         }
       }
       if (
@@ -739,20 +774,28 @@ function GuidedContent({
       )
         setStep(3);
       else if (currentStep.current === 3) {
-        const hasUsableCorrection =
-          Boolean(next.correction) &&
-          next.perspectiveValidity?.state !== 'invalid';
-        // The batch can restore page mappings during preparation.
-        const canDeferPageMapping =
-          Boolean(next.input) &&
-          hasUsableCorrection &&
-          selectable.some(
-            (screen) => screen.id !== screenId && screen.hasCorrection,
-          );
-        const needsPageMapping = !completed && next.mappingReady === false;
-        if (!next.correction || (needsPageMapping && !canDeferPageMapping)) {
-          if (hasUsableCorrection) resumeCalibration.current = screenId;
-          setStep(1);
+        if (
+          !dualCameraMode &&
+          (!next.installationTaught ||
+            !next.previewPositions?.cameraBoundaryLine)
+        ) {
+          setStep(2);
+        } else {
+          const hasUsableCorrection =
+            Boolean(next.correction) &&
+            next.perspectiveValidity?.state !== 'invalid';
+          // The batch can restore page mappings during preparation.
+          const canDeferPageMapping =
+            Boolean(next.input) &&
+            hasUsableCorrection &&
+            selectable.some(
+              (screen) => screen.id !== screenId && screen.hasCorrection,
+            );
+          const needsPageMapping = !completed && next.mappingReady === false;
+          if (!next.correction || (needsPageMapping && !canDeferPageMapping)) {
+            if (hasUsableCorrection) resumeCalibration.current = screenId;
+            setStep(1);
+          }
         }
       }
       setSingleFailure(
@@ -762,7 +805,14 @@ function GuidedContent({
           : undefined,
       );
     },
-    [batchClient, cameraId, initialStep, selectScreen],
+    [
+      batchClient,
+      cameraId,
+      cameraMode,
+      dualCameraMode,
+      initialStep,
+      selectScreen,
+    ],
   );
   const refresh = useCallback(
     (signal = AbortSignal.timeout(15000)) => refreshScreen(selectedId, signal),
@@ -821,13 +871,15 @@ function GuidedContent({
    * mapped again without pairing it a second time.
    */
   const clearCorrection = useCallback(async () => {
-    await pageClient.clearCameraPerspectives(cameraId);
+    await clearCameraPerspective(pageClient, { cameraId, cameraMode });
+    if (cameraMode === 'single')
+      setTeachingRevision((revision) => revision + 1);
     // Keep the correction cleared until the operator starts a new pass.
     autoDetectStarted.current = selectedId;
     setError(undefined);
     setMappingError(undefined);
     await refresh();
-  }, [cameraId, pageClient, refresh, selectedId]);
+  }, [cameraId, cameraMode, pageClient, refresh, selectedId]);
   useEffect(() => {
     const abort = new AbortController();
     const target = `/api/devices/${encodeURIComponent(requestedId)}/calibration`;
@@ -994,7 +1046,7 @@ function GuidedContent({
   const dualCameraScreens = useDualCameraScreens({
     cameraId,
     // The screen step only watches the eye-level camera; the batch owns it there.
-    active: (step === 1 || step === 3) && !closing,
+    active: dualCameraMode && (step === 1 || step === 3) && !closing,
     readOnly: step === 3,
     pollMs: step === 3 ? 5_000 : undefined,
     ready:
@@ -1038,12 +1090,16 @@ function GuidedContent({
       .sort(),
   });
   const sideCamera =
-    step === 1 || step === 3 ? dualCameraScreens.data?.sideCamera : undefined;
+    dualCameraMode && (step === 1 || step === 3)
+      ? dualCameraScreens.data?.sideCamera
+      : undefined;
   const sideCameraId = sideCamera?.id;
   const postponedBatch =
     batch?.cameraId === cameraId && batch.postponeBoundary ? batch : undefined;
   const verifiedOnly =
-    step === 3 && (multipleScreens || Boolean(postponedBatch));
+    dualCameraMode &&
+    step === 3 &&
+    (multipleScreens || Boolean(postponedBatch));
   const verifiedPreview = useMemo(
     () => verifiedBoundaryPreview(screens, cameraId, sideCameraId),
     [screens, cameraId, sideCameraId],
@@ -1077,7 +1133,7 @@ function GuidedContent({
   const activePreviewTab =
     previewTab === 'side' && !sideCamera ? 'camera' : previewTab;
   const associatingScreens =
-    dualCameraScreens.busy || dualCameraScreens.waiting;
+    dualCameraMode && (dualCameraScreens.busy || dualCameraScreens.waiting);
   /*
    * Every screen with a saved perspective is drawn on the live preview at
    * once; the selected one carries the freshest correction and the verdict.
@@ -1104,7 +1160,11 @@ function GuidedContent({
         )
           return [];
         let previewPositions;
-        if (entry.id === activeId && !outlineBlocked) {
+        if (
+          entry.id === activeId &&
+          showsTeachingPositions(step) &&
+          !outlineBlocked
+        ) {
           previewPositions =
             activeConfig?.previewPositions ?? entry.previewPositions;
           if (verifiedOnly) {
@@ -1116,6 +1176,7 @@ function GuidedContent({
                 : undefined,
             );
           } else if (
+            dualCameraMode &&
             step === 3 &&
             (entry.previewPositions?.boundaries?.length ||
               entry.previewPositions?.boundaryPreviewDeferred) &&
@@ -1127,6 +1188,7 @@ function GuidedContent({
               entry.previewPositions,
             );
           if (
+            dualCameraMode &&
             !verifiedOnly &&
             !previewPositions?.boundaryPreviewDeferred &&
             !previewPositions?.boundaries?.length &&
@@ -1653,7 +1715,16 @@ function GuidedContent({
     if (config.mappingReady) {
       if (associatingScreens) return;
       resumeCalibration.current = undefined;
-      setStep(3);
+      setStep(
+        stepAfterCameraMapping(
+          cameraMode,
+          dualCameraMode ||
+            hasCompleteSingleCameraTeaching(
+              config.installationTaught,
+              Boolean(config.previewPositions?.cameraBoundaryLine),
+            ),
+        ),
+      );
       return;
     }
     if (!phoneFullscreen || restoringMapping.current === base) return;
@@ -1671,6 +1742,8 @@ function GuidedContent({
       });
   }, [
     step,
+    cameraMode,
+    dualCameraMode,
     markerOpen,
     perspectiveEditor,
     batchActive,
@@ -1886,11 +1959,7 @@ function GuidedContent({
       }}
     />
   );
-  const navigationSteps = [
-    { title: 'Touch Tool', step: 0 },
-    { title: 'Camera Mapping', step: 1 },
-    { title: 'Screen Calibration', step: 3 },
-  ];
+  const navigationSteps = calibrationNavigationSteps(cameraMode);
   const canVisit = (next: number) =>
     !batchActive &&
     !singleBusy &&
@@ -1899,7 +1968,8 @@ function GuidedContent({
     !config?.armState?.state.dragMode &&
     (next === 0 || Boolean(config?.input)) &&
     (next < 2 || Boolean(config?.correction && controller.setup.mapping)) &&
-    (next < 2 || (!outlineBlocked && !associatingScreens));
+    (next < 2 || (!outlineBlocked && !associatingScreens)) &&
+    (next < 3 || dualCameraMode || singleCameraTeachingReady);
   const screenOptions = step === 1 ? knownScreens : savedScreens;
   const canChooseScreen = shouldShowScreenPicker({
     step,
@@ -1908,9 +1978,11 @@ function GuidedContent({
     screenCount: screenOptions.length,
     soleScreen,
   });
-  const selectFromScreenList =
+  const showBatchPanel =
     step === 3 &&
-    Boolean(camera) &&
+    (batchActive || (dualCameraMode && Boolean(camera) && !soleScreen));
+  const selectFromScreenList =
+    showBatchPanel &&
     canChooseScreen &&
     screenOptions.every(({ id }) =>
       states.some(
@@ -2038,7 +2110,7 @@ function GuidedContent({
       )}
     </>
   );
-  const batchAction = multipleScreens && (
+  const batchAction = dualCameraMode && multipleScreens && (
     <Button
       type={finishIsPrimary || batchNeedsAttention ? 'default' : 'primary'}
       disabled={
@@ -2331,7 +2403,7 @@ function GuidedContent({
                   onChange={chooseScreen}
                 />
               )}
-              {step === 3 && (batchActive || (camera && !soleScreen)) && (
+              {showBatchPanel && (
                 <div
                   className="guided-batch-panel-slot"
                   {...(switching ? { inert: '' } : {})}
@@ -2407,7 +2479,7 @@ function GuidedContent({
               )}
               {step === 3 &&
                 camera &&
-                soleScreen &&
+                (!dualCameraMode || soleScreen) &&
                 !batchActive &&
                 !runningLayout && (
                   <details>
@@ -2521,11 +2593,14 @@ function GuidedContent({
                         phoneConnected={phoneConnected}
                         phoneFullscreen={phoneFullscreen}
                         mappingReady={Boolean(controller.setup.mapping)}
+                        cameraMode={cameraMode}
                         mapping={controller.setup.mapping}
                         mappingError={mappingError}
                         footer={footer}
                         busy={controller.busy || associatingScreens}
-                        screenAssociation={dualCameraScreens}
+                        screenAssociation={
+                          dualCameraMode ? dualCameraScreens : undefined
+                        }
                         key={selectedId}
                         onAddScreen={async () => {
                           if (
@@ -2598,10 +2673,76 @@ function GuidedContent({
                           await refresh();
                         }}
                         onClear={clearCorrection}
-                        onContinue={() => setStep(!config.input ? 0 : 3)}
+                        onContinue={() =>
+                          setStep(
+                            !config.input
+                              ? 0
+                              : stepAfterCameraMapping(
+                                  cameraMode,
+                                  dualCameraMode ||
+                                    hasCompleteSingleCameraTeaching(
+                                      config.installationTaught,
+                                      Boolean(
+                                        config.previewPositions
+                                          ?.cameraBoundaryLine,
+                                      ),
+                                    ),
+                                ),
+                          )
+                        }
                         refresh={refresh}
                       />
                     ))}
+                  {step === 2 && teaching && (
+                    <>
+                      <Space wrap>
+                        {singleCameraTeachingReady && (
+                          <Button onClick={() => setStep(3)}>
+                            {t('Next Step')}
+                          </Button>
+                        )}
+                        {powerControl}
+                      </Space>
+                      <InstallationTeaching
+                        key={`installation-${selectedId}-${teachingRevision}`}
+                        illustrationContainer={illustrationContainer}
+                        api={teaching}
+                        binding={teaching.binding}
+                        screenName={selected?.name}
+                        disabled={
+                          switching ||
+                          Boolean(config.armState?.state.moving) ||
+                          outlineBlocked
+                        }
+                        footer={footer}
+                        externalPreview
+                        boundaryPreviewAvailable={Boolean(
+                          config.previewPositions?.cameraBoundaryLine,
+                        )}
+                        onPointRecorded={() => {
+                          void refresh().catch((cause) => {
+                            if (requestedScreen.current === selectedId)
+                              setLoadError(
+                                cause instanceof Error
+                                  ? cause.message
+                                  : String(cause),
+                              );
+                          });
+                        }}
+                        onSaved={() => {
+                          setStep(3);
+                          void refresh().catch((cause) => {
+                            if (requestedScreen.current === selectedId)
+                              setLoadError(
+                                cause instanceof Error
+                                  ? cause.message
+                                  : String(cause),
+                              );
+                          });
+                        }}
+                      />
+                    </>
+                  )}
                   {step === 3 && (
                     <>
                       {!batchActive && !config.ready && (
@@ -2650,12 +2791,15 @@ function GuidedContent({
                           onConnectPhone={() => setPhonesOpen(true)}
                           onCheckCamera={checkCameraBeforeCalibration}
                           cameraCheckRequired={outlineBlocked}
-                          prepareFromTeaching
+                          prepareFromTeaching={dualCameraMode}
+                          calibrationMode={cameraMode}
                           autoReferenceAvailable={
+                            dualCameraMode &&
                             Boolean(
                               config.result &&
                                 calibrationAccepted(config.result),
-                            ) && Boolean(config.installationTaught)
+                            ) &&
+                            Boolean(config.installationTaught)
                           }
                           screenName={selected?.name}
                           readyToCapture={config.ready && !outlineBlocked}
@@ -2679,7 +2823,7 @@ function GuidedContent({
                           >
                             {t('Previous Step')}
                           </Button>
-                          {multipleScreens ? (
+                          {dualCameraMode && multipleScreens ? (
                             <>
                               <Button
                                 loading={singleQueued}
@@ -2729,7 +2873,9 @@ function GuidedContent({
                     <li>{t('The phone page is full screen and connected.')}</li>
                     <li>
                       {t(
-                        'All target screens and the stylus tip are clearly visible in both previews.',
+                        dualCameraMode
+                          ? 'All target screens and the stylus tip are clearly visible in both previews.'
+                          : 'The target screen and stylus tip are clearly visible in the camera preview.',
                       )}
                     </li>
                     <li>
@@ -2749,7 +2895,7 @@ function GuidedContent({
           </div>
           {camera && (
             <aside className="guided-camera" aria-label={camera.name}>
-              {step === 3 ? (
+              {step === 3 && dualCameraMode ? (
                 <>
                   <header className="guided-camera-head">
                     <div className="guided-camera-head-main">
@@ -2870,7 +3016,9 @@ function GuidedContent({
                     {
                       key: 'camera',
                       label: t(
-                        sideCamera ? 'Overhead Preview' : 'Live Preview',
+                        sideCamera || step === 3
+                          ? 'Overhead Preview'
+                          : 'Live Preview',
                       ),
                       forceRender: true,
                       children: (
@@ -2905,7 +3053,9 @@ function GuidedContent({
                       label: t('Setup illustration'),
                       forceRender: true,
                       children:
-                        step >= 2 ? (
+                        step === 2 ? (
+                          <div ref={setIllustrationContainer} />
+                        ) : step >= 2 ? (
                           <TeachingDiagram />
                         ) : (
                           <SetupIllustration

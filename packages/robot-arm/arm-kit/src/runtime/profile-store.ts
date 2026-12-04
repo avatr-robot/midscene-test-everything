@@ -918,6 +918,35 @@ export class ProfileStore {
       ];
     }, guard);
   }
+  clearInstallationTeaching(input: {
+    cameraId: string;
+    robotProfileId?: string;
+    toolProfileId?: string;
+  }) {
+    return this.transaction((draft) => {
+      const matches = (entry: {
+        cameraId: string;
+        robotProfileId: string;
+        toolProfileId: string;
+      }) =>
+        entry.cameraId === input.cameraId &&
+        (!input.robotProfileId ||
+          entry.robotProfileId === input.robotProfileId) &&
+        (!input.toolProfileId || entry.toolProfileId === input.toolProfileId);
+      const teachCount = draft.installationTeachings?.length ?? 0;
+      const draftCount = draft.installationTeachingDrafts?.length ?? 0;
+      draft.installationTeachings = (draft.installationTeachings ?? []).filter(
+        (entry) => !matches(entry),
+      );
+      draft.installationTeachingDrafts = (
+        draft.installationTeachingDrafts ?? []
+      ).filter((entry) => !matches(entry));
+      return {
+        teachings: teachCount - draft.installationTeachings.length,
+        drafts: draftCount - draft.installationTeachingDrafts.length,
+      };
+    });
+  }
   updateScreenTarget(
     id: string,
     input: {

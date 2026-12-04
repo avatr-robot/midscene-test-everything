@@ -5,7 +5,11 @@ import {
   CalibrationClient,
   CalibrationRequestError,
 } from '../../src/ui/calibration/client';
-import { WebCalibrationWorkspace } from '../../src/ui/calibration/components/robot-arm/WebCalibrationWorkspace';
+import {
+  WebCalibrationWorkspace,
+  calibrationCollectionAction,
+  calibrationStartAction,
+} from '../../src/ui/calibration/components/robot-arm/WebCalibrationWorkspace';
 import type { AssistedCalibrationController } from '../../src/ui/calibration/hooks/useAssistedCalibration';
 import type { CalibrationProfile } from '../../src/ui/calibration/robot-arm-api';
 
@@ -61,6 +65,143 @@ it('offers automatic collection before recording the safe position', () => {
   expect(html).not.toContain('15 点');
 });
 
+it('keeps single-camera calibration on the manual reference and completion steps', () => {
+  expect(calibrationCollectionAction('single')).toBe('start-fast');
+  expect(calibrationCollectionAction('dual')).toBe('start-unattended-slide');
+  expect(calibrationStartAction('single', false)).toBe('create');
+  expect(calibrationStartAction('dual', false)).toBe('bootstrap');
+  const value = controller();
+  value.session = {
+    id: 'single-camera',
+    stage: 'ready',
+    phoneConnected: true,
+    referencePosition: {
+      frame: 'base',
+      positionMm: { x: 0, y: 0, z: 50 },
+      orientation: { x: 0, y: 0, z: 0, w: 1 },
+    },
+    points: [],
+    verification: [],
+    samples: 0,
+  } as unknown as NonNullable<AssistedCalibrationController['session']>;
+  const html = renderToStaticMarkup(
+    createElement(WebCalibrationWorkspace, {
+      controller: value,
+      calibrationMode: 'single',
+      prepareFromTeaching: true,
+      footer: null,
+      onActivated: async () => {},
+    }),
+  );
+
+  expect(html).toContain('设置标定参考位');
+  expect(html).toContain('设置安全位置');
+  expect(html).toContain('保存并启用');
+  expect(html).toContain('示教边界 A 点');
+  expect(html).toContain('开始采样和边界验证');
+  expect(html).not.toContain('开始自动标定');
+
+  value.session.teachingId = 'manual-teaching';
+  const stale = renderToStaticMarkup(
+    createElement(WebCalibrationWorkspace, {
+      controller: value,
+      calibrationMode: 'single',
+      prepareFromTeaching: false,
+      footer: null,
+      onActivated: async () => {},
+    }),
+  );
+  expect(stale).toContain('示教边界 A 点');
+  expect(stale).not.toContain('开始标定');
+
+  value.session.cameraBoundaryPosition = value.session.referencePosition;
+  value.session.cameraBoundaryEndPosition = value.session.referencePosition;
+  const taught = renderToStaticMarkup(
+    createElement(WebCalibrationWorkspace, {
+      controller: value,
+      calibrationMode: 'single',
+      prepareFromTeaching: false,
+      footer: null,
+      onActivated: async () => {},
+    }),
+  );
+  expect(taught).toContain('开始标定');
+  expect(taught).not.toContain('开始自动标定');
+});
+
+it('restores both camera-side boundary points for single-camera teaching only', () => {
+  const value = controller();
+  value.session = {
+    id: 'single-camera-boundary',
+    stage: 'ready',
+    phoneConnected: true,
+    referencePosition: {
+      frame: 'base',
+      positionMm: { x: 0, y: 0, z: 50 },
+      orientation: { x: 0, y: 0, z: 0, w: 1 },
+    },
+    points: [],
+    verification: [],
+    samples: 0,
+  } as unknown as NonNullable<AssistedCalibrationController['session']>;
+  const render = (calibrationMode: 'single' | 'dual') =>
+    renderToStaticMarkup(
+      createElement(WebCalibrationWorkspace, {
+        controller: value,
+        calibrationMode,
+        footer: null,
+        onActivated: async () => {},
+      }),
+    );
+
+  const firstPoint = render('single');
+  expect(firstPoint).toContain('示教边界 A 点');
+  expect(firstPoint).not.toContain('开始标定');
+
+  value.session.cameraBoundaryPosition = value.session.referencePosition;
+  const secondPoint = render('single');
+  expect(secondPoint).toContain('示教边界 B 点');
+
+  value.session.stage = 'positioning-boundary';
+  value.session.cameraBoundaryPosition = undefined;
+  const recordingFirst = render('single');
+  expect(recordingFirst).toContain('记录边界 A 点');
+  expect(recordingFirst).toContain('在参考高度将笔尖移到预定边界的 A 点');
+
+  value.session.cameraBoundaryPosition = value.session.referencePosition;
+  const recordingSecond = render('single');
+  expect(recordingSecond).toContain('记录边界 B 点');
+  expect(recordingSecond).toContain('与 A 点相距至少 20 mm 的 B 点');
+
+  value.session.stage = 'ready';
+  value.session.cameraBoundaryEndPosition = value.session.referencePosition;
+  const readyToSave = render('single');
+  expect(readyToSave).toContain('保存安装示教');
+  expect(readyToSave).toContain('整条机械臂的路径不会碰到相机');
+  expect(readyToSave).not.toContain('开始标定');
+
+  const dual = render('dual');
+  expect(dual).not.toContain('示教边界 A 点');
+  expect(dual).not.toContain('保存安装示教');
+});
+
+it('does not start a single-camera calibration through automatic teaching', () => {
+  const value = controller();
+  (value.setup as { teaching?: unknown }).teaching = { id: 'saved' };
+  const html = renderToStaticMarkup(
+    createElement(WebCalibrationWorkspace, {
+      controller: value,
+      calibrationMode: 'single',
+      prepareFromTeaching: true,
+      footer: null,
+      onActivated: async () => {},
+    }),
+  );
+
+  expect(html).toContain('开始引导标定');
+  expect(html).not.toContain('开始自动标定');
+});
+
 it('only offers Finish for the current completed attempt even with an accepted profile on disk', () => {
   const result = {
     geometryStatus: 'valid',
@@ -90,7 +231,7 @@ it('only offers Finish for the current completed attempt even with an accepted p
         onActivated: async () => {},
       }),
     );
-  expect(render(false)).toContain('开始引导标定');
+  expect(render(false)).toContain('开始自动标定');
   expect(render(false)).not.toContain('完成标定');
   expect(render(true)).toContain('完成标定');
   value.session = {
@@ -259,7 +400,7 @@ it('explains the phone requirement without blocking reference-position recording
     }),
   );
   expect(html).toContain('设置标定参考位');
-  expect(html).toContain('开始引导标定');
+  expect(html).toContain('开始自动标定');
   expect(html).toContain('手机连接已断开');
   expect(html).toContain('连接手机');
 });

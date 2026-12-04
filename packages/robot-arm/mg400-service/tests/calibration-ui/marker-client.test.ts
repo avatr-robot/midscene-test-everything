@@ -71,3 +71,30 @@ it('serializes a screen-scoped perspective clear request', async () => {
     fetchMock.mockRestore();
   }
 });
+
+it('requests installation teaching reset with a single-camera perspective clear', async () => {
+  const fetchMock = rstest.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  );
+
+  try {
+    await new ScreenCalibClient('overhead').clearCameraPerspectives(
+      'overhead',
+      undefined,
+      true,
+    );
+    const clear = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith('/api/screen-pages'),
+    );
+    expect(JSON.parse(String(clear?.[1]?.body))).toEqual({
+      cameraId: 'overhead',
+      action: 'clear-perspectives',
+      resetInstallationTeaching: true,
+    });
+  } finally {
+    fetchMock.mockRestore();
+  }
+});

@@ -301,6 +301,8 @@ const calibrationZh: Record<string, string> = {
   'The phone page is full screen and connected.': '手机页面已全屏并连接。',
   'All target screens and the stylus tip are clearly visible in both previews.':
     '俯视和平视画面都能看清本轮所有目标屏和笔尖。',
+  'The target screen and stylus tip are clearly visible in the camera preview.':
+    '预览中可以清楚看到目标屏幕和触控笔尖。',
   'If the tip starts outside the screens, the entire arm has a clear approach to the nearest edge of each target screen.':
     '笔尖在屏外时，从当前位置到各目标屏最近边的入屏通道，整臂经过的范围均无障碍。',
   'The entire arm has a clear path between screens and back to the safe position.':

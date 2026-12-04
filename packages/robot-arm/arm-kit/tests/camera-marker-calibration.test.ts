@@ -232,6 +232,27 @@ test('recovers unread markers from a three-marker layout fit', async () => {
   );
 });
 
+test('recovers a blurry marker layout from one readable anchor marker', async () => {
+  const detector = new MarkerCalibrationDetector();
+  restrictToMarkers(detector, [layout.markers[0]]);
+  const detection = await detector.detectFrame(
+    await photograph(),
+    screenMarkerLayout(layout),
+    { recoverFromSingleMarker: true },
+  );
+  expect(detection.markerIds).toEqual(
+    layout.markers.map((marker) => marker.code),
+  );
+});
+
+test('keeps single-marker recovery disabled for the default dual-camera path', async () => {
+  const detector = new MarkerCalibrationDetector();
+  restrictToMarkers(detector, [layout.markers[0]]);
+  await expect(
+    detector.detectFrame(await photograph(), screenMarkerLayout(layout)),
+  ).rejects.toThrow('Only 1 calibration markers');
+});
+
 test('does not replace a missing layout marker with a different visible code', async () => {
   const detector = new MarkerCalibrationDetector();
   const visible = [layout.markers[0], layout.markers[1], layout.markers[3]];

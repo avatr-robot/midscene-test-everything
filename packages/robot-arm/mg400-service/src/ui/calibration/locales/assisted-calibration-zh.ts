@@ -284,6 +284,12 @@ export const assistedCalibrationZh: Record<string, string> = {
     '检测到多个同时触点，无法确定本次探测结果，采集已停止。',
   'Place the stylus 20–50 mm above the center of the screen. Release the robot and record the starting position. Recording does not move the robot.':
     '将笔尖放在屏幕中央上方约 2–5 cm。松开机械臂并记录起始位置，记录时不执行移动。',
+  'The sampling reference is recorded manually for single-camera calibration.':
+    '单相机标定需要人工记录采样参考位。',
+  'Calibration collects points from the manually recorded reference, runs boundary verification, then pauses for a Safe Position and final confirmation.':
+    '标定将从人工记录的参考位开始采点，完成边界验证后暂停，等待记录安全位置并进行最终确认。',
+  'I confirm the screen is horizontal and securely fixed, the tool has elastic compliance, and the workspace is clear for sampling and boundary verification.':
+    '我已确认屏幕水平固定、触控笔尖有弹性缓冲且工作区净空，可以开始采样和边界验证。',
   'Record a starting position 20–50 mm above the center of the screen. Automatic collection first probes nearby contacts, then nine targets.':
     '记录屏幕中央上方约 2–5 cm 的起始位置。自动采集先探测附近触点，再采集九个目标。',
   'Three direction points establish the axes. Six grid points fit the plane; three independent points check it. Keep hands clear.':

@@ -70,6 +70,7 @@ export type CameraLabel =
   | 'top'
   | 'bottom';
 export type CameraViewpoint = 'front' | 'top';
+export type CalibrationCameraMode = 'single' | 'dual';
 export const CAMERA_VIEWPOINT_OPTIONS: {
   value: CameraViewpoint;
   label: string;
@@ -115,19 +116,26 @@ export function cameraViewpointCandidates<
   );
 }
 
-/** A lone color camera is the overhead camera unless explicitly assigned. */
+export function calibrationCameraMode(
+  cameras: readonly CameraEntry[],
+): CalibrationCameraMode {
+  const colorCameras = cameras.filter(
+    (candidate) => candidate.kind !== 'depth' && isCameraRailVisible(candidate),
+  );
+  return colorCameras.length > 1 ? 'dual' : 'single';
+}
+
+/** A lone visible color camera is always treated as the overhead camera. */
 export function cameraViewpointOrDefault(
   camera: CameraEntry | undefined,
   cameras: readonly CameraEntry[],
 ) {
-  const explicit = cameraViewpointOf(camera?.label);
-  if (explicit) return explicit;
   const colorCameras = cameras.filter(
     (candidate) => candidate.kind !== 'depth' && isCameraRailVisible(candidate),
   );
-  return colorCameras.length === 1 && colorCameras[0]?.id === camera?.id
-    ? 'top'
-    : undefined;
+  if (colorCameras.length === 1 && colorCameras[0]?.id === camera?.id)
+    return 'top';
+  return cameraViewpointOf(camera?.label);
 }
 
 /**

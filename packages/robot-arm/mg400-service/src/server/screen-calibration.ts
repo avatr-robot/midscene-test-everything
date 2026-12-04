@@ -320,6 +320,14 @@ export class ScreenCalibration {
   private get store() {
     return controllerRuntime(this.devices.arm).profileStore;
   }
+  private isSingleCamera(cameraId: string) {
+    const activeCameraIds =
+      typeof this.devices.cameras.activeCameraIds === 'function'
+        ? this.devices.cameras.activeCameraIds()
+        : [...this.devices.entries.values()].map((entry) => entry.cameraId);
+    const ids = new Set(activeCameraIds);
+    return ids.size === 1 && ids.has(cameraId);
+  }
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     const task = this.serial.then(work);
     this.serial = task.catch(() => undefined);
@@ -954,6 +962,7 @@ export class ScreenCalibration {
     name?: string;
     targetIds?: string[];
     allowMismatch?: boolean;
+    resetInstallationTeaching?: boolean;
   }) {
     if (input.action === 'create')
       return this.serialize(() =>
@@ -1159,12 +1168,27 @@ export class ScreenCalibration {
         screenMarkerLayout(layout),
       );
       const expectedIds = new Set(groups.flatMap((ids) => [...ids]));
+      const singleCamera = this.isSingleCamera(session.cameraId);
       const decoded = [];
+      const decodedByFrame = new Map<
+        Buffer,
+        Promise<
+          | Awaited<ReturnType<MarkerCalibrationDetector['decodeFrame']>>
+          | undefined
+        >
+      >();
       if (groups.length)
         for (const frame of frames) {
-          const result = await detector
-            .decodeFrame(frame, expectedIds, groups, layouts)
-            .catch(() => undefined);
+          let pending = decodedByFrame.get(frame);
+          if (!pending) {
+            pending = detector
+              .decodeFrame(frame, expectedIds, groups, layouts, {
+                recoverFromSingleMarker: singleCamera,
+              })
+              .catch(() => undefined);
+            decodedByFrame.set(frame, pending);
+          }
+          const result = await pending;
           decoded.push(result);
         }
       for (const id of selected) {
@@ -1444,6 +1468,7 @@ export class ScreenCalibration {
     onlyIfEmpty?: boolean;
     screenIds?: string[];
     targets?: { id: string; token: string }[];
+    resetInstallationTeaching?: boolean;
   }) {
     if (input.action === 'list') return this.listPages(input.cameraId);
     if (input.action === 'clear-perspectives')
@@ -1627,14 +1652,33 @@ export class ScreenCalibration {
           'None of the selected screens belong to this camera',
         );
       if (!requested) await this.devices.cameras.clearPerspective(cameraId);
+      let teachingSelection:
+        | {
+            robotProfileId: string;
+            toolProfileId: string;
+          }
+        | undefined;
       for (const target of targets) {
         const entry = this.devices.entries.get(target.id);
         const host = entry?.host ?? (await entry?.hostOpening);
+        const selection =
+          host?.service.setup().selection ??
+          this.store.calibrationSetup(target.id);
+        if (selection)
+          teachingSelection ??= {
+            robotProfileId: selection.robotProfileId,
+            toolProfileId: selection.toolProfileId,
+          };
         if (host) await host.service.clearMapping();
         else await this.store.saveCalibrationMapping(target.id);
         await entry?.camera.clearPerspective();
         await this.devices.cameras.clearPerspective(cameraId, target.id);
       }
+      if (!requested && input.resetInstallationTeaching)
+        await this.store.clearInstallationTeaching({
+          cameraId,
+          ...teachingSelection,
+        });
       return {};
     }
     if (input.action === 'rename-screen') {
