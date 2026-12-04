@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { solveLinearSystem } from '@midscene/robotics-shared/camera/vision-geometry';
 import {
+  type CalibrationMarkerDiagnostics,
   calibrationMarkerBlackCorners,
   detectCalibrationMarkers,
   screenMarkerLayout,
@@ -56,11 +57,28 @@ interface ScreenMarkerFrames {
 type MarkerDetection = Awaited<ReturnType<typeof detectCalibrationMarkers>>;
 type MarkerPair = [MarkerDetection, MarkerDetection];
 
+interface MarkerDecodeResult {
+  pair: [MarkerDetection | undefined, MarkerDetection | undefined];
+  evidence?: [CalibrationMarkerDiagnostics, CalibrationMarkerDiagnostics];
+}
+
+export interface ScreenMarkerReadDiagnostics {
+  overhead?: CalibrationMarkerDiagnostics;
+  side?: CalibrationMarkerDiagnostics;
+  failure?:
+    | 'overhead-frame-size'
+    | 'marker-decode'
+    | 'marker-decode-timeout'
+    | 'marker-reprojection-error'
+    | 'overhead-mapping-drift';
+}
+
 async function decodeProbeMarkers(
   frames: ScreenMarkerFrames,
   layout: CalibrationPageLayout,
   signal: AbortSignal,
-): Promise<MarkerPair | undefined> {
+  collectDiagnostics: boolean,
+): Promise<MarkerDecodeResult | undefined> {
   signal.throwIfAborted();
   const url = import.meta.url.endsWith('.ts')
     ? new URL(
@@ -72,18 +90,22 @@ async function decodeProbeMarkers(
     Uint8Array.from(frame.jpeg),
   );
   const worker = new Worker(url, {
-    workerData: { images, markers: layout.markers },
+    workerData: { images, markers: layout.markers, collectDiagnostics },
     transferList: images.map((image) => image.buffer),
   });
   let abort: (() => void) | undefined;
   try {
-    return await new Promise<MarkerPair | undefined>((resolve, reject) => {
-      abort = () => resolve(undefined);
-      signal.addEventListener('abort', abort, { once: true });
-      worker.once('message', resolve);
-      worker.once('error', reject);
-      worker.once('exit', () => resolve(undefined));
-    });
+    return await new Promise<MarkerDecodeResult | undefined>(
+      (resolve, reject) => {
+        abort = () => resolve(undefined);
+        signal.addEventListener('abort', abort, { once: true });
+        worker.once('message', (result: MarkerPair | MarkerDecodeResult) =>
+          resolve(Array.isArray(result) ? { pair: result } : result),
+        );
+        worker.once('error', reject);
+        worker.once('exit', () => resolve(undefined));
+      },
+    );
   } finally {
     if (abort) signal.removeEventListener('abort', abort);
     void worker.terminate().catch(() => undefined);
@@ -93,20 +115,23 @@ async function decodeProbeMarkers(
 /** Share completed raw corners. A foreground stereo check never waits on optional background work. */
 export function createScreenMarkerReader(frames: ScreenMarkerFrames) {
   const decoded = new Map<string, MarkerPair>();
-  const foreground = new Map<string, Promise<MarkerPair | undefined>>();
-  const background = new Map<string, Promise<MarkerPair | undefined>>();
+  const foreground = new Map<string, Promise<MarkerDecodeResult | undefined>>();
+  const background = new Map<string, Promise<MarkerDecodeResult | undefined>>();
   return async (
     layout: CalibrationPageLayout,
     correction?: CameraCorrection,
     shadowSignal?: AbortSignal,
+    diagnostics?: ScreenMarkerReadDiagnostics,
   ) => {
     const { overheadSize } = frames;
     if (
       correction &&
       (correction.sourceWidth !== overheadSize.width ||
         correction.sourceHeight !== overheadSize.height)
-    )
+    ) {
+      if (diagnostics) diagnostics.failure = 'overhead-frame-size';
       return;
+    }
     const key = JSON.stringify(layout.markers);
     let readings = decoded.get(key);
     if (!readings) {
@@ -114,28 +139,60 @@ export function createScreenMarkerReader(frames: ScreenMarkerFrames) {
       let pending = cache.get(key);
       if (!pending) {
         pending = shadowSignal
-          ? decodeProbeMarkers(frames, layout, shadowSignal)
+          ? decodeProbeMarkers(
+              frames,
+              layout,
+              shadowSignal,
+              Boolean(diagnostics),
+            )
           : Promise.all([
               detectCalibrationMarkers(frames.overhead.jpeg, layout.markers),
               detectCalibrationMarkers(frames.side.jpeg, layout.markers),
-            ]);
+            ]).then((pair) => ({ pair }));
         cache.set(key, pending);
       }
-      readings = await pending.catch((error: unknown) => {
+      const result = await pending.catch((error: unknown) => {
         if (!correction) throw error;
         return undefined;
       });
-      if (readings) decoded.set(key, readings);
+      if (diagnostics && result?.evidence)
+        [diagnostics.overhead, diagnostics.side] = result.evidence;
+      const [overhead, side] = result?.pair ?? [];
+      if (!overhead || !side) {
+        if (diagnostics)
+          diagnostics.failure = shadowSignal?.aborted
+            ? 'marker-decode-timeout'
+            : 'marker-decode';
+        return;
+      }
+      readings = [overhead, side];
+      decoded.set(key, readings);
     }
-    if (
-      !readings ||
-      readings.some(
-        ({ markerErrorPx }) =>
-          !Number.isFinite(markerErrorPx) || markerErrorPx > 8,
-      )
-    )
-      return;
     const [overhead, side] = readings;
+    if (diagnostics) {
+      const evidence = (reading: MarkerDetection) => ({
+        expectedMarkerCount: layout.markers.length,
+        markerCount: reading.markerCorners.length,
+        fitMarkerCount: reading.accuracy.fit.count,
+        checkMarkerCount: reading.accuracy.validation.count,
+        markerErrorPx: reading.markerErrorPx,
+        detectedCorners: reading.markerCorners,
+      });
+      diagnostics.overhead ??= evidence(overhead);
+      diagnostics.side ??= evidence(side);
+    }
+    const markerError = ({ markerErrorPx }: MarkerDetection) =>
+      !Number.isFinite(markerErrorPx) || markerErrorPx > 8;
+    if (markerError(overhead) || markerError(side)) {
+      if (diagnostics) {
+        diagnostics.failure = 'marker-reprojection-error';
+        if (diagnostics.overhead && markerError(overhead))
+          diagnostics.overhead.failure = 'marker-reprojection-error';
+        if (diagnostics.side && markerError(side))
+          diagnostics.side.failure = 'marker-reprojection-error';
+      }
+      return;
+    }
     const { width, height } = layout;
     const displayCorners = correction
       ? quadToArray(screenMarkerLayout(layout).points)
@@ -148,8 +205,14 @@ export function createScreenMarkerReader(frames: ScreenMarkerFrames) {
     if (
       correction &&
       !matchesCurrentScreen(overhead.webToImage, displayCorners, correction)
-    )
+    ) {
+      if (diagnostics) {
+        diagnostics.failure = 'overhead-mapping-drift';
+        if (diagnostics.overhead)
+          diagnostics.overhead.failure = 'overhead-mapping-drift';
+      }
       return;
+    }
     return { overhead, side, displayCorners };
   };
 }

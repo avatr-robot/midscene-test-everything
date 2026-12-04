@@ -53,8 +53,106 @@ function projectOntoLine(line: FittedLine, point: ImagePoint): ImagePoint {
   return { x: origin.x + t * direction.x, y: origin.y + t * direction.y };
 }
 
-/** Fit the dark shaft from local full-resolution edge pairs near a model hint. */
-export async function refineStylusAxis(jpeg: Buffer, hint: StylusAxis) {
+function measureStylusEndpoint(
+  sample: (x: number, y: number) => number,
+  projectedHint: ImagePoint,
+  shaft: ImagePoint,
+  shaftWidth: number,
+  radius: number,
+) {
+  const dx = shaft.x - projectedHint.x;
+  const dy = shaft.y - projectedHint.y;
+  const length = Math.hypot(dx, dy);
+  const search = Math.floor(Math.min(0.45 * radius, 0.25 * length));
+  if (search < 8) return;
+
+  const ux = dx / length;
+  const uy = dy / length;
+  // Inner lanes must darken together while the adjacent background remains stable.
+  const lanes = [-0.72, -0.15, 0, 0.15, 0.72].map(
+    (offset) => offset * shaftWidth,
+  );
+  const padding = 10;
+  const profile = Array.from({ length: 2 * (search + padding) + 1 }, (_, i) => {
+    const along = i - search - padding;
+    return lanes.map((offset) =>
+      sample(
+        projectedHint.x + ux * along - uy * offset,
+        projectedHint.y + uy * along + ux * offset,
+      ),
+    );
+  });
+  if (profile.some((row) => row.some((value) => !Number.isFinite(value))))
+    return;
+
+  const candidates: { along: number; score: number }[] = [];
+  const band = (from: number) =>
+    lanes.map(
+      (_, lane) =>
+        (profile[from][lane] +
+          profile[from + 1][lane] +
+          profile[from + 2][lane] +
+          profile[from + 3][lane]) /
+        4,
+    );
+  for (let along = -search; along <= search; along++) {
+    const i = along + search + padding;
+    const before = band(i - 6);
+    const after = band(i + 2);
+    const alongBody = band(i + 6);
+    const backgroundBefore = Math.min(before[0], before[4]);
+    const brightestBackgroundBefore = Math.max(before[0], before[4]);
+    const backgroundAfter = Math.min(after[0], after[4]);
+    const backgroundShift = Math.max(
+      Math.abs(before[0] - after[0]),
+      Math.abs(before[4] - after[4]),
+    );
+    const darkening = Math.min(
+      ...before.slice(1, 4).map((value, lane) => value - after[lane + 1]),
+    );
+    const foregroundContrast = backgroundAfter - Math.max(...after.slice(1, 4));
+    const bodyContrast =
+      Math.min(alongBody[0], alongBody[4]) - Math.max(...alongBody.slice(1, 4));
+    if (
+      before
+        .slice(1, 4)
+        .some(
+          (value) =>
+            value < backgroundBefore - 12 ||
+            value > brightestBackgroundBefore + 12,
+        ) ||
+      darkening < 18 ||
+      foregroundContrast < 18 ||
+      bodyContrast < 12 ||
+      backgroundShift > Math.min(14, darkening * 0.55)
+    )
+      continue;
+    candidates.push({ along, score: darkening + foregroundContrast });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const end = candidates[0];
+  if (
+    !end ||
+    Math.abs(end.along) >= search - 1 ||
+    candidates.some(
+      (candidate) =>
+        Math.abs(candidate.along - end.along) >= 5 &&
+        candidate.score >= end.score * 0.8,
+    )
+  )
+    return;
+  return {
+    x: projectedHint.x + ux * end.along,
+    y: projectedHint.y + uy * end.along,
+  };
+}
+
+async function fitStylusAxis(
+  jpeg: Buffer,
+  hint: StylusAxis,
+  requireEndpoint: boolean,
+  segmentDistance?: number,
+) {
   try {
     const { width, height } = jpegSize(jpeg);
     const toPixels = ({ x, y }: ImagePoint): ImagePoint => ({
@@ -72,15 +170,19 @@ export async function refineStylusAxis(jpeg: Buffer, hint: StylusAxis) {
     const radius = Math.round(
       Math.min(90, Math.max(24, Math.min(width, height) * 0.065)),
     );
-    const left = Math.max(0, Math.floor(Math.min(tip.x, shaft.x) - radius - 2));
-    const top = Math.max(0, Math.floor(Math.min(tip.y, shaft.y) - radius - 2));
+    const padding = requireEndpoint ? Math.ceil(radius * 1.55) : radius;
+    const left = Math.max(
+      0,
+      Math.floor(Math.min(tip.x, shaft.x) - padding - 2),
+    );
+    const top = Math.max(0, Math.floor(Math.min(tip.y, shaft.y) - padding - 2));
     const right = Math.min(
       width,
-      Math.ceil(Math.max(tip.x, shaft.x) + radius + 2),
+      Math.ceil(Math.max(tip.x, shaft.x) + padding + 2),
     );
     const bottom = Math.min(
       height,
-      Math.ceil(Math.max(tip.y, shaft.y) + radius + 2),
+      Math.ceil(Math.max(tip.y, shaft.y) + padding + 2),
     );
     const cropWidth = right - left;
     const cropHeight = bottom - top;
@@ -167,16 +269,101 @@ export async function refineStylusAxis(jpeg: Buffer, hint: StylusAxis) {
       x: (1000 * x) / width,
       y: (1000 * y) / height,
     });
+    const fittedShaft = projectOntoLine(fit, shaft);
+    let endpoint = fittedTip;
+    const sampleGlobal = (x: number, y: number) =>
+      x < left || y < top || x >= right - 1 || y >= bottom - 1
+        ? Number.NaN
+        : sample(x - left, y - top);
+    if (requireEndpoint) {
+      const observed = measureStylusEndpoint(
+        sampleGlobal,
+        fittedTip,
+        fittedShaft,
+        medianWidth,
+        radius,
+      );
+      if (!observed) return;
+      endpoint = observed;
+    }
+    const shaftSegment =
+      segmentDistance === undefined
+        ? undefined
+        : measuredShaftSegment(
+            endpoint,
+            fittedShaft,
+            medianWidth,
+            segmentDistance,
+            sampleGlobal,
+            { width, height },
+          );
     return {
-      tip: toNormalized(fittedTip),
-      shaft: toNormalized(projectOntoLine(fit, shaft)),
+      tip: toNormalized(endpoint),
+      shaft: toNormalized(fittedShaft),
       noise:
         pixelNoise *
         Math.hypot((1000 * direction.y) / width, (1000 * direction.x) / height),
       residualPx,
       samples: inliers.length,
+      ...(shaftSegment && { shaftSegment: toNormalized(shaftSegment) }),
     };
   } catch {
     return undefined;
   }
+}
+
+function measuredShaftSegment(
+  tip: ImagePoint,
+  shaft: ImagePoint,
+  shaftWidth: number,
+  distance: number,
+  sample: (x: number, y: number) => number,
+  { width, height }: { width: number; height: number },
+) {
+  const dx = shaft.x - tip.x;
+  const dy = shaft.y - tip.y;
+  const length = Math.hypot(dx, dy);
+  const normalizedLength = 1000 * Math.hypot(dx / width, dy / height);
+  if (!(distance > 0 && normalizedLength >= distance - 1)) return;
+  const fixed = {
+    x: tip.x + (dx * distance) / normalizedLength,
+    y: tip.y + (dy * distance) / normalizedLength,
+  };
+  const radius = Math.ceil(shaftWidth * 0.75 + 5);
+  const supportsSegment = [-4, 0, 4].every((along) => {
+    const profile = Array.from({ length: 2 * radius + 1 }, (_, i) => {
+      const across = i - radius;
+      return sample(
+        fixed.x + (along * dx - across * dy) / length,
+        fixed.y + (along * dy + across * dx) / length,
+      );
+    });
+    if (!profile.every(Number.isFinite)) return false;
+    const section = shaftSection(profile, radius);
+    return (
+      section !== undefined &&
+      Math.abs(section.offset) <= 2.5 &&
+      Math.abs(section.width - shaftWidth) <= Math.max(4, shaftWidth * 0.25)
+    );
+  });
+  if (supportsSegment) return fixed;
+}
+
+/** Fit the dark shaft from local full-resolution edge pairs near a model hint. */
+export function refineStylusAxis(jpeg: Buffer, hint: StylusAxis) {
+  return fitStylusAxis(jpeg, hint, false);
+}
+
+/** Track the shaft and require a fresh observation of its physical endpoint. */
+export function trackStylusAxis(jpeg: Buffer, hint: StylusAxis) {
+  return fitStylusAxis(jpeg, hint, true);
+}
+
+/** Check the physical endpoint and a fixed segment at a normalized distance from it. */
+export function trackStylusSegment(
+  jpeg: Buffer,
+  hint: StylusAxis,
+  distance: number,
+) {
+  return fitStylusAxis(jpeg, hint, true, distance);
 }

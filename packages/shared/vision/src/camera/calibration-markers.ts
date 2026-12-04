@@ -115,12 +115,41 @@ export async function readCalibrationMarkerCorners(
   return observed;
 }
 
-export async function detectCalibrationMarkers(jpeg: Buffer, markers: Markers) {
-  const observed = await readCalibrationMarkerCorners(
-    jpeg,
-    markers.map(({ code }) => code),
-  );
-  return fitCalibrationMarkerMapping(observed, markers);
+export interface CalibrationMarkerDiagnostics {
+  expectedMarkerCount?: number;
+  markerCount?: number;
+  fitMarkerCount?: number;
+  checkMarkerCount?: number;
+  markerErrorPx?: number;
+  /** Expected IDs observed in the unwarped frame, including ambiguous copies. */
+  detectedCorners?: { id: number; corners: ImagePoint[] }[];
+  failure?: string;
+}
+
+export async function detectCalibrationMarkers(
+  jpeg: Buffer,
+  markers: Markers,
+  diagnostics?: CalibrationMarkerDiagnostics,
+) {
+  if (diagnostics) diagnostics.expectedMarkerCount = markers.length;
+  const expected = markers.map(({ code }) => code);
+  const observed = await readCalibrationMarkerCorners(jpeg, expected);
+  if (diagnostics) {
+    diagnostics.detectedCorners = observed.filter(({ id }) =>
+      expected.includes(id),
+    );
+    const unique = markers.filter(
+      ({ code }) => observed.filter(({ id }) => id === code).length === 1,
+    );
+    diagnostics.markerCount = unique.length;
+    diagnostics.fitMarkerCount = unique.filter(
+      ({ purpose }) => purpose === 'fit',
+    ).length;
+    diagnostics.checkMarkerCount = unique.length - diagnostics.fitMarkerCount;
+  }
+  const result = fitCalibrationMarkerMapping(observed, markers);
+  if (diagnostics) diagnostics.markerErrorPx = result.markerErrorPx;
+  return result;
 }
 
 function fitCalibrationMarkerMapping(
