@@ -29,6 +29,12 @@ type CaptureIssue =
   | 'frames-incompatible'
   | 'pose-unconfirmed';
 type ReadIssue = 'tip-unconfirmed' | 'vision-error' | 'model-timeout';
+type ArchiveStatus =
+  | 'pending'
+  | 'retry-pending'
+  | 'retrying'
+  | 'complete'
+  | 'cancelled';
 
 interface MotionObservation {
   phase: BoundaryMotionPhase;
@@ -46,6 +52,7 @@ interface ReadResult {
   estimatedSide?: SidePoint;
   witness?: StereoCameraSample;
   issue?: ReadIssue;
+  initialIssue?: ReadIssue;
 }
 
 export interface BoundarySideSelection {
@@ -65,6 +72,7 @@ export interface BoundaryMotionDiagnostics {
   selected: Partial<Record<BoundaryMotionPhase, number>>;
   selectedCoverage?: ReturnType<typeof coverage>;
   requested: number;
+  retryRequested?: number;
   accepted: Partial<Record<BoundaryMotionPhase, number>>;
   acceptedCoverage?: ReturnType<typeof coverage>;
   sideImageCoverage?: {
@@ -77,10 +85,16 @@ export interface BoundaryMotionDiagnostics {
   rejected: Partial<Record<ReadIssue, number>>;
   skipped?: 'no-model-read' | 'no-compatible-pairs' | 'no-independent-pairs';
   timedOut?: true;
+  retryTimedOut?: true;
+}
+
+interface BoundaryMotionRead {
+  witnesses: StereoCameraSample[];
+  diagnostics: BoundaryMotionDiagnostics;
 }
 
 const CAPTURE_LIMIT: Record<BoundaryMotionPhase, number> = {
-  lift: 6,
+  lift: 10,
   transfer: 2,
   parking: 1,
 };
@@ -88,6 +102,8 @@ const MAX_MODEL_READS = 4;
 const FRAME_WAIT_MS = 450;
 const MAX_FRAME_SKEW_MS = 300;
 const MODEL_WAIT_MS = 10_000;
+const RETRY_MODEL_WAIT_MS = 15_000;
+const RETRY_CONCURRENCY = 2;
 const HEIGHT_BAND_MM = 8;
 const INDEPENDENT_SEPARATION_MM = 8;
 const SIDE_SELECTION_BIN = 20;
@@ -167,7 +183,7 @@ function sideImageCoverage(points: readonly SidePoint[], targetX?: number) {
   };
 }
 
-/** At most nine retained pairs compete for the four optional reads. */
+/** Pick four retained pairs for the optional reads. */
 function selectModelReads(
   available: readonly Candidate[],
   anchors: readonly Tip[],
@@ -208,6 +224,8 @@ function selectModelReads(
     if (group.length === MAX_MODEL_READS) {
       const candidateCoverage = score(group);
       const improvement =
+        Number(candidateCoverage.targetGain > 0) -
+          Number(bestCoverage.targetGain > 0) ||
         candidateCoverage.spatial.heightBands -
           bestCoverage.spatial.heightBands ||
         candidateCoverage.targetGain - bestCoverage.targetGain ||
@@ -233,73 +251,176 @@ function selectModelReads(
   return best;
 }
 
-async function archiveObservations(
+async function archiveCandidates(
   archive: EvidenceArchive,
   context: string,
   frameKey: string,
   diagnostics: BoundaryMotionDiagnostics,
-  results: readonly ReadResult[],
+  candidates: readonly Candidate[],
 ) {
   const { auditFile, batchId } = archive;
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(batchId)) return;
-  try {
-    const directory = join(dirname(auditFile), 'boundary-motion', batchId);
-    await mkdir(directory, { recursive: true });
-    const observations = await Promise.all(
-      results.map(
-        async ({ observation, estimatedSide, witness, issue }, index) => {
-          const {
-            frames: [overhead, side],
-            phase,
-            attempt,
-            pose,
-            offsetMm,
-            tip,
-          } = observation;
-          const files = witness
-            ? {
-                overhead: `${index + 1}-overhead.jpg`,
-                side: `${index + 1}-side.jpg`,
-              }
-            : undefined;
-          if (files)
-            await Promise.all([
-              writeFile(join(directory, files.overhead), overhead.jpeg),
-              writeFile(join(directory, files.side), side.jpeg),
-            ]);
-          const describe = ({ id, capturedAt, capture }: CameraFrame) => ({
-            id,
-            capturedAt,
-            capture,
-          });
-          return {
-            phase,
-            attempt,
-            pose,
-            offsetMm,
-            tip,
-            estimatedSide,
-            files,
-            witness,
-            issue,
-            overhead: describe(overhead),
-            side: describe(side),
-          };
-        },
-      ),
-    );
-    await atomicJson(join(directory, 'observations.json'), {
-      batchId,
-      context,
-      frameKey,
-      diagnostics,
-      observations,
-    });
-  } catch (error) {
+  const directory = join(dirname(auditFile), 'boundary-motion', batchId);
+  const manifest = join(directory, 'observations.json');
+  const describe = ({ id, capturedAt, capture }: CameraFrame) => ({
+    id,
+    capturedAt,
+    capture,
+  });
+  const archiveError = (error: unknown) =>
     writeTrace(
       `[boundary-motion] batch=${batchId} could not save evidence: ${String(error)}`,
     );
+  try {
+    await mkdir(directory, { recursive: true });
+    const observations = await Promise.all(
+      candidates.map(async ({ observation, estimatedSide }, index) => {
+        const {
+          frames: [overhead, side],
+          phase,
+          attempt,
+          pose,
+          offsetMm,
+          tip,
+        } = observation;
+        const files = {
+          overhead: `${index + 1}-overhead.jpg`,
+          side: `${index + 1}-side.jpg`,
+        };
+        await Promise.all([
+          writeFile(join(directory, files.overhead), overhead.jpeg),
+          writeFile(join(directory, files.side), side.jpeg),
+        ]);
+        return {
+          phase,
+          attempt,
+          pose,
+          offsetMm,
+          tip,
+          estimatedSide,
+          files,
+          overhead: describe(overhead),
+          side: describe(side),
+        };
+      }),
+    );
+    const save = (
+      status: ArchiveStatus,
+      evidence: BoundaryMotionDiagnostics,
+      results: readonly ReadResult[] = [],
+    ) =>
+      atomicJson(manifest, {
+        batchId,
+        context,
+        frameKey,
+        status,
+        diagnostics: evidence,
+        observations: observations.map((observation, i) => {
+          const { witness, issue, initialIssue } = results[i] ?? {};
+          return {
+            ...observation,
+            status: witness ? 'accepted' : issue ? 'rejected' : 'pending',
+            witness,
+            issue,
+            initialIssue,
+          };
+        }),
+      });
+    await save(candidates.length ? 'pending' : 'complete', diagnostics);
+    return (
+      status: ArchiveStatus,
+      evidence: BoundaryMotionDiagnostics,
+      results: readonly ReadResult[],
+    ) => save(status, evidence, results).catch(archiveError);
+  } catch (error) {
+    archiveError(error);
   }
+}
+
+async function readCandidates(
+  candidates: readonly Candidate[],
+  model: ViewpointModelConfig,
+  signal: AbortSignal,
+  timeoutMs: number,
+  onRequest: () => void,
+) {
+  signal.throwIfAborted();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const watch = AbortSignal.any([signal, timeout]);
+  let onAbort: (() => void) | undefined;
+  const cancelled = new Promise<undefined>((resolve) => {
+    onAbort = () => resolve(undefined);
+    if (watch.aborted) onAbort();
+    else watch.addEventListener('abort', onAbort, { once: true });
+  });
+  const readTips = markerProbeTipReader(model, onRequest);
+  try {
+    const results = await Promise.all(
+      candidates.map(async (candidate): Promise<ReadResult> => {
+        try {
+          // Bound frame preparation as well as provider time.
+          const result = await Promise.race([
+            readTips(candidate.observation.frames, watch),
+            cancelled,
+          ]);
+          if (!result || watch.aborted)
+            return { ...candidate, issue: 'model-timeout' };
+          if (!result.overheadTip || !result.sideTip)
+            return { ...candidate, issue: 'tip-unconfirmed' };
+          return {
+            ...candidate,
+            witness: {
+              tip: candidate.observation.tip,
+              overhead: result.overheadTip,
+              side: result.sideTip,
+            },
+          };
+        } catch {
+          return {
+            ...candidate,
+            issue: timeout.aborted ? 'model-timeout' : 'vision-error',
+          };
+        }
+      }),
+    );
+    signal.throwIfAborted();
+    return { results, timedOut: timeout.aborted };
+  } finally {
+    if (onAbort) watch.removeEventListener('abort', onAbort);
+  }
+}
+
+function collectReadResults(
+  diagnostics: BoundaryMotionDiagnostics,
+  results: readonly ReadResult[],
+  known: readonly Tip[],
+  knownSide: readonly SidePoint[],
+  targetX?: number,
+): BoundaryMotionRead {
+  diagnostics.accepted = {};
+  diagnostics.rejected = {};
+  const witnesses: StereoCameraSample[] = [];
+  for (const { observation, witness, issue } of results) {
+    if (issue)
+      diagnostics.rejected[issue] = (diagnostics.rejected[issue] ?? 0) + 1;
+    if (!witness) continue;
+    const { phase } = observation;
+    diagnostics.accepted[phase] = (diagnostics.accepted[phase] ?? 0) + 1;
+    witnesses.push(witness);
+  }
+  const accepted = [...known, ...witnesses.map(({ tip }) => tip)];
+  if (accepted.length) diagnostics.acceptedCoverage = coverage(accepted);
+  if (diagnostics.sideImageCoverage)
+    diagnostics.sideImageCoverage = {
+      ...diagnostics.sideImageCoverage,
+      observedAccepted: sideImageCoverage(
+        [...knownSide, ...witnesses.map(({ side }) => side)].filter(
+          visibleSidePoint,
+        ),
+        targetX,
+      ),
+    };
+  return { witnesses, diagnostics };
 }
 
 export class BoundaryMotionObservations {
@@ -447,10 +568,11 @@ export class BoundaryMotionObservations {
     model?: ViewpointModelConfig;
     archive?: EvidenceArchive;
     signal: AbortSignal;
-  }): Promise<{
-    witnesses: StereoCameraSample[];
-    diagnostics: BoundaryMotionDiagnostics;
-  }> {
+  }): Promise<
+    {
+      retry?: (signal: AbortSignal) => Promise<BoundaryMotionRead>;
+    } & BoundaryMotionRead
+  > {
     const {
       context,
       frameKey,
@@ -511,7 +633,7 @@ export class BoundaryMotionObservations {
           ? 'no-model-read'
           : 'no-independent-pairs';
       if (archive)
-        void archiveObservations(archive, context, frameKey, diagnostics, []);
+        void archiveCandidates(archive, context, frameKey, diagnostics, []);
       return { witnesses: [], diagnostics };
     }
 
@@ -545,72 +667,93 @@ export class BoundaryMotionObservations {
       ...known,
       ...selected.map(({ observation }) => observation.tip),
     ]);
-    const timeout = AbortSignal.timeout(MODEL_WAIT_MS);
-    const watch = AbortSignal.any([signal, timeout]);
-    const cancelled = new Promise<undefined>((resolve) => {
-      if (watch.aborted) resolve(undefined);
-      else
-        watch.addEventListener('abort', () => resolve(undefined), {
-          once: true,
-        });
-    });
-    const readTips = markerProbeTipReader(model, () => diagnostics.requested++);
-    const results = await Promise.all(
-      selected.map(async (candidate): Promise<ReadResult> => {
-        const { observation } = candidate;
-        try {
-          // Bound frame preparation as well as provider time.
-          const result = await Promise.race([
-            readTips(observation.frames, watch),
-            cancelled,
-          ]);
-          if (!result || watch.aborted)
-            return { ...candidate, issue: 'model-timeout' };
-          if (!result.overheadTip || !result.sideTip)
-            return { ...candidate, issue: 'tip-unconfirmed' };
-          return {
-            ...candidate,
-            witness: {
-              tip: observation.tip,
-              overhead: result.overheadTip,
-              side: result.sideTip,
-            },
-          };
-        } catch {
-          return {
-            ...candidate,
-            issue: timeout.aborted ? 'model-timeout' : 'vision-error',
-          };
-        }
-      }),
-    );
-    if (timeout.aborted) diagnostics.timedOut = true;
     signal.throwIfAborted();
-    const witnesses: StereoCameraSample[] = [];
-    for (const { observation, witness, issue } of results) {
-      if (issue)
-        diagnostics.rejected[issue] = (diagnostics.rejected[issue] ?? 0) + 1;
-      if (!witness) continue;
-      const { phase } = observation;
-      diagnostics.accepted[phase] = (diagnostics.accepted[phase] ?? 0) + 1;
-      witnesses.push(witness);
-    }
-    const accepted = [...known, ...witnesses.map(({ tip }) => tip)];
-    if (accepted.length) diagnostics.acceptedCoverage = coverage(accepted);
-    diagnostics.sideImageCoverage.observedAccepted = sideImageCoverage(
-      [...knownSide, ...witnesses.map(({ side }) => side)].filter(
-        visibleSidePoint,
-      ),
-      targetX,
-    );
-    if (archive)
-      void archiveObservations(
+    const save =
+      archive &&
+      (await archiveCandidates(
         archive,
         context,
         frameKey,
         diagnostics,
-        results,
+        selected,
+      ));
+    const { results, timedOut } = await readCandidates(
+      selected,
+      model,
+      signal,
+      MODEL_WAIT_MS,
+      () => diagnostics.requested++,
+    );
+    if (timedOut) diagnostics.timedOut = true;
+    const initial = collectReadResults(
+      diagnostics,
+      results,
+      known,
+      knownSide,
+      targetX,
+    );
+    const retryIndices = results.flatMap(({ issue }, i) =>
+      issue === 'model-timeout' ? [i] : [],
+    );
+    await save?.(
+      retryIndices.length ? 'retry-pending' : 'complete',
+      diagnostics,
+      results,
+    );
+    if (!retryIndices.length) return initial;
+
+    const retryTimedOut = async (retrySignal: AbortSignal) => {
+      retrySignal.throwIfAborted();
+      const retryDiagnostics = { ...diagnostics, retryRequested: 0 };
+      const combined = [...results];
+      await save?.('retrying', retryDiagnostics, combined);
+      try {
+        for (let i = 0; i < retryIndices.length; i += RETRY_CONCURRENCY) {
+          const indices = retryIndices.slice(i, i + RETRY_CONCURRENCY);
+          const { results: retried, timedOut } = await readCandidates(
+            indices.map((index) => selected[index]),
+            model,
+            retrySignal,
+            RETRY_MODEL_WAIT_MS,
+            () => retryDiagnostics.retryRequested++,
+          );
+          if (timedOut) retryDiagnostics.retryTimedOut = true;
+          for (const [offset, index] of indices.entries()) {
+            combined[index] = {
+              ...retried[offset],
+              initialIssue: results[index].issue,
+            };
+          }
+        }
+      } catch (error) {
+        collectReadResults(
+          retryDiagnostics,
+          combined,
+          known,
+          knownSide,
+          targetX,
+        );
+        await save?.('cancelled', retryDiagnostics, combined);
+        throw error;
+      }
+      const recovered = collectReadResults(
+        retryDiagnostics,
+        combined,
+        known,
+        knownSide,
+        targetX,
       );
-    return { witnesses, diagnostics };
+      await save?.('complete', retryDiagnostics, combined);
+      retrySignal.throwIfAborted();
+      return recovered;
+    };
+    let retryResult: Promise<BoundaryMotionRead> | undefined;
+    return {
+      ...initial,
+      retry: (retrySignal) => {
+        retryResult ??= retryTimedOut(retrySignal);
+        return retryResult;
+      },
+    };
   }
 }

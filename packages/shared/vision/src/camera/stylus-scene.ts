@@ -43,6 +43,17 @@ export async function agreesWithStylusScene(
   confirmed: StylusSceneFrame,
   current: StylusSceneFrame,
 ) {
+  return agreesWithScene(confirmed, current);
+}
+
+export function agreesWithStationaryScene(confirmed: Buffer, current: Buffer) {
+  return agreesWithScene({ jpeg: confirmed }, { jpeg: current });
+}
+
+async function agreesWithScene(
+  confirmed: { jpeg: Buffer; axis?: StylusAxis },
+  current: { jpeg: Buffer; axis?: StylusAxis },
+) {
   try {
     const a = jpegSize(confirmed.jpeg);
     const b = jpegSize(current.jpeg);
@@ -60,8 +71,8 @@ export async function agreesWithStylusScene(
     )
       return false;
 
-    const oldShaft = shaftMask(confirmed.axis, width, height);
-    const newShaft = shaftMask(current.axis, width, height);
+    const oldShaft = confirmed.axis && shaftMask(confirmed.axis, width, height);
+    const newShaft = current.axis && shaftMask(current.axis, width, height);
     const columns = Math.ceil(width / TILE_SIZE);
     const tiles = new Uint8Array(columns * Math.ceil(height / TILE_SIZE));
     let changed = 0;
@@ -76,8 +87,8 @@ export async function agreesWithStylusScene(
         );
         if (difference < 20) continue;
         if (
-          oldShaft(col, row, before.data, pixel) ||
-          newShaft(col, row, after.data, pixel)
+          oldShaft?.(col, row, before.data, pixel) ||
+          newShaft?.(col, row, after.data, pixel)
         )
           continue;
 

@@ -2,8 +2,10 @@ import type { InstallationEnvelope, Vector3 } from '@midscene/arm-kit';
 import {
   type CameraProjectionObservation,
   type ScreenLensFitDiagnostics,
+  type ScreenLensFitLimits,
   type StereoCameraSample,
   fitCameraPositionFromScreenProbes,
+  postCalibrationScreenLensPreviewLimits,
 } from '@midscene/arm-kit/internal/calibration/camera-stereo';
 import { refineEnvelopeWithQuads } from '@midscene/arm-kit/internal/calibration/envelope-refinement';
 import type { CalibrationMarkerDiagnostics } from '@midscene/robotics-vision/camera/calibration-markers';
@@ -33,8 +35,23 @@ export interface BoundaryCameraFitDiagnostics {
   cameraId?: string;
   screens: ScreenCornerEvidence[];
   attempts: LensFitAttempt[];
+  previewAttempts?: LensFitAttempt[];
   markerReadIssue?: string;
   lensPositionCount?: number;
+  geometryPreview?: { gapMm: number; marginMm: number };
+  currentScreenPosePreview?: {
+    lensPositionMm: Vector3;
+    screenHoldoutMaxErrors: number[];
+    screenCornersOnly?: true;
+  };
+  referenceTipReview?: {
+    probeIndex: number;
+    status: 'confirmed' | 'refined' | 'unconfirmed' | 'unavailable';
+    capture?: { attemptId: string; at: number };
+    original: { x: number; y: number };
+    measured?: { x: number; y: number };
+    reason?: string;
+  };
   boundaryResult?:
     | 'lens-fit-unavailable'
     | 'invalid-lens-direction'
@@ -64,6 +81,7 @@ export function fitVerifiedScreenLensPositions(
     record: BoundaryCameraFitDiagnostics;
     primarySource: LensFitAttempt['source'];
   },
+  limits?: ScreenLensFitLimits,
 ): readonly Vector3[] {
   const highestCorner = Math.max(
     ...screenGroups.flatMap((group) => group.map(({ tip }) => tip.z)),
@@ -77,6 +95,7 @@ export function fitVerifiedScreenLensPositions(
       samples.map((sample) => ({ tip: sample.tip, pixel: sample[role] })),
       screenGroups,
       attempt,
+      limits,
     );
     const accepted = positions?.every(({ z }) => z > highestCorner);
     if (attempt && diagnostics) {
@@ -103,6 +122,35 @@ export function fitVerifiedScreenLensPositions(
     'saved-probe-and-reference-motion',
   );
   return extended ? [...baseline, ...extended] : baseline;
+}
+
+/** Fit a display-only candidate while still checking the untrained screen corners. */
+export function fitScreenLensPreviewPositions(
+  role: CameraRole,
+  references: readonly StereoCameraSample[],
+  screenGroups: readonly (readonly CameraProjectionObservation[])[],
+  extra: readonly StereoCameraSample[],
+  record: BoundaryCameraFitDiagnostics,
+): readonly Vector3[] {
+  const attempts: LensFitAttempt[] = [];
+  record.previewAttempts = attempts;
+  const preview = { screens: record.screens, attempts };
+  const fit = (
+    samples: readonly StereoCameraSample[],
+    primarySource: LensFitAttempt['source'],
+  ) =>
+    fitVerifiedScreenLensPositions(
+      role,
+      samples,
+      screenGroups,
+      undefined,
+      { record: preview, primarySource },
+      postCalibrationScreenLensPreviewLimits,
+    );
+  const estimates = fit(references, 'reference-motion');
+  return estimates.length || !extra.length
+    ? estimates
+    : fit([...references, ...extra], 'reference-and-calibration-motion');
 }
 
 /** Build a first envelope from verified lens centres and measured screens. */

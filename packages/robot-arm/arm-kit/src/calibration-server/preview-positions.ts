@@ -160,7 +160,7 @@ function axisScales(
  * Project one camera-side half-plane into a view whose screen quad is already
  * paired with the bench corners.
  */
-function projectBoundary(
+export function projectBoundary(
   homography: number[],
   boundary: PreviewBoundary,
   reference: WebPoint,

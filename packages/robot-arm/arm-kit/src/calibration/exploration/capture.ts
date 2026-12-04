@@ -42,6 +42,27 @@ const MAX_BOUNDARY_LIFT_OFFERS = 4;
 const BOUNDARY_LIFT_XY_SPACING_MM = 8;
 const BOUNDARY_LIFT_Z_SPACING_MM = 4;
 
+/** A reserve slot for each corner of the grid already being sampled. */
+function boundaryGridCorner(
+  point: WebPoint | undefined,
+  grid: readonly WebPoint[],
+) {
+  if (!point || grid.length < 4) return;
+  const xs = grid.map(({ x }) => x);
+  const ys = grid.map(({ y }) => y);
+  const left = Math.min(...xs);
+  const right = Math.max(...xs);
+  const top = Math.min(...ys);
+  const bottom = Math.max(...ys);
+  if (
+    left < right &&
+    top < bottom &&
+    (point.x === left || point.x === right) &&
+    (point.y === top || point.y === bottom)
+  )
+    return (point.x === right ? 1 : 0) + (point.y === bottom ? 2 : 0);
+}
+
 /** Phone challenges bracket every descent and every stationary pose sample. */
 export class AutomaticCapture {
   readonly points: CapturedCalibrationPoint[] = [];
@@ -56,6 +77,8 @@ export class AutomaticCapture {
   private readonly recentObservations: PhoneProbeEvidence[] = [];
   private readonly recentCoarseObservations: PhoneProbeEvidence[] = [];
   private readonly boundaryLifts: Vector3[] = [];
+  private readonly offeredBoundaryCorners = new Set<number>();
+  private boundaryLiftOffers = 0;
   private acceptedBoundaryLifts = 0;
   get coarsePhoneObservations() {
     return this.recentCoarseObservations;
@@ -449,10 +472,22 @@ export class AutomaticCapture {
             purpose === 'release' &&
             snapshot?.pointerCount === 0 &&
             config.onBoundaryLift &&
-            stationaryPose &&
-            this.acceptedBoundaryLifts < MAX_BOUNDARY_LIFTS &&
-            this.boundaryLifts.length < MAX_BOUNDARY_LIFT_OFFERS
+            stationaryPose
           ) {
+            const corner =
+              this.phase === 'grid'
+                ? boundaryGridCorner(this.target?.point, this.gridPoints)
+                : undefined;
+            const reserve =
+              corner !== undefined && !this.offeredBoundaryCorners.has(corner)
+                ? corner
+                : undefined;
+            if (
+              reserve === undefined &&
+              (this.acceptedBoundaryLifts >= MAX_BOUNDARY_LIFTS ||
+                this.boundaryLiftOffers >= MAX_BOUNDARY_LIFT_OFFERS)
+            )
+              return;
             const tip = contactPoint(stationaryPose, this.offset);
             if (
               this.boundaryLifts.every(
@@ -464,8 +499,12 @@ export class AutomaticCapture {
             ) {
               this.check(host);
               this.boundaryLifts.push(tip);
+              if (reserve !== undefined)
+                this.offeredBoundaryCorners.add(reserve);
+              else this.boundaryLiftOffers++;
               // Capture the unloaded tip while the normal motion loop is stopped.
-              if (await config.onBoundaryLift(stationaryPose))
+              const accepted = await config.onBoundaryLift(stationaryPose);
+              if (accepted && reserve === undefined)
                 this.acceptedBoundaryLifts++;
               this.check(host);
             }

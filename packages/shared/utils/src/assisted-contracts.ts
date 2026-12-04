@@ -392,6 +392,9 @@ export interface CalibrationBoundaryOverlay {
   estimated?: boolean;
   /** The saved boundary direction was verified against the fitted lens side. */
   cameraPositionVerified?: true;
+  /** Geometric line shown for review only, without a verified motion limit. */
+  geometryPreview?: true;
+  marginMm?: number;
 }
 /** Approximate stylus footprints in the original camera image, in source pixels. */
 export interface CalibrationPreviewPositions {
@@ -1073,6 +1076,18 @@ export interface CalibrationBatchState {
     | 'context-changed'
     | 'camera-unavailable';
   postCalibrationBoundaryPendingCamera?: 'overhead' | 'side';
+  postCalibrationBoundaryReview?: 'retrying';
+  postCalibrationBoundaryPreviews?: Partial<
+    Record<
+      'overhead' | 'side',
+      {
+        cameraId: string;
+        width: number;
+        height: number;
+        lines: CalibrationBoundaryOverlay[];
+      }
+    >
+  >;
   startedAt?: number;
   phaseStartedAt?: number;
   stage?: CalibrationBatchStage;
