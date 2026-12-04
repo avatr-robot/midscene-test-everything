@@ -1,10 +1,13 @@
 import { afterEach, expect, it, rstest } from '@rstest/core';
 import {
   applyVlmProviderSelection,
+  clearBackupVlmModelSettings,
   findVlmModelPreset,
   findVlmProviderPreset,
   isVlmModelSettingsComplete,
+  loadBackupVlmModelSettings,
   loadVlmModelSettings,
+  saveBackupVlmModelSettings,
   saveVlmModelSettings,
 } from '../../src/ui/components/robot-arm/vlm-model-settings';
 
@@ -62,7 +65,7 @@ it('clears the provider without discarding a manual endpoint', () => {
   expect(() => findVlmProviderPreset(undefined)).not.toThrow();
 });
 
-it('persists only a complete HTTP(S) model configuration', () => {
+it('persists complete primary and backup model configurations independently', () => {
   const values = new Map<string, string>();
   rstest.stubGlobal('localStorage', {
     getItem: (key: string) => values.get(key) ?? null,
@@ -84,4 +87,17 @@ it('persists only a complete HTTP(S) model configuration', () => {
   expect(loadVlmModelSettings()).toEqual(config);
   expect(isVlmModelSettingsComplete(config)).toBe(true);
   expect(isVlmModelSettingsComplete({ ...config, provider: '' })).toBe(true);
+
+  const backup = {
+    ...config,
+    baseUrl: 'https://backup.example.test/v1',
+    apiKey: 'backup-secret',
+  };
+  expect(loadBackupVlmModelSettings()).toBeUndefined();
+  saveBackupVlmModelSettings(backup);
+  expect(loadBackupVlmModelSettings()).toEqual(backup);
+  expect(loadVlmModelSettings()).toEqual(config);
+  clearBackupVlmModelSettings();
+  expect(loadBackupVlmModelSettings()).toBeUndefined();
+  expect(loadVlmModelSettings()).toEqual(config);
 });

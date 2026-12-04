@@ -29,6 +29,13 @@ export const usePreferences = create<{
   },
 }));
 const messages = {
+  modelRole: ['视觉模型用途', 'Vision model role'],
+  primaryVisionModel: ['主模型', 'Primary model'],
+  backupVisionModel: ['备用模型（可选）', 'Backup model (optional)'],
+  clearPrimaryVisionModel: ['清除主模型设置', 'Clear primary model settings'],
+  clearBackupVisionModel: ['清除备用模型设置', 'Clear backup model settings'],
+  savePrimaryVisionModel: ['保存主模型', 'Save primary model'],
+  saveBackupVisionModel: ['保存备用模型', 'Save backup model'],
   correctionSaved: ['透视校正已保存', 'Perspective correction saved'],
   correctionSavedWithWarning: [
     '透视校正已保存，但轮廓与当前画面偏差较大。机械臂移动前请重新校验或再次标定。',

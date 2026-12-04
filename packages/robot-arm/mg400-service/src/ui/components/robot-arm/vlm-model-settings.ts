@@ -15,6 +15,8 @@ export const EMPTY_VLM_MODEL_SETTINGS: VlmModelSettings = {
 };
 
 export const VLM_MODEL_SETTINGS_STORAGE_KEY = 'midscene-arm-vlm-model-settings';
+export const BACKUP_VLM_MODEL_SETTINGS_STORAGE_KEY =
+  'midscene-arm-backup-vlm-model-settings';
 
 export interface VlmModelPreset {
   name: string;
@@ -333,11 +335,9 @@ export function findVlmModelPreset(
   );
 }
 
-export function loadVlmModelSettings(): VlmModelSettings | undefined {
+function loadModelSettings(key: string): VlmModelSettings | undefined {
   try {
-    const stored = globalThis.localStorage?.getItem(
-      VLM_MODEL_SETTINGS_STORAGE_KEY,
-    );
+    const stored = globalThis.localStorage?.getItem(key);
     if (!stored) return;
     const parsed: unknown = JSON.parse(stored);
     if (!parsed || typeof parsed !== 'object') return;
@@ -350,21 +350,43 @@ export function loadVlmModelSettings(): VlmModelSettings | undefined {
   }
 }
 
-export function saveVlmModelSettings(
+function saveModelSettings(
+  key: string,
   value: Partial<VlmModelSettings>,
 ): VlmModelSettings {
   const settings = normalizeVlmModelSettings(value);
   if (!isVlmModelSettingsComplete(settings))
     throw new Error('Complete the VLM model configuration before saving.');
-  globalThis.localStorage.setItem(
-    VLM_MODEL_SETTINGS_STORAGE_KEY,
-    JSON.stringify(settings),
-  );
+  globalThis.localStorage.setItem(key, JSON.stringify(settings));
   return settings;
+}
+
+export function loadVlmModelSettings(): VlmModelSettings | undefined {
+  return loadModelSettings(VLM_MODEL_SETTINGS_STORAGE_KEY);
+}
+
+export function saveVlmModelSettings(
+  value: Partial<VlmModelSettings>,
+): VlmModelSettings {
+  return saveModelSettings(VLM_MODEL_SETTINGS_STORAGE_KEY, value);
 }
 
 export function clearVlmModelSettings(): void {
   globalThis.localStorage.removeItem(VLM_MODEL_SETTINGS_STORAGE_KEY);
+}
+
+export function loadBackupVlmModelSettings(): VlmModelSettings | undefined {
+  return loadModelSettings(BACKUP_VLM_MODEL_SETTINGS_STORAGE_KEY);
+}
+
+export function saveBackupVlmModelSettings(
+  value: Partial<VlmModelSettings>,
+): VlmModelSettings {
+  return saveModelSettings(BACKUP_VLM_MODEL_SETTINGS_STORAGE_KEY, value);
+}
+
+export function clearBackupVlmModelSettings(): void {
+  globalThis.localStorage.removeItem(BACKUP_VLM_MODEL_SETTINGS_STORAGE_KEY);
 }
 
 function isHttpUrl(value: string): boolean {

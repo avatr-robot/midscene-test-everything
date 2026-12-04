@@ -6,43 +6,78 @@ import {
   Form,
   Input,
   Modal,
+  Segmented,
   Space,
   Typography,
 } from 'antd';
 import { ScanEye } from 'lucide-react';
-import { useState } from 'react';
-import { t, useLanguage } from '../../i18n';
+import { useRef, useState } from 'react';
+import { t, useT } from '../../i18n';
 import {
   EMPTY_VLM_MODEL_SETTINGS,
   VLM_PROVIDER_PRESETS,
   type VlmModelSettings as VlmModelSettingsValue,
   applyVlmProviderSelection,
+  clearBackupVlmModelSettings,
   clearVlmModelSettings,
   findVlmModelPreset,
   findVlmProviderPreset,
   isVlmModelSettingsComplete,
+  loadBackupVlmModelSettings,
   loadVlmModelSettings,
+  saveBackupVlmModelSettings,
   saveVlmModelSettings,
 } from './vlm-model-settings';
 
+const modelStorage = {
+  primary: {
+    load: loadVlmModelSettings,
+    save: saveVlmModelSettings,
+    clear: clearVlmModelSettings,
+  },
+  backup: {
+    load: loadBackupVlmModelSettings,
+    save: saveBackupVlmModelSettings,
+    clear: clearBackupVlmModelSettings,
+  },
+};
+type ModelRole = keyof typeof modelStorage;
+
+function loadDrafts(): Record<ModelRole, VlmModelSettingsValue> {
+  return {
+    primary: modelStorage.primary.load() ?? EMPTY_VLM_MODEL_SETTINGS,
+    backup: modelStorage.backup.load() ?? EMPTY_VLM_MODEL_SETTINGS,
+  };
+}
+
 export function VlmModelSettings() {
-  useLanguage();
+  const label = useT();
   const { message } = App.useApp();
   const [open, setOpen] = useState(false);
-  const [value, setValue] = useState<VlmModelSettingsValue>(
-    () => loadVlmModelSettings() ?? EMPTY_VLM_MODEL_SETTINGS,
-  );
+  const [role, setRole] = useState<ModelRole>('primary');
+  const [drafts, setDrafts] = useState(loadDrafts);
+  const savedDrafts = useRef(drafts);
   const [error, setError] = useState<string>();
+  const value = drafts[role];
+  const isBackup = role === 'backup';
   const complete = isVlmModelSettingsComplete(value);
 
   const openDialog = () => {
-    setValue(loadVlmModelSettings() ?? EMPTY_VLM_MODEL_SETTINGS);
+    const settings = loadDrafts();
+    savedDrafts.current = settings;
+    setDrafts(settings);
+    setRole('primary');
     setError(undefined);
     setOpen(true);
   };
-  const update = (field: keyof VlmModelSettingsValue, next: string) => {
-    setValue((current) => ({ ...current, [field]: next }));
+  const updateDraft = (
+    change: (current: VlmModelSettingsValue) => VlmModelSettingsValue,
+  ) => {
+    setDrafts((current) => ({ ...current, [role]: change(current[role]) }));
     setError(undefined);
+  };
+  const update = (field: keyof VlmModelSettingsValue, next: string) => {
+    updateDraft((current) => ({ ...current, [field]: next }));
   };
   const providerPreset = findVlmProviderPreset(value.provider);
   const providerOptions = VLM_PROVIDER_PRESETS.map((provider) => ({
@@ -54,12 +89,11 @@ export function VlmModelSettings() {
     label: `${model.label} · ${model.name}`,
   }));
   const selectProvider = (provider?: string) => {
-    setValue((current) => applyVlmProviderSelection(current, provider));
-    setError(undefined);
+    updateDraft((current) => applyVlmProviderSelection(current, provider));
   };
   const selectModel = (modelName: string) => {
     const model = findVlmModelPreset(value.provider, modelName);
-    setValue((current) => ({
+    updateDraft((current) => ({
       ...current,
       modelName,
       modelFamily: model?.family ?? current.modelFamily,
@@ -67,13 +101,27 @@ export function VlmModelSettings() {
         ? (providerPreset?.baseUrl ?? current.baseUrl)
         : current.baseUrl,
     }));
+  };
+  const setSaved = (settings: VlmModelSettingsValue) => {
+    savedDrafts.current = { ...savedDrafts.current, [role]: settings };
+    setDrafts((current) => ({ ...current, [role]: settings }));
     setError(undefined);
+  };
+  const clear = () => {
+    try {
+      modelStorage[role].clear();
+      setSaved(EMPTY_VLM_MODEL_SETTINGS);
+      message.success(t('Stored model settings cleared'));
+    } catch {
+      setError(t('Unable to clear saved model settings in this browser.'));
+    }
   };
   const save = () => {
     try {
-      saveVlmModelSettings(value);
+      setSaved(modelStorage[role].save(value));
       message.success(t('Model configuration saved'));
-      setOpen(false);
+      const otherRole = isBackup ? 'primary' : 'backup';
+      if (drafts[otherRole] === savedDrafts.current[otherRole]) setOpen(false);
     } catch {
       setError(t('Unable to save model settings in this browser.'));
     }
@@ -92,6 +140,7 @@ export function VlmModelSettings() {
       </Button>
       <Modal
         centered
+        destroyOnClose
         className="robot-dialog vlm-model-settings-dialog"
         open={open}
         title={
@@ -102,34 +151,36 @@ export function VlmModelSettings() {
         }
         onCancel={() => setOpen(false)}
         footer={[
-          <Button
-            key="clear"
-            type="text"
-            danger
-            onClick={() => {
-              try {
-                clearVlmModelSettings();
-                setValue(EMPTY_VLM_MODEL_SETTINGS);
-                setError(undefined);
-                message.success(t('Stored model settings cleared'));
-              } catch {
-                setError(
-                  t('Unable to clear saved model settings in this browser.'),
-                );
-              }
-            }}
-          >
-            {t('Clear Stored Model Settings')}
+          <Button key="clear" type="text" danger onClick={clear}>
+            {label(
+              isBackup ? 'clearBackupVisionModel' : 'clearPrimaryVisionModel',
+            )}
           </Button>,
           <Button key="cancel" onClick={() => setOpen(false)}>
             {t('Cancel')}
           </Button>,
           <Button key="save" type="primary" disabled={!complete} onClick={save}>
-            {t('Save')}
+            {label(
+              isBackup ? 'saveBackupVisionModel' : 'savePrimaryVisionModel',
+            )}
           </Button>,
         ]}
       >
-        <Form layout="vertical">
+        <Segmented<ModelRole>
+          block
+          style={{ marginBottom: 12 }}
+          aria-label={label('modelRole')}
+          options={[
+            { label: label('primaryVisionModel'), value: 'primary' },
+            { label: label('backupVisionModel'), value: 'backup' },
+          ]}
+          value={role}
+          onChange={(next) => {
+            setRole(next);
+            setError(undefined);
+          }}
+        />
+        <Form key={role} layout="vertical">
           <Form.Item label={t('Provider')}>
             <AutoComplete
               allowClear
