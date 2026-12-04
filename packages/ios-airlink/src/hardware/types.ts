@@ -1,7 +1,13 @@
+import type {
+  Point,
+  InputAction as SharedAction,
+} from '@midscene/robotics-shared/device-protocol';
 import type { CameraScreenSettings } from '@midscene/robotics-vision';
 import type { PointerMotionProfile } from './pointer/motion-profile.js';
+export type InputAction =
+  | SharedAction
+  | { type: 'swipePath'; points: Point[]; durationMs: number };
 export type {
-  InputAction,
   Point,
   ScreenFrame,
 } from '@midscene/robotics-shared/device-protocol';

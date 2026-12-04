@@ -808,3 +808,84 @@ export function planRelativeDrag(
     'Cannot plan this drag within the measured step range and timing limit. Use a shorter swipe or increase duration.',
   );
 }
+
+export function planRelativePath(
+  points: Point[],
+  duration: number,
+  model: PointerMotionModel,
+  turn: PointerTurn,
+) {
+  if (!Number.isFinite(duration) || duration < 100 || duration > 15000)
+    throw new Error('Path duration must be between 100 and 15000 ms');
+  const lengths = [0];
+  for (let i = 1; i < points.length; i++)
+    lengths.push(
+      lengths[i - 1] +
+        Math.hypot(
+          points[i].x - points[i - 1].x,
+          points[i].y - points[i - 1].y,
+        ),
+    );
+  const total = lengths.at(-1)!;
+  if (!total) throw new Error('Path requires movement');
+  const zero = { x: 0, y: 0 };
+  const candidates = [{ report: zero, move: zero }];
+  for (const { delta } of model.reports) {
+    if (Math.hypot(delta.x, delta.y) > DRAG_REPORT_LIMIT) continue;
+    for (const x of new Set([delta.x, -delta.x]))
+      for (const y of new Set([delta.y, -delta.y])) {
+        candidates.push({
+          report: screenDeltaToPointer({ x, y }, turn),
+          move: predictMovement(model, { x, y }),
+        });
+      }
+  }
+  const steps = Math.ceil(duration / REPORT_INTERVAL_MS);
+  const reports: Point[] = [];
+  const position = { ...points[0] };
+  let end = 1;
+  // Sample by arc length. Keep the predicted position across segment boundaries
+  // so rounding a report never resets the accumulated displacement error.
+  for (let i = 1; i <= steps; i++) {
+    const distance = total * (i / steps);
+    const firstVertex = end;
+    while (lengths[end] < distance) end++;
+    const t = (distance - lengths[end - 1]) / (lengths[end] - lengths[end - 1]);
+    const a = points[end - 1];
+    const b = points[end];
+    const dx = a.x + t * (b.x - a.x) - position.x;
+    const dy = a.y + t * (b.y - a.y) - position.y;
+    let best = candidates[0];
+    let error = Number.POSITIVE_INFINITY;
+    for (const candidate of candidates) {
+      const miss = Math.hypot(dx - candidate.move.x, dy - candidate.move.y);
+      if (miss < error) {
+        best = candidate;
+        error = miss;
+      }
+    }
+    // Check vertices between ticks too: a fast out-and-back can have
+    // zero error at both ticks while skipping the entire bend.
+    for (let j = firstVertex; j < end; j++) {
+      const fraction = (steps * lengths[j]) / total - (i - 1);
+      error = Math.max(
+        error,
+        Math.hypot(
+          points[j].x - position.x - fraction * best.move.x,
+          points[j].y - position.y - fraction * best.move.y,
+        ),
+      );
+    }
+    // Same six-pixel upper bound as drag planning, in predicted screen space.
+    if (error > 6)
+      throw new Error('Cannot track path at this speed. Increase durationMs.');
+    // Keep timing between moves, but never hold still before the first move.
+    if (reports.length || best.report.x || best.report.y)
+      reports.push(best.report);
+    position.x += best.move.x;
+    position.y += best.move.y;
+  }
+  if (!reports.length) throw new Error('Path too small or too fast');
+  while (!reports.at(-1)!.x && !reports.at(-1)!.y) reports.pop();
+  return { reports, intervalMs: REPORT_INTERVAL_MS };
+}
