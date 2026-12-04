@@ -51,7 +51,32 @@ const calibrationZh: Record<string, string> = {
     '实测笔尖位于候选边界之外',
   'The observed geometry cannot define a projection':
     '当前观测的几何关系无法确定投影',
-  'Check probe start': '检查探测起点',
+  'Check both views and screen entry': '检查双视角与入屏位置',
+  'Candidate screen entries in the overhead image': '俯视画面中的候选入屏位置',
+  'Candidate entry {0} · {1}': '候选入口 {0} · {1}',
+  'Entry appears visible': '画面可见',
+  'Entry appears obstructed': '画面中疑似有遮挡',
+  'Entry unclear': '画面无法判断',
+  'Confirm the approach, transfer and return paths for this batch.':
+    '请确认本批的入屏、换屏和返回路径均无障碍。',
+  'The starting pose changed. Review the calibration plan again.':
+    '机械臂起始位置已变化，请重新查看标定计划。',
+  'Review and confirm a new batch after the robot stops or restarts.':
+    '机械臂已停止或重启，请重新确认并开始一批标定。',
+  'Confirm the movement paths for this calibration batch before postponing camera boundary measurement.':
+    '请先确认本批的运动路径，再将相机边界计算延后。',
+  'The movement-path confirmation does not match this calibration batch and equipment.':
+    '已确认的运动路径与当前标定批次或设备不匹配。',
+  'The robot moved after the reference positioning check.':
+    '参考定位核验后机械臂位置已变化。',
+  'The measured screen geometry could not locate the next screen. Check its overhead mapping and retry.':
+    '无法用已实测的屏幕几何定位下一屏，请检查下一屏的俯视映射后重试。',
+  'Preparing to verify touch at the screen edges': '正在准备复核屏幕触控边缘',
+  'Calibration details': '标定详情',
+  'Returning to the confirmed starting point requires fitted screens from the entire current batch.':
+    '整批屏幕完成实测后，才能自动返回已确认的起点。',
+  'The camera could not verify every screen from the confirmed starting point.':
+    '相机在已确认的起点无法核验所有屏幕。',
   'Marker detection was unavailable for this view.':
     '这一路未能完成标定码识别。',
   'Four corner markers and at least one check marker detected.':
@@ -61,8 +86,8 @@ const calibrationZh: Record<string, string> = {
     '本次快照未识别到角点标定码 {0}。',
   'Neither check marker ({0}) was recognized. At least one is needed.':
     '本次快照未识别到校验码（{0}），至少需识别到一枚。',
-  'Robot position changed. Check the probe start again.':
-    '机械臂位置已变化，请重新检查探测起点。',
+  'Robot position changed. Check both views again.':
+    '机械臂位置已变化，请重新检查双视角。',
   'Neither camera recognized markers. Confirm the selected screen is showing the marker page and is fully in view in both cameras, then check again.':
     '两路相机均未识别到标定码。请确认选中屏幕正在显示标定码页，且两路画面都能看到整块屏幕，再重新检查。',
   '{0} · {1} page corner could not be projected reliably.':
@@ -115,10 +140,10 @@ const calibrationZh: Record<string, string> = {
     '距{0} {1}%，这一路的画面余量充足。',
   'Tip unclear. Bring it into view and check again.':
     '未看清笔尖，请确认这一路能看到笔尖后重新检查。',
-  'Refresh the eye-level preview before checking the probe start.':
-    '请刷新平视预览后重新检查探测起点。',
-  'Refresh the screen selection before checking the probe start.':
-    '请刷新屏幕选择后重新检查探测起点。',
+  'Refresh the eye-level preview before checking the screen entry.':
+    '请刷新平视预览后重新检查入屏位置。',
+  'Refresh the screen selection before checking the screen entry.':
+    '请刷新屏幕选择后重新检查入屏位置。',
   'First screen · {0}': '首屏 · {0}',
   'First screen will use existing screen geometry': '首屏预计沿用屏幕几何定位',
   'Saved boundary check planned for the first screen': '首屏预计复核已存边界',
@@ -274,19 +299,18 @@ const calibrationZh: Record<string, string> = {
   'Before you start': '开始前确认',
   'Screens are level and fixed.': '屏幕已放平并固定。',
   'The phone page is full screen and connected.': '手机页面已全屏并连接。',
-  'The target screen and stylus tip are clearly visible in both previews.':
-    '俯视和平视画面都能看清目标屏和笔尖。',
-  'The path between screens is clear.': '屏幕之间和运动路径无障碍。',
+  'All target screens and the stylus tip are clearly visible in both previews.':
+    '俯视和平视画面都能看清本轮所有目标屏和笔尖。',
+  'If the tip starts outside the screens, the entire arm has a clear approach to the nearest edge of each target screen.':
+    '笔尖在屏外时，从当前位置到各目标屏最近边的入屏通道，整臂经过的范围均无障碍。',
+  'The entire arm has a clear path between screens and back to the safe position.':
+    '换屏和返回安全位时，整臂经过的范围均无障碍。',
   'Waiting for reference guidance': '等待参考位引导',
   'Calibration order': '标定顺序',
   'First screen': '首屏',
   'Set as first': '设为首屏',
   'Set as first ({0})': '设为首屏（{0}）',
-  'Review batch plan': '查看批量计划',
-  'Batch plan · {0} screens': '批量计划 · {0} 块屏幕',
   'Calibrate selected screen': '仅标定当前屏',
-  'Open all calibration pages and keep them fullscreen before starting.':
-    '开始前，请打开所有待标定屏幕的标定页并保持全屏。',
   'Screen {0} of {1}': '第 {0} / {1} 块屏幕',
   'Batch results': '批量标定结果',
   '{0} screens saved': '{0} 块已保存',
@@ -610,7 +634,7 @@ const calibrationZh: Record<string, string> = {
   'Confirm the screen area before continuing.':
     '请先确认屏幕范围，再继续标定。',
   'Calibrate {0}': '标定 {0}',
-  'Calibrate multiple screens': '多屏连续标定',
+  'Calibrate multiple screens': '批量标定',
   'More options': '更多选项',
   'Cancel Calibration': '取消本次标定',
   'Cancel Positioning': '取消位置记录',

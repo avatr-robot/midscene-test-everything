@@ -2,7 +2,7 @@ import { Progress, Tag, Typography } from 'antd';
 import { t } from '../../i18n';
 import type { AssistedCalibrationState } from '../../robot-arm-api';
 
-const operations = {
+export const captureOperationLabels = {
   travel: 'Moving above the next point',
   search: 'Finding screen contact',
   release: 'Lifting to confirm release',
@@ -34,7 +34,9 @@ export function ExplorationProgress({
       </output>
     );
   if (session.stage === 'returning')
-    return <output>{t('Preparing boundary verification')}</output>;
+    return (
+      <output>{t('Preparing to verify touch at the screen edges')}</output>
+    );
   if (session.stage === 'avoiding-camera')
     return <output>{t('Avoiding camera')}</output>;
   if (session.stage === 'safety') {
@@ -95,7 +97,8 @@ export function ExplorationProgress({
       : capture.mode === 'slide'
         ? 'Slide sample {0} / {1}'
         : 'Grid point {0} / {1}';
-  const operation = capture.operation && operations[capture.operation];
+  const operation =
+    capture.operation && captureOperationLabels[capture.operation];
   return (
     <section
       className="robot-exploration-progress"

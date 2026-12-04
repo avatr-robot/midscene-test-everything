@@ -2,10 +2,8 @@ import type {
   CalibrationBatchCommand,
   CalibrationBatchPlan,
   CalibrationBatchState,
-  CalibrationBoundaryPreview,
   CalibrationMarkerProbeShadowSummary,
   CalibrationQualityReading,
-  CalibrationReferenceGuidance,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
 import {
@@ -19,7 +17,6 @@ import {
   Space,
   Switch,
   Table,
-  Tag,
   Typography,
 } from 'antd';
 import {
@@ -43,66 +40,6 @@ import { CalibrationQualityWarnings } from './CalibrationQualityWarnings';
 
 const active = (batch: CalibrationBatchState | null | undefined) =>
   Boolean(batch && ['running', 'waiting', 'stopping'].includes(batch.status));
-const boundaryPaths: Record<CalibrationBoundaryPreview['path'], string> = {
-  'screen-geometry': 'First screen will use existing screen geometry',
-  'stored-envelope': 'Saved boundary check planned for the first screen',
-  'fixed-camera':
-    'Camera geometry check and boundary recalculation planned for the first screen',
-  'full-probe': 'Full boundary probe planned for the first screen',
-  'missing-camera': 'Assign an eye-level camera to check the boundary',
-};
-function BoundaryPreview({
-  plan,
-  error,
-}: { plan?: CalibrationBatchPlan; error?: string }) {
-  const preview = plan?.boundaryPreview;
-  const firstScreen = plan?.screens[0];
-  let summary: string;
-  let detail: ReactNode;
-  if (error) {
-    summary = t('Boundary preview unavailable');
-    detail = calibrationErrorText(error);
-  } else if (preview && firstScreen) {
-    summary = t(boundaryPaths[preview.path]);
-    detail = (
-      <>
-        <div>{t('First screen · {0}', [firstScreen.name])}</div>
-        {preview.storedBoundaryReason && (
-          <div>{t(preview.storedBoundaryReason)}</div>
-        )}
-        <div>{t(preview.reason)}</div>
-        {preview.markerProbeCheck === 'pending' && (
-          <div>
-            {t(
-              'The full probe will also check the page markers in both camera views.',
-            )}
-          </div>
-        )}
-        {preview.probeHeights && (
-          <div>
-            {t('Current tip Z {0} mm · Saved probe Z {1} mm', [
-              preview.probeHeights.currentTipZmm.toFixed(1),
-              preview.probeHeights.savedPlanesZmm
-                .map((z) => z.toFixed(1))
-                .join(' / '),
-            ])}
-          </div>
-        )}
-      </>
-    );
-  } else {
-    return null;
-  }
-  return (
-    <details
-      key={firstScreen?.screenId}
-      className={`robot-boundary-preview${error || preview?.path === 'missing-camera' ? ' needs-attention' : ''}`}
-    >
-      <summary>{summary}</summary>
-      <div>{detail}</div>
-    </details>
-  );
-}
 const markerProbeReasons: Record<string, string> = {
   'incomplete-screen-mappings': 'The full screen group has not been mapped',
   'capture-changed':
@@ -359,6 +296,8 @@ export const CalibrationBatchPanel = forwardRef<
     firstScreenId?: string;
     /** Screens of the selected camera, already fetched by the workspace. */
     screens: readonly WorkstationScreenState[];
+    /** Batch that had completed before the current screen list was read. */
+    screenStatesBatchId?: string;
     selectableScreenIds?: readonly string[];
     pendingScreenId?: string;
     screenSelectionDisabled: boolean;
@@ -370,9 +309,11 @@ export const CalibrationBatchPanel = forwardRef<
     disabled: boolean;
     onChanged?: () => void | Promise<void>;
     onBoundaryPreviewChanged?: () => void;
-    onActiveChange?: (active: boolean) => void;
-    /** Reference positioning progress for the live previews. */
-    onReferenceGuidance?: (guidance?: CalibrationReferenceGuidance) => void;
+    /** Undefined leaves the last snapshot in place while a read is unavailable. */
+    onBatchSnapshot?: (
+      snapshot: CalibrationBatchState | null | undefined,
+      readError?: string,
+    ) => void;
     debugDrawing?: ReactNode;
     calibrationOptions?: ReactNode;
     /** Live robot Drag Mode state for the positioning switch. */
@@ -384,6 +325,7 @@ export const CalibrationBatchPanel = forwardRef<
     cameraId,
     firstScreenId,
     screens,
+    screenStatesBatchId,
     selectableScreenIds,
     pendingScreenId,
     screenSelectionDisabled,
@@ -395,8 +337,7 @@ export const CalibrationBatchPanel = forwardRef<
     disabled,
     onChanged,
     onBoundaryPreviewChanged,
-    onActiveChange,
-    onReferenceGuidance,
+    onBatchSnapshot,
     debugDrawing,
     calibrationOptions,
     dragMode,
@@ -407,6 +348,8 @@ export const CalibrationBatchPanel = forwardRef<
   const [batch, setBatch] = useState<CalibrationBatchState | null>();
   const latestBatch = useRef<CalibrationBatchState | null>();
   const applyBatch = (result: CalibrationBatchState | null) => {
+    if (latest.current.api !== api || latest.current.cameraId !== cameraId)
+      return false;
     const previous = latestBatch.current;
     if (
       result &&
@@ -416,81 +359,100 @@ export const CalibrationBatchPanel = forwardRef<
       return false;
     latestBatch.current = result;
     setBatch(result);
+    latest.current.onBatchSnapshot?.(result);
     return true;
   };
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string>();
+  const [readError, setReadError] = useState<string>();
   const debug =
     batch?.cameraId === cameraId ? batch?.sharedParkingDebug : undefined;
   const debugging = debug?.status === 'running' || debug?.status === 'stopping';
-  const [plan, setPlan] = useState<CalibrationBatchPlan>();
+  const [review, setReview] = useState<{
+    plan: CalibrationBatchPlan;
+    api: RobotArmApi;
+    firstScreenId?: string;
+  }>();
+  const plan =
+    review &&
+    review.api === api &&
+    review.firstScreenId === firstScreenId &&
+    review.plan.cameraId === cameraId
+      ? review.plan
+      : undefined;
+  const planRequest = useRef<AbortController>();
   const preflight = useRef<AbortController>();
   const submittingStart = useRef(false);
   const [isSubmittingStart, setIsSubmittingStart] = useState(false);
-  useEffect(() => () => preflight.current?.abort(), [api, cameraId]);
-  const [previewPlan, setPreviewPlan] = useState<{
-    cameraId: string;
-    firstScreenId?: string;
-    plan?: CalibrationBatchPlan;
-    error?: string;
-  }>();
   const [deletedCalibrations, setDeletedCalibrations] = useState<string[]>([]);
-  const [horizontalConfirmed, setHorizontalConfirmed] = useState(false);
+  const [confirmedPlan, setConfirmedPlan] = useState<CalibrationBatchPlan>();
+  const setupConfirmed = plan !== undefined && confirmedPlan === plan;
   const [manualAcceptance, setManualAcceptance] = useState(false);
-  const currentPreviewContext = {
+  useEffect(() => {
+    setReview(undefined);
+    setConfirmedPlan(undefined);
+    return () => {
+      preflight.current?.abort();
+      planRequest.current?.abort();
+    };
+  }, [api, cameraId, firstScreenId]);
+  const currentContext = {
     api,
     cameraId,
     firstScreenId,
+    disabled,
     onChanged,
-    onBoundaryPreviewChanged,
-    onActiveChange,
-    onReferenceGuidance,
+    onBatchSnapshot,
   };
-  const latest = useRef(currentPreviewContext);
-  latest.current = currentPreviewContext;
-  const refreshedPreview = useRef<{
-    api: RobotArmApi;
-    cameraId: string;
-    firstScreenId?: string;
-    envelopeFingerprint?: string;
-  }>();
+  const latest = useRef(currentContext);
+  latest.current = currentContext;
   const signature = useRef('');
-  const guidanceSignature = useRef('');
   const mounted = useRef(true);
-  const focusedPlanCamera = useRef<string>();
+  const focusedCamera = useRef<string>();
   const busyBatch = active(batch) || debugging;
+  const completedPostCalibrationBoundary =
+    batch?.cameraId === cameraId &&
+    batch.postponeBoundary &&
+    batch.status === 'completed'
+      ? batch.postCalibrationBoundary
+      : undefined;
+  useEffect(() => {
+    if (completedPostCalibrationBoundary) onBoundaryPreviewChanged?.();
+  }, [batch?.id, completedPostCalibrationBoundary, onBoundaryPreviewChanged]);
   useEffect(() => {
     mounted.current = true;
     let disposed = false;
     let pending = false;
+    const polling = new AbortController();
     const announce = batchAnnouncements();
     const refresh = async () => {
       if (pending) return;
       pending = true;
       try {
-        const result = await api.calibrationBatch();
-        if (disposed || !applyBatch(result)) return;
-        announce(result);
-        latest.current.onActiveChange?.(
-          active(result) ||
-            result?.sharedParkingDebug?.status === 'running' ||
-            result?.sharedParkingDebug?.status === 'stopping',
+        const result = await api.calibrationBatch(
+          AbortSignal.any([polling.signal, AbortSignal.timeout(6000)]),
         );
-        const guidance =
-          result?.cameraId === cameraId ? result?.referenceGuidance : undefined;
-        const nextGuidance = JSON.stringify(guidance ?? null);
-        if (guidanceSignature.current !== nextGuidance) {
-          guidanceSignature.current = nextGuidance;
-          latest.current.onReferenceGuidance?.(guidance);
-        }
+        if (disposed || !applyBatch(result)) return;
+        setReadError(undefined);
+        announce(result);
         const current = result?.items[result.currentIndex];
-        const next = `${result?.id}:${current?.screenProfileId}:${current?.calibrationProfileId}:${result?.status}:${result?.sharedParkingDebug?.status}`;
+        const next = `${result?.id}:${current?.deviceId}:${current?.screenProfileId}:${current?.calibrationProfileId}:${result?.status}:${result?.sharedParkingDebug?.status}`;
         if (signature.current !== next) {
           signature.current = next;
-          await latest.current.onChanged?.();
+          const refreshWorkspace = latest.current.onChanged;
+          if (refreshWorkspace)
+            void Promise.resolve()
+              .then(refreshWorkspace)
+              .catch((cause) => {
+                if (!disposed) setError(describeCause(cause));
+              });
         }
       } catch (cause) {
-        if (!disposed) setError(describeCause(cause));
+        if (!disposed) {
+          const reason = describeCause(cause);
+          setReadError(reason);
+          latest.current.onBatchSnapshot?.(undefined, reason);
+        }
       } finally {
         pending = false;
       }
@@ -500,88 +462,35 @@ export const CalibrationBatchPanel = forwardRef<
     return () => {
       disposed = true;
       mounted.current = false;
+      polling.abort();
       clearInterval(timer);
     };
   }, [api, cameraId]);
-  /*
-   * The order is what tells the operator which screen the taught reference
-   * belongs to. Read the same plan the start dialog uses, but never while a
-   * batch owns the workstation.
-   */
+  const focusScreenId =
+    screens.find(({ screenId }) => screenId === firstScreenId)?.screenId ??
+    screens[0]?.screenId;
   useEffect(() => {
     if (
       !cameraId ||
+      !focusScreenId ||
+      disabled ||
       busyBatch ||
-      typeof api.calibrationBatchPlan !== 'function'
+      focusedCamera.current === cameraId
     )
       return;
     let disposed = false;
-    let loading = false;
-    const load = () => {
-      if (loading) return;
-      loading = true;
-      void api
-        .calibrationBatchPlan(cameraId, firstScreenId)
-        .then(
-          (next) => {
-            if (
-              disposed ||
-              latest.current.api !== api ||
-              latest.current.cameraId !== cameraId ||
-              latest.current.firstScreenId !== firstScreenId
-            )
-              return;
-            setPreviewPlan({ cameraId, firstScreenId, plan: next });
-            const refreshed = refreshedPreview.current;
-            if (
-              refreshed?.api !== api ||
-              refreshed.cameraId !== cameraId ||
-              refreshed.firstScreenId !== firstScreenId ||
-              refreshed.envelopeFingerprint !== next.envelopeFingerprint
-            ) {
-              refreshedPreview.current = {
-                api,
-                cameraId,
-                firstScreenId,
-                envelopeFingerprint: next.envelopeFingerprint,
-              };
-              latest.current.onBoundaryPreviewChanged?.();
-            }
-            const first = next.screens[0];
-            if (!first || focusedPlanCamera.current === cameraId) return;
-            focusedPlanCamera.current = cameraId;
-            void focusEyeLevelCamera(cameraId, first.screenId, true).catch(
-              (cause) => {
-                focusedPlanCamera.current = undefined;
-                if (!disposed)
-                  setError(
-                    t('Eye-level focus adjustment failed: {0}', [
-                      describeCause(cause),
-                    ]),
-                  );
-              },
-            );
-          },
-          (cause) => {
-            if (!disposed)
-              setPreviewPlan({
-                cameraId,
-                firstScreenId,
-                error: describeCause(cause),
-              });
-          },
-        )
-        .finally(() => {
-          loading = false;
-        });
-    };
-    load();
-    const timer = setInterval(load, 5000);
+    focusedCamera.current = cameraId;
+    void focusEyeLevelCamera(cameraId, focusScreenId, true).catch((cause) => {
+      if (focusedCamera.current === cameraId) focusedCamera.current = undefined;
+      if (!disposed)
+        setError(
+          t('Eye-level focus adjustment failed: {0}', [describeCause(cause)]),
+        );
+    });
     return () => {
       disposed = true;
-      clearInterval(timer);
     };
-  }, [api, cameraId, firstScreenId, busyBatch]);
+  }, [cameraId, focusScreenId, disabled, busyBatch]);
   const perform = async (work: () => Promise<unknown>) => {
     setWorking(true);
     setError(undefined);
@@ -598,34 +507,66 @@ export const CalibrationBatchPanel = forwardRef<
       if (mounted.current) setWorking(false);
     }
   };
-  const openPlan = () =>
-    void perform(async () => {
-      if (!cameraId) throw new Error(t('Select the main camera first.'));
-      const next = await api.calibrationBatchPlan(cameraId, firstScreenId);
-      if (!mounted.current) return;
-      setPlan(next);
-      setHorizontalConfirmed(false);
-      setManualAcceptance(false);
-    });
-  useImperativeHandle(
-    ref,
-    () => ({
-      open: () => {
-        if (disabled || working || debugging || !cameraId) return;
-        openPlan();
-      },
-    }),
-    [disabled, working, debugging, cameraId, firstScreenId],
-  );
+  const openPlan = () => {
+    if (!cameraId || disabled || busyBatch || working || planRequest.current)
+      return;
+    const request = new AbortController();
+    planRequest.current = request;
+    setError(undefined);
+    const current = () =>
+      mounted.current &&
+      !request.signal.aborted &&
+      latest.current.api === api &&
+      latest.current.cameraId === cameraId &&
+      latest.current.firstScreenId === firstScreenId;
+    void (async () => {
+      try {
+        const next = await api.calibrationBatchPlan(
+          cameraId,
+          firstScreenId,
+          request.signal,
+        );
+        if (!current()) return;
+        if (!next.postponeBoundary)
+          throw new Error(t('The requested batch plan is unavailable.'));
+        setReview({ plan: next, api, firstScreenId });
+        setConfirmedPlan(undefined);
+        setManualAcceptance(false);
+      } catch (cause) {
+        if (current()) setError(describeCause(cause));
+      } finally {
+        if (planRequest.current === request) planRequest.current = undefined;
+      }
+    })();
+  };
+  useImperativeHandle(ref, () => ({ open: openPlan }), [
+    api,
+    disabled,
+    working,
+    busyBatch,
+    cameraId,
+    firstScreenId,
+  ]);
   const closePlan = () => {
     if (submittingStart.current) return;
+    planRequest.current?.abort();
     preflight.current?.abort();
-    setPlan(undefined);
+    setReview(undefined);
+    setConfirmedPlan(undefined);
   };
   const start = () =>
     void perform(async () => {
       if (preflight.current) return;
-      if (!plan || !cameraId)
+      if (
+        !plan ||
+        !cameraId ||
+        plan.cameraId !== cameraId ||
+        disabled ||
+        busyBatch ||
+        !setupConfirmed ||
+        plan.motionBlockedReason ||
+        planRequest.current
+      )
         throw new Error(
           t('Review the calibration plan again before starting.'),
         );
@@ -641,7 +582,15 @@ export const CalibrationBatchPanel = forwardRef<
           backup,
           abort.signal,
         );
-        if (abort.signal.aborted || !mounted.current) return;
+        if (
+          abort.signal.aborted ||
+          !mounted.current ||
+          latest.current.api !== api ||
+          latest.current.cameraId !== cameraId ||
+          latest.current.firstScreenId !== firstScreenId ||
+          latest.current.disabled
+        )
+          return;
         if (!checked.ok)
           throw new Error(
             t(
@@ -671,6 +620,8 @@ export const CalibrationBatchPanel = forwardRef<
           planVersion: plan.version,
           cameraId,
           firstScreenId,
+          postponeBoundary: true,
+          routeClearConfirmed: true,
           auto: true,
           horizontalConfirmed: true,
           compliantSetupConfirmed: true,
@@ -681,7 +632,8 @@ export const CalibrationBatchPanel = forwardRef<
           startWithBackup: checked.usingBackup,
           ...(manualAcceptance ? { acceptance: 'manual' as const } : {}),
         });
-        setPlan(undefined);
+        setReview(undefined);
+        setConfirmedPlan(undefined);
       } catch (error) {
         if (!abort.signal.aborted) throw error;
       } finally {
@@ -731,6 +683,7 @@ export const CalibrationBatchPanel = forwardRef<
       ),
   );
   const isActive = active(batch);
+  const visibleError = error ?? (isActive ? undefined : readError);
   const visionRecovery =
     isActive &&
     batch?.status !== 'stopping' &&
@@ -739,39 +692,40 @@ export const CalibrationBatchPanel = forwardRef<
       : undefined;
   const waitingForBatchOperatorInput =
     batch?.status === 'waiting' && !visionRecovery;
-  const compactQueue = isActive && Boolean(actionTarget);
+  const compactQueue = isActive && Boolean(actionTarget || stopTarget);
   const parkingInProgress = parkingOnly && batch?.status === 'running';
-  const runningNote = parkingInProgress
-    ? t('Checking phone pages and finding the shared Safe Position')
-    : compactQueue &&
-        batch?.referenceGuidance?.screenId === row?.deviceId &&
-        row?.note === 'Finding the screen reference position'
-      ? undefined
-      : row?.note && t(row.note);
   const stopButton = isActive && (
     <Button danger className="calib-danger" onClick={() => command('stop')}>
       {t('Stop batch')}
     </Button>
   );
   const showQueue = Boolean(batch && (busyBatch || showBatchResults));
+  const showCompleted =
+    batch?.status === 'completed' && batch.cameraId === cameraId && showQueue;
+  const refreshingCompletedScreens =
+    showCompleted && screenStatesBatchId !== batch?.id;
   const canChooseFirstScreen = Boolean(selectableScreenIds?.length);
-  const currentPreview =
-    previewPlan?.cameraId === cameraId &&
-    previewPlan?.firstScreenId === firstScreenId
-      ? previewPlan
-      : undefined;
-  const plannedScreens = currentPreview?.plan?.screens;
-  const plannedPositions = new Map<string, number>(
-    plannedScreens?.map((screen, index) => [screen.screenId, index]),
+  const modelConfigured = Boolean(plan && loadVlmModelSettings());
+  const mappingRequiredIds = new Set(
+    screens
+      .filter(({ status }) => status === 'mapping-required')
+      .map(({ screenId }) => screenId),
   );
-  if (!plannedScreens && canChooseFirstScreen && firstScreenId)
+  const batchItems = batch?.items ?? [];
+  const completedItems = new Map(
+    (showCompleted ? batchItems : []).map((item) => [item.screenId, item]),
+  );
+  const order = plan?.screens ?? (showQueue ? batchItems : []);
+  const plannedPositions = new Map<string, number>(
+    order.map((screen, index) => [screen.screenId, index]),
+  );
+  if (!order.length && canChooseFirstScreen && firstScreenId)
     plannedPositions.set(firstScreenId, 0);
   const plannedPosition = (id: string) =>
     plannedPositions.get(id) ?? plannedPositions.size;
   const orderedScreens = [...screens].sort(
     (a, b) => plannedPosition(a.screenId) - plannedPosition(b.screenId),
   );
-  const batchItems = batch?.items ?? [];
   const recordedItems = batchItems.filter(
     (item) => item.runIds.length > 0 || Boolean(item.qualityWarnings?.length),
   );
@@ -792,6 +746,40 @@ export const CalibrationBatchPanel = forwardRef<
       ))}
     </>
   );
+  const completedRunDetails = (
+    item: CalibrationBatchState['items'][number],
+  ) => {
+    const hasHistory =
+      item.attempts > 0 ||
+      item.runIds.length > 0 ||
+      Boolean(item.note && !item.status.startsWith('awaiting-'));
+    if (
+      !hasHistory &&
+      !item.qualityWarnings?.length &&
+      !item.markerProbeShadow &&
+      !item.error
+    )
+      return null;
+    return (
+      <>
+        <MarkerProbeNote result={item.markerProbeShadow} />
+        {item.error && (
+          <div className="robot-batch-error">
+            {calibrationErrorText(item.error)}
+          </div>
+        )}
+        {item.qualityWarnings && item.qualityWarnings.length > 0 && (
+          <BatchQualityPopover warnings={item.qualityWarnings} />
+        )}
+        {hasHistory && (
+          <div className="robot-batch-history">
+            <strong>{t('Run history')}</strong>
+            {runHistory(item)}
+          </div>
+        )}
+      </>
+    );
+  };
   const savedCount = batchItems.filter(
     (item) => item.status === 'completed',
   ).length;
@@ -826,18 +814,74 @@ export const CalibrationBatchPanel = forwardRef<
               expectedSource: undefined,
             }
           : screen;
-        const status = screenStatus(effective);
+        const item = completedItems.get(screen.screenId);
+        const history = item && completedRunDetails(item);
+        const awaitingScreenState =
+          item?.status === 'completed' && refreshingCompletedScreens;
+        const calibrationSaved =
+          item?.status === 'completed' &&
+          (awaitingScreenState ||
+            (effective.status === 'ready' &&
+              effective.calibrationProfileId &&
+              effective.calibrationProfileId === item.calibrationProfileId));
+        const status =
+          item?.status === 'skipped'
+            ? { tone: 'idle', label: t('Skipped') }
+            : calibrationSaved
+              ? { tone: 'ok', label: t('Calibration saved') }
+              : screenStatus(effective);
         const position = plannedPositions.get(screen.screenId);
-        const startsHere =
-          position !== undefined && plannedScreens?.[position]?.startsHere;
         const selected = screen.screenId === firstScreenId;
+        const startPosition = !awaitingScreenState &&
+          effective.expectedCenterMm && (
+            <Typography.Text type="secondary">
+              {t('Expected stylus start: X {0} mm / Y {1} mm', [
+                effective.expectedCenterMm.x.toFixed(1),
+                effective.expectedCenterMm.y.toFixed(1),
+              ])}
+              {effective.expectedSource === 'estimate'
+                ? ` · ${t('Estimate')}`
+                : ''}
+            </Typography.Text>
+          );
+        const deleteCalibration = !awaitingScreenState &&
+          !deleted &&
+          calibrationProfileId &&
+          !busyBatch &&
+          !working &&
+          !disabled && (
+            <Popconfirm
+              cancelText={t('Cancel')}
+              description={t(
+                'The record stays in history but stops being active; the screen returns to uncalibrated.',
+              )}
+              okButtonProps={{ danger: true }}
+              okText={t('Delete')}
+              onConfirm={() =>
+                void perform(async () => {
+                  await api.deleteCalibration(calibrationProfileId);
+                  setDeletedCalibrations((previous) => [
+                    ...previous,
+                    calibrationProfileId,
+                  ]);
+                  await latest.current.onChanged?.();
+                })
+              }
+              title={t('Delete this calibration?')}
+            >
+              <Button danger size="small" type="link">
+                {t('Delete calibration')}
+              </Button>
+            </Popconfirm>
+          );
         return (
           <div
             className={`robot-calibration-screen${selected ? ' is-current' : ''}`}
             key={screen.screenId}
           >
             <div className="robot-calibration-screen-heading">
-              {(canChooseFirstScreen || plannedPositions.size > 1) &&
+              {!showCompleted &&
+                (canChooseFirstScreen || plannedPositions.size > 1) &&
                 position !== undefined && (
                   <span className="robot-batch-index">{position + 1}</span>
                 )}
@@ -868,57 +912,66 @@ export const CalibrationBatchPanel = forwardRef<
                   </Button>
                 ))}
             </div>
-            {startsHere && plannedPositions.size > 1 && (
-              <Typography.Text type="secondary">
-                {t('Starts here')}
-              </Typography.Text>
+            {showCompleted ? (
+              (history || startPosition || deleteCalibration) && (
+                <details>
+                  <summary>{t('Screen Details')}</summary>
+                  <div className="robot-calibration-screen-details">
+                    {history}
+                    {startPosition}
+                    {deleteCalibration}
+                  </div>
+                </details>
+              )
+            ) : (
+              <>
+                {startPosition && (
+                  <details>
+                    <summary>{t('Start Position')}</summary>
+                    {startPosition}
+                  </details>
+                )}
+                {deleteCalibration}
+              </>
             )}
-            {effective.expectedCenterMm && (
-              <details>
-                <summary>{t('Start Position')}</summary>
-                <Typography.Text type="secondary">
-                  {t('Expected stylus start: X {0} mm / Y {1} mm', [
-                    effective.expectedCenterMm.x.toFixed(1),
-                    effective.expectedCenterMm.y.toFixed(1),
-                  ])}
-                  {effective.expectedSource === 'estimate'
-                    ? ` · ${t('Estimate')}`
-                    : ''}
-                </Typography.Text>
-              </details>
-            )}
-            {!deleted &&
-              calibrationProfileId &&
-              !busyBatch &&
-              !working &&
-              !disabled && (
-                <Popconfirm
-                  cancelText={t('Cancel')}
-                  description={t(
-                    'The record stays in history but stops being active; the screen returns to uncalibrated.',
-                  )}
-                  okButtonProps={{ danger: true }}
-                  okText={t('Delete')}
-                  onConfirm={() =>
-                    void perform(async () => {
-                      await api.deleteCalibration(calibrationProfileId);
-                      setDeletedCalibrations((previous) => [
-                        ...previous,
-                        calibrationProfileId,
-                      ]);
-                      await latest.current.onChanged?.();
-                    })
-                  }
-                  title={t('Delete this calibration?')}
-                >
-                  <Button danger size="small" type="link">
-                    {t('Delete calibration')}
-                  </Button>
-                </Popconfirm>
-              )}
           </div>
         );
       })}
+      {[...completedItems.values()]
+        .filter(
+          (item) => !screens.some(({ screenId }) => screenId === item.screenId),
+        )
+        .map((item) => {
+          const history = completedRunDetails(item);
+          return (
+            <div className="robot-calibration-screen" key={item.screenId}>
+              <div className="robot-calibration-screen-heading">
+                <div className="robot-calibration-screen-identity">
+                  <Typography.Text strong title={item.name}>
+                    {item.name}
+                  </Typography.Text>
+                  <span
+                    className={`calib-tag calib-tag--${itemTone(item.status)}`}
+                  >
+                    {t(
+                      item.status === 'completed'
+                        ? 'Calibration saved'
+                        : (itemLabels[item.status] ?? item.status),
+                    )}
+                  </span>
+                </div>
+              </div>
+              {history && (
+                <details>
+                  <summary>{t('Screen Details')}</summary>
+                  <div className="robot-calibration-screen-details">
+                    {history}
+                  </div>
+                </details>
+              )}
+            </div>
+          );
+        })}
     </div>
   );
   return (
@@ -928,10 +981,12 @@ export const CalibrationBatchPanel = forwardRef<
     >
       {stopTarget && stopButton && createPortal(stopButton, stopTarget)}
       <div className="robot-calibration-batch-summary">
-        <Typography.Text>
-          {canChooseFirstScreen && !showQueue
-            ? t('Calibration order')
-            : t('{0} screens detected', [String(screens.length)])}
+        <Typography.Text strong={showCompleted}>
+          {showCompleted
+            ? t('Batch results')
+            : canChooseFirstScreen && !showQueue
+              ? t('Calibration order')
+              : t('{0} screens detected', [String(screens.length)])}
         </Typography.Text>
         {showQueue && !isActive && (
           <Button
@@ -948,21 +1003,32 @@ export const CalibrationBatchPanel = forwardRef<
           </Button>
         )}
       </div>
-      {batch && showQueue && (
+      {batch && showQueue && !showCompleted && (
         <div className="robot-calibration-batch-queue">
           <div className="robot-batch-head">
             <strong>
               {t(isActive ? 'Calibration batch' : 'Batch results')}
             </strong>
-            <span className={`calib-tag calib-tag--${itemTone(batch.status)}`}>
-              {t(batch.samplingMode === 'slide' ? 'Fast' : 'Regular')} ·{' '}
-              {t(
-                parkingOnly && batch.status === 'failed'
-                  ? 'Screen calibration results saved'
-                  : (itemLabels[batch.status] ?? batch.status),
-              )}
-            </span>
+            {!compactQueue && (
+              <span
+                className={`calib-tag calib-tag--${itemTone(batch.status)}`}
+              >
+                {t(batch.samplingMode === 'slide' ? 'Fast' : 'Regular')} ·{' '}
+                {t(
+                  parkingOnly && batch.status === 'failed'
+                    ? 'Screen calibration results saved'
+                    : (itemLabels[batch.status] ?? batch.status),
+                )}
+              </span>
+            )}
           </div>
+          {isActive && !compactQueue && batch.postponeBoundary && (
+            <Typography.Text type="secondary">
+              {t(
+                'Camera-side boundaries will be fitted after screen calibration.',
+              )}
+            </Typography.Text>
+          )}
           {isActive && row && !parkingOnly && !stopTarget && (
             <Typography.Text aria-live="polite">
               {t('Screen {0} of {1}', [
@@ -1018,7 +1084,10 @@ export const CalibrationBatchPanel = forwardRef<
                   />
                   {index === batch.currentIndex &&
                     item.status === 'exploring' &&
-                    item.progress?.message && (
+                    item.progress?.message &&
+                    (!compactQueue ||
+                      item.progress.phase.startsWith('recovering') ||
+                      item.progress.phase.startsWith('retrying')) && (
                       <div className="robot-batch-note">
                         {recoveryLabels[item.progress.phase] &&
                           `${t(recoveryLabels[item.progress.phase])} `}
@@ -1059,7 +1128,12 @@ export const CalibrationBatchPanel = forwardRef<
                   {t(
                     item.status === 'completed'
                       ? 'Calibration saved'
-                      : (itemLabels[item.status] ?? item.status),
+                      : item.status === 'awaiting-placement' &&
+                          batch.postponeBoundary
+                        ? item.placementFallback === 'reference'
+                          ? 'Landing unconfirmed'
+                          : 'Travel clearance unconfirmed'
+                        : (itemLabels[item.status] ?? item.status),
                   )}
                 </span>
               </li>
@@ -1102,7 +1176,11 @@ export const CalibrationBatchPanel = forwardRef<
               </Button>
             </Popover>
           )}
-          {parkingInProgress && !compactQueue && <output>{runningNote}</output>}
+          {parkingInProgress && !compactQueue && (
+            <output>
+              {t('Checking phone pages and finding the shared Safe Position')}
+            </output>
+          )}
           {sharedParkingPending && (
             <Typography.Text type="warning" strong>
               {t('Shared Safe Position pending')}
@@ -1122,11 +1200,6 @@ export const CalibrationBatchPanel = forwardRef<
           )}
           <BatchActions target={isActive ? actionTarget : null}>
             {!stopTarget && stopButton}
-            {compactQueue && runningNote && (
-              <Typography.Paragraph className="robot-batch-action-note">
-                {runningNote}
-              </Typography.Paragraph>
-            )}
             {visionRecovery?.status === 'waiting' && (
               <>
                 <Button
@@ -1137,12 +1210,14 @@ export const CalibrationBatchPanel = forwardRef<
                 >
                   {t('Continue waiting for vision')}
                 </Button>
-                <Button
-                  disabled={working}
-                  onClick={() => command('manual-vision-reference')}
-                >
-                  {t('Place stylus manually')}
-                </Button>
+                {!batch.postponeBoundary && (
+                  <Button
+                    disabled={working}
+                    onClick={() => command('manual-vision-reference')}
+                  >
+                    {t('Place stylus manually')}
+                  </Button>
+                )}
               </>
             )}
             {waitingForBatchOperatorInput &&
@@ -1165,14 +1240,21 @@ export const CalibrationBatchPanel = forwardRef<
               )}
             {waitingForBatchOperatorInput &&
               row?.status === 'awaiting-placement' &&
-              (row.placementFallback === 'clearance' ? (
+              (batch.postponeBoundary ||
+              row.placementFallback === 'clearance' ? (
                 <Button
                   type="primary"
                   className="calib-primary"
                   disabled={working}
                   onClick={() => command('retry')}
                 >
-                  {t('Retry current screen and continue')}
+                  {t(
+                    batch.postponeBoundary
+                      ? row.placementFallback === 'reference'
+                        ? 'Retry reference positioning'
+                        : 'Retry the two-camera clearance check'
+                      : 'Retry current screen and continue',
+                  )}
                 </Button>
               ) : (
                 <Button
@@ -1185,6 +1267,7 @@ export const CalibrationBatchPanel = forwardRef<
                 </Button>
               ))}
             {!visionRecovery &&
+              !batch.postponeBoundary &&
               row?.placementFallback === 'clearance' &&
               !parkingOnly &&
               !debugging &&
@@ -1199,9 +1282,9 @@ export const CalibrationBatchPanel = forwardRef<
               )}
             {waitingForBatchOperatorInput &&
               row &&
-              ['awaiting-placement', 'awaiting-acceptance'].includes(
-                row.status,
-              ) && (
+              (row.status === 'awaiting-acceptance' ||
+                (row.status === 'awaiting-placement' &&
+                  (!batch.postponeBoundary || dragMode))) && (
                 <div className="robot-drag-switch">
                   <span>{t('Drag Mode')}</span>
                   <Switch
@@ -1296,13 +1379,9 @@ export const CalibrationBatchPanel = forwardRef<
           </BatchActions>
         </div>
       )}
-      {!busyBatch && (
-        <BoundaryPreview
-          plan={currentPreview?.plan}
-          error={currentPreview?.error}
-        />
-      )}
-      {compactQueue ? null : showQueue ? (
+      {compactQueue ? null : showCompleted ? (
+        screenList
+      ) : showQueue ? (
         <details>
           <summary>
             {t(canChooseFirstScreen ? 'Calibration order' : 'Screen Details')}
@@ -1312,14 +1391,15 @@ export const CalibrationBatchPanel = forwardRef<
       ) : (
         screenList
       )}
-      {error &&
+      {visibleError &&
         !(
           showQueue &&
-          (batch?.error === error ||
-            batch?.items.some((item) => item.error === error))
+          !showCompleted &&
+          (batch?.error === visibleError ||
+            batch?.items.some((item) => item.error === visibleError))
         ) && (
           <Typography.Paragraph type="danger" role="alert">
-            {calibrationErrorText(error)}
+            {calibrationErrorText(visibleError)}
           </Typography.Paragraph>
         )}
       <details hidden={compactQueue}>
@@ -1473,11 +1553,18 @@ export const CalibrationBatchPanel = forwardRef<
             </Button>
             <Button
               type="primary"
-              disabled={!horizontalConfirmed || working}
+              disabled={
+                !setupConfirmed ||
+                !modelConfigured ||
+                disabled ||
+                busyBatch ||
+                working ||
+                Boolean(plan?.motionBlockedReason)
+              }
               loading={working}
               onClick={start}
             >
-              {t('Start automatic calibration')}
+              {t('Start calibration')}
             </Button>
           </Space>
         }
@@ -1485,9 +1572,10 @@ export const CalibrationBatchPanel = forwardRef<
         maskClosable={!isSubmittingStart}
         onCancel={closePlan}
         open={Boolean(plan)}
-        title={t('Review batch plan')}
+        title={t('Calibrate multiple screens')}
+        width={440}
       >
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
           {error && (
             <Alert
               type="error"
@@ -1495,75 +1583,61 @@ export const CalibrationBatchPanel = forwardRef<
               message={calibrationErrorText(error)}
             />
           )}
-          <Typography.Text strong>
-            {t('Batch plan · {0} screens', [plan?.screens.length ?? 0])}
-          </Typography.Text>
-          <BoundaryPreview plan={plan} />
+          {plan?.motionBlockedReason && (
+            <Alert
+              type="warning"
+              showIcon
+              message={t(plan.motionBlockedReason)}
+            />
+          )}
+          {!modelConfigured && (
+            <Alert
+              type="warning"
+              showIcon
+              message={t('Complete the VLM model settings first.')}
+            />
+          )}
           {plan?.screens.some(({ screenId }) =>
-            screens.some(
-              (screen) =>
-                screen.screenId === screenId &&
-                screen.status === 'mapping-required',
-            ),
+            mappingRequiredIds.has(screenId),
           ) && (
             <Alert
               type="warning"
               showIcon
-              message={t(
-                'Open all calibration pages and keep them fullscreen before starting.',
-              )}
+              message={t('Open the calibration pages fullscreen.')}
             />
           )}
-          <ol>
-            {plan?.screens.map((screen) => {
-              const liveScreen = screens.find(
-                ({ screenId }) => screenId === screen.screenId,
-              );
-              const status =
-                liveScreen?.status === 'mapping-required'
-                  ? screenStatus(liveScreen)
-                  : calibrationStatus(
-                      screen.calibrated,
-                      screen.cameraMappingChanged,
-                    );
-              return (
-                <li key={screen.screenId}>
-                  <Typography.Text strong={screen.startsHere}>
-                    {screen.name}
-                  </Typography.Text>{' '}
-                  <span className={`calib-tag calib-tag--${status.tone}`}>
-                    {status.label}
-                  </span>
-                  {screen.startsHere && (
-                    <Tag color="blue">{t('Starts here')}</Tag>
-                  )}
-                  {screen.expectedCenterMm && (
-                    <div>
-                      <Typography.Text type="secondary">
-                        {t('Expected stylus start: X {0} mm / Y {1} mm', [
-                          screen.expectedCenterMm.x.toFixed(1),
-                          screen.expectedCenterMm.y.toFixed(1),
-                        ])}
-                      </Typography.Text>
-                    </div>
+          <div>
+            <Typography.Text strong>{t('Calibration order')}</Typography.Text>
+            <ol className="robot-batch-plan-order">
+              {plan?.screens.map(({ screenId, name }) => (
+                <li key={screenId}>
+                  {name}
+                  {mappingRequiredIds.has(screenId) && (
+                    <span className="calib-tag calib-tag--warn">
+                      {t('Page mapping required')}
+                    </span>
                   )}
                 </li>
-              );
-            })}
-          </ol>
+              ))}
+            </ol>
+          </div>
           <Checkbox
-            checked={horizontalConfirmed}
-            onChange={(event) => setHorizontalConfirmed(event.target.checked)}
+            disabled={working || Boolean(plan?.motionBlockedReason)}
+            checked={setupConfirmed}
+            onChange={(event) =>
+              setConfirmedPlan(event.target.checked ? plan : undefined)
+            }
           >
             {t(
-              'All screens are fixed horizontally and the tool has elastic compliance.',
+              'I confirm the screens are level and fixed, the stylus tip is compliant, and the whole-arm approach, transfer and return paths are clear.',
             )}
           </Checkbox>
           <Checkbox
+            disabled={working}
             checked={manualAcceptance}
             onChange={(event) => setManualAcceptance(event.target.checked)}
           >
-            {t('Pause for acceptance on each screen')}
+            {t('Review each screen')}
           </Checkbox>
         </Space>
       </Modal>

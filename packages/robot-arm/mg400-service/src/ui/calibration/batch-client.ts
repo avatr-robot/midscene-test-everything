@@ -28,11 +28,20 @@ export class BatchClient {
   calibrationBatch(signal?: AbortSignal) {
     return this.request<CalibrationBatchState | null>('read', {}, signal);
   }
-  calibrationBatchPlan(cameraId: string, firstScreenId?: string) {
-    return this.request<CalibrationBatchPlan>('plan', {
-      cameraId,
-      ...(firstScreenId ? { firstScreenId } : {}),
-    });
+  calibrationBatchPlan(
+    cameraId: string,
+    firstScreenId?: string,
+    signal?: AbortSignal,
+  ) {
+    return this.request<CalibrationBatchPlan>(
+      'plan',
+      {
+        cameraId,
+        ...(firstScreenId ? { firstScreenId } : {}),
+        postponeBoundary: true,
+      },
+      signal,
+    );
   }
   screens(signal?: AbortSignal) {
     return this.request<WorkstationScreenState[]>('screens', {}, signal);
@@ -89,13 +98,15 @@ export class BatchClient {
     cameraId: string;
     planVersion: string;
     firstScreenId?: string;
+    postponeBoundary: true;
+    routeClearConfirmed: true;
     auto: true;
     horizontalConfirmed: true;
     compliantSetupConfirmed?: true;
     samplingMode?: CalibrationBatchSamplingMode;
     acceptance?: 'manual';
     drawLogo?: boolean;
-    referenceModel?: VlmModelSettings;
+    referenceModel: VlmModelSettings;
     referenceBackupModel?: VlmModelSettings;
     startWithBackup?: boolean;
   }) {

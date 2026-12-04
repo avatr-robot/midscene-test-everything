@@ -350,18 +350,16 @@ export function CalibrationPositionMarkers({
         );
         const name = boundaryName(
           line,
-          view === 'eye-level' || drawn.length > 1,
+          view === 'eye-level' ||
+            drawn.length > 1 ||
+            line.cameraPositionVerified === true,
         );
-        const named = line.cameraPositionVerified
-          ? t('{0} · direction verified', [name])
-          : name;
         const estimated = line.estimated === true && !anchor.outside;
-        const text = t('{0} · estimated', [named]);
         const label = anchor.outside
-          ? t('{0} · outside frame', [named])
+          ? t('{0} · outside frame', [name])
           : estimated
-            ? text
-            : named;
+            ? t('{0} · estimated', [name])
+            : name;
         const right = anchor.x > width / 2;
         return (
           <text

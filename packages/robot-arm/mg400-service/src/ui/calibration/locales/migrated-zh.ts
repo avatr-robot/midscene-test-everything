@@ -199,8 +199,6 @@ const teachingBoundaryZh: Record<string, string> = {
     '本次按以下顺序依次标定；第一块是触控笔当前所在的屏幕。',
   Calibrated: '已标定',
   'Not calibrated': '未标定',
-  'Starts here': '从这里开始',
-  'Pause for acceptance on each screen': '每块屏幕等待人工验收',
   'Automatic transfer between screens uses the swept area below. Check the whole arm, cables and fixtures before starting.':
     '屏幕之间会自动转场，使用下方扫掠范围。开始前请检查整条机械臂、线缆和支架。',
   'Confirm the fixed horizontal installation before the automatic batch':

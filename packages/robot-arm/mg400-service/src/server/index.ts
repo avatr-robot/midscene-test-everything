@@ -949,6 +949,8 @@ export async function startPlaygroundHost({
         const batch = devices.batch;
         const current = batch.read();
         const otherCamera = current && current.cameraId !== input.cameraId;
+        // Explicit false is the compatibility opt-in for the deprecated pre-probe plan.
+        const postponeBoundary = input.postponeBoundary !== false;
         if (input.action === 'read')
           return send(200, otherCamera ? null : current);
         if (input.action === 'plan')
@@ -959,6 +961,7 @@ export async function startPlaygroundHost({
               typeof input.firstScreenId === 'string'
                 ? input.firstScreenId
                 : undefined,
+              postponeBoundary,
             ),
           );
         if (input.action === 'screens')
@@ -983,7 +986,7 @@ export async function startPlaygroundHost({
           }
         }
         if (input.action === 'start')
-          return send(200, await batch.start(input));
+          return send(200, await batch.start({ ...input, postponeBoundary }));
         if (input.action === 'check-model') {
           const abort = new AbortController();
           const cancel = () => abort.abort();

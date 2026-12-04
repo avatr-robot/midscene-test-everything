@@ -1,10 +1,15 @@
-import type { CalibrationPreviewPositions } from '@midscene/robotics-shared/assisted-contracts';
 import type {
+  AssistedCalibrationState,
   CalibrationBatchState,
+  CalibrationBoundaryOverlay,
+  CalibrationMotionPreview,
+  CalibrationPreviewPositions,
   CalibrationReferenceGuidance,
   DebugLogoDrawingStatus,
+  WebPoint,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
+import { applyHomography } from '@midscene/robotics-shared/camera/vision-geometry';
 import {
   type CameraCorrection,
   SCREEN_DRIFT_DETECTION_ENABLED,
@@ -38,16 +43,22 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import { activateCameraImaging, focusEyeLevelCamera } from '../cameras';
+import { createRawProjection } from '../preview/projection';
 import { useArmTheme } from '../theme';
 import {
   CalibrationPowerButton,
   type Configuration,
 } from './CalibrationPowerButton';
+import {
+  CalibrationRunningStatus,
+  calibrationMotionText,
+} from './CalibrationRunningStatus';
 import { CalibrationSetup } from './CalibrationSetup';
 import { CameraCornerEditor } from './CameraCornerEditor';
 import { CorrectedPreview } from './CorrectedPreview';
@@ -127,6 +138,27 @@ interface BoundScreen {
   previewPositions?: CalibrationPreviewPositions;
 }
 
+function withBoundaryPreview(
+  positions: CalibrationPreviewPositions | undefined,
+  preview: CalibrationPreviewPositions | undefined,
+): CalibrationPreviewPositions | undefined {
+  if (
+    !positions &&
+    !preview?.boundaries?.length &&
+    !preview?.cameraBoundaryLine &&
+    !preview?.verifiedBoundaryPreviewKey &&
+    !preview?.boundaryPreviewDeferred
+  )
+    return;
+  return {
+    ...positions,
+    boundaries: preview?.boundaries,
+    cameraBoundaryLine: preview?.cameraBoundaryLine,
+    verifiedBoundaryPreviewKey: preview?.verifiedBoundaryPreviewKey,
+    boundaryPreviewDeferred: preview?.boundaryPreviewDeferred,
+  };
+}
+
 function mergeBoundaryPreviews(
   screens: BoundScreen[],
   latest: BoundScreen[],
@@ -139,25 +171,77 @@ function mergeBoundaryPreviews(
   );
   return screens.map((screen) => {
     const updated = latestById.get(screen.id);
-    const preview = updated?.previewPositions;
-    if (
-      screen.cameraId !== cameraId ||
-      !screen.correction ||
-      !updated?.correction ||
-      JSON.stringify(updated.correction) !==
-        JSON.stringify(screen.correction) ||
-      !preview?.boundaries?.length
-    )
-      return screen;
+    if (screen.cameraId !== cameraId) return screen;
+    const mappingMatches =
+      screen.correction &&
+      updated?.correction &&
+      JSON.stringify(updated.correction) === JSON.stringify(screen.correction);
     return {
       ...screen,
-      previewPositions: {
-        ...screen.previewPositions,
-        boundaries: preview.boundaries,
-        cameraBoundaryLine: preview.cameraBoundaryLine,
-      },
+      previewPositions: withBoundaryPreview(
+        screen.previewPositions,
+        mappingMatches ? updated?.previewPositions : undefined,
+      ),
     };
   });
+}
+
+function verifiedBoundaryLines(
+  positions: CalibrationPreviewPositions | undefined,
+  cameraId: string,
+  sideCameraId?: string,
+) {
+  return (positions?.boundaries ?? []).filter(
+    (line) =>
+      line.cameraPositionVerified &&
+      ((line.role === 'overhead' && line.cameraId === cameraId) ||
+        (line.role === 'side' &&
+          sideCameraId &&
+          line.cameraId === sideCameraId)),
+  );
+}
+
+function verifiedBoundaryPreview(
+  screens: BoundScreen[],
+  cameraId: string,
+  sideCameraId?: string,
+) {
+  const mapped = screens
+    .filter((screen) => screen.cameraId === cameraId && screen.correction)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const source = mapped.find(
+    (screen) => screen.previewPositions?.verifiedBoundaryPreviewKey,
+  );
+  const key = source?.previewPositions?.verifiedBoundaryPreviewKey;
+  const frame = source?.correction;
+  const lines = new Map<string, CalibrationBoundaryOverlay>();
+  for (const screen of mapped) {
+    if (
+      !frame ||
+      !screen.correction ||
+      screen.correction.sourceWidth !== frame.sourceWidth ||
+      screen.correction.sourceHeight !== frame.sourceHeight ||
+      screen.previewPositions?.verifiedBoundaryPreviewKey !== key
+    )
+      continue;
+    for (const line of verifiedBoundaryLines(
+      screen.previewPositions,
+      cameraId,
+      sideCameraId,
+    )) {
+      if (line.role && !lines.has(line.role)) lines.set(line.role, line);
+    }
+  }
+  return {
+    scope: JSON.stringify([
+      cameraId,
+      sideCameraId,
+      key,
+      mapped.map(({ id, correction }) => [id, correction]),
+    ]),
+    frame,
+    boundaries: [...lines.values()],
+  };
 }
 
 interface SingleStatus {
@@ -237,6 +321,7 @@ function GuidedContent({
   const previousHeight = useRef({ flow: 0, footer: 0 });
   const [screens, setScreens] = useState<BoundScreen[]>([]);
   const [states, setStates] = useState<WorkstationScreenState[]>([]);
+  const [screenStatesBatchId, setScreenStatesBatchId] = useState<string>();
   const [screenListError, setScreenListError] = useState<string>();
   const [error, setError] = useState<string>();
   const [mappingError, setMappingError] = useState<string>();
@@ -283,8 +368,22 @@ function GuidedContent({
   }>();
   const [applying, setApplying] = useState(false);
   const [batch, setBatch] = useState<CalibrationBatchState | null>();
-  const [referenceGuidance, setReferenceGuidance] =
-    useState<CalibrationReferenceGuidance>();
+  const [batchPollError, setBatchPollError] = useState<string>();
+  const batchPollSequence = useRef(0);
+  const acceptBatchSnapshot = useCallback(
+    (
+      snapshot: CalibrationBatchState | null | undefined,
+      readError?: string,
+    ) => {
+      batchPollSequence.current++;
+      if (snapshot !== undefined) setBatch(snapshot);
+      setBatchPollError(readError);
+    },
+    [],
+  );
+  const referenceGuidance =
+    batch?.cameraId === cameraId ? batch?.referenceGuidance : undefined;
+  const previousReferenceGuidance = useRef<CalibrationReferenceGuidance>();
   const boundaryPreviewRequest = useRef<AbortController>();
   const screensRequestSequence = useRef(0);
   const latestScreensSnapshot = useRef(0);
@@ -316,21 +415,18 @@ function GuidedContent({
       })
       .catch(() => undefined);
   }, [cameraId]);
-  const updateReferenceGuidance = useCallback(
-    (next?: CalibrationReferenceGuidance) => {
-      setReferenceGuidance(next);
-      if (
-        referenceGuidance?.phase === 'probing-camera-sides' &&
-        next &&
-        next.screenId === referenceGuidance.screenId &&
-        !['probing-camera-sides', 'manual-placement', 'failed'].includes(
-          next.phase,
-        )
+  useEffect(() => {
+    const previous = previousReferenceGuidance.current;
+    previousReferenceGuidance.current = referenceGuidance;
+    if (
+      previous?.phase === 'probing-camera-sides' &&
+      referenceGuidance?.screenId === previous.screenId &&
+      !['probing-camera-sides', 'manual-placement', 'failed'].includes(
+        referenceGuidance.phase,
       )
-        refreshBoundaryPreviews();
-    },
-    [referenceGuidance, refreshBoundaryPreviews],
-  );
+    )
+      refreshBoundaryPreviews();
+  }, [referenceGuidance, refreshBoundaryPreviews]);
   const batchRunning = Boolean(
     batch && ['running', 'waiting', 'stopping'].includes(batch.status),
   );
@@ -560,6 +656,7 @@ function GuidedContent({
       ]);
       signal.throwIfAborted();
       if (stale()) return;
+      const batchSequence = batchPollSequence.current;
       const [running, status] = await Promise.allSettled([
         batchClient.calibrationBatch(signal),
         markerRequest<SingleStatus>(`${target}/status`, undefined, signal),
@@ -616,7 +713,11 @@ function GuidedContent({
           setStep(3);
         }
       }
-      if (running.status === 'fulfilled') setBatch(running.value);
+      if (
+        running.status === 'fulfilled' &&
+        batchSequence === batchPollSequence.current
+      )
+        setBatch(running.value);
       const singleStatus =
         status.status === 'fulfilled' ? status.value : undefined;
       if (!singleStatus || startingSingle.current || cancellingSingle.current)
@@ -817,6 +918,10 @@ function GuidedContent({
       : waitingForScreen
         ? 1500
         : 10_000;
+  const completedScreenListBatchId =
+    batch?.status === 'completed' && batch.cameraId === cameraId
+      ? batch.id
+      : undefined;
   useEffect(() => {
     setScreenListError(undefined);
     if (step !== 3 || screenListInterval === undefined) return;
@@ -833,6 +938,7 @@ function GuidedContent({
         if (!abort.signal.aborted) {
           failures = 0;
           setStates(nextStates);
+          setScreenStatesBatchId(completedScreenListBatchId);
           setScreenListError(undefined);
         }
       } catch (cause) {
@@ -863,6 +969,7 @@ function GuidedContent({
     step,
     selectedId,
     screenListInterval,
+    completedScreenListBatchId,
     batch?.status,
     phoneConnected,
     config?.mappingReady,
@@ -932,6 +1039,41 @@ function GuidedContent({
   });
   const sideCamera =
     step === 1 || step === 3 ? dualCameraScreens.data?.sideCamera : undefined;
+  const sideCameraId = sideCamera?.id;
+  const postponedBatch =
+    batch?.cameraId === cameraId && batch.postponeBoundary ? batch : undefined;
+  const verifiedOnly =
+    step === 3 && (multipleScreens || Boolean(postponedBatch));
+  const verifiedPreview = useMemo(
+    () => verifiedBoundaryPreview(screens, cameraId, sideCameraId),
+    [screens, cameraId, sideCameraId],
+  );
+  const [heldBoundaryPreview, setHeldBoundaryPreview] = useState<{
+    batchId: string;
+    preview: ReturnType<typeof verifiedBoundaryPreview>;
+  }>();
+  const pendingBoundaryBatchId =
+    postponedBatch?.postCalibrationBoundary === 'pending'
+      ? postponedBatch.id
+      : undefined;
+  useEffect(() => {
+    if (!pendingBoundaryBatchId || !batchRunning || !sideCameraId) return;
+    setHeldBoundaryPreview((held) =>
+      held?.batchId === pendingBoundaryBatchId
+        ? held
+        : { batchId: pendingBoundaryBatchId, preview: verifiedPreview },
+    );
+  }, [pendingBoundaryBatchId, batchRunning, sideCameraId, verifiedPreview]);
+  // Use the same raw-frame projection throughout a batch, even when the
+  // selected screen and its provisional geometry change.
+  const heldPreview =
+    heldBoundaryPreview?.batchId === pendingBoundaryBatchId
+      ? heldBoundaryPreview?.preview
+      : undefined;
+  const displayedBoundaries =
+    heldPreview && heldPreview.scope !== verifiedPreview.scope
+      ? undefined
+      : (heldPreview ?? verifiedPreview);
   const activePreviewTab =
     previewTab === 'side' && !sideCamera ? 'camera' : previewTab;
   const associatingScreens =
@@ -965,30 +1107,46 @@ function GuidedContent({
         if (entry.id === activeId && !outlineBlocked) {
           previewPositions =
             activeConfig?.previewPositions ?? entry.previewPositions;
-          const listedBoundaries = entry.previewPositions?.boundaries;
-          // During sampling the screen list can see a newly saved envelope
-          // before the selected screen's configuration request returns it.
-          if (
+          if (verifiedOnly) {
+            previewPositions = withBoundaryPreview(
+              previewPositions,
+              displayedBoundaries?.frame?.sourceWidth === quad.sourceWidth &&
+                displayedBoundaries.frame.sourceHeight === quad.sourceHeight
+                ? displayedBoundaries
+                : undefined,
+            );
+          } else if (
             step === 3 &&
-            listedBoundaries?.length &&
-            entry.correction?.sourceWidth === quad.sourceWidth &&
-            entry.correction?.sourceHeight === quad.sourceHeight
+            (entry.previewPositions?.boundaries?.length ||
+              entry.previewPositions?.boundaryPreviewDeferred) &&
+            entry.correction &&
+            JSON.stringify(entry.correction) === JSON.stringify(quad)
           )
-            previewPositions = {
-              ...previewPositions,
-              boundaries: listedBoundaries,
-            };
-          if (!previewPositions?.boundaries?.length) {
+            previewPositions = withBoundaryPreview(
+              previewPositions,
+              entry.previewPositions,
+            );
+          if (
+            !verifiedOnly &&
+            !previewPositions?.boundaryPreviewDeferred &&
+            !previewPositions?.boundaries?.length &&
+            !previewPositions?.cameraBoundaryLine
+          ) {
             // A calibrated neighbour can locate the shared limit in this frame.
-            const boundaries = knownScreens.find(
+            const neighborPreview = knownScreens.find(
               (screen) =>
                 screen.id !== activeId &&
                 screen.correction?.sourceWidth === quad.sourceWidth &&
                 screen.correction?.sourceHeight === quad.sourceHeight &&
-                screen.previewPositions?.boundaries?.length,
-            )?.previewPositions?.boundaries;
-            if (boundaries)
-              previewPositions = { ...previewPositions, boundaries };
+                screen.previewPositions?.boundaries?.some(
+                  ({ cameraPositionVerified }) => cameraPositionVerified,
+                ),
+            )?.previewPositions;
+            if (neighborPreview)
+              previewPositions = withBoundaryPreview(
+                previewPositions,
+                neighborPreview,
+              );
           }
         }
         return [
@@ -1018,7 +1176,15 @@ function GuidedContent({
           // Both boundaries use the same camera view as this associated screen.
           previewPositions:
             screen.id === activeId && !outlineBlocked
-              ? match.previewPositions
+              ? verifiedOnly
+                ? withBoundaryPreview(match.previewPositions, {
+                    boundaries: verifiedBoundaryLines(
+                      match.previewPositions,
+                      cameraId,
+                      sideCameraId,
+                    ),
+                  })
+                : match.previewPositions
               : undefined,
           correction: {
             sourceWidth,
@@ -1037,21 +1203,37 @@ function GuidedContent({
   );
   const guidance =
     step === 3 &&
+    !batchPollError &&
     referenceGuidance?.screenId === activeId &&
     batch?.status !== 'stopping' &&
     (batchRunning || referenceGuidance.phase === 'failed')
       ? referenceGuidance
       : undefined;
+  const showLiveMotion =
+    step === 3 &&
+    batch?.cameraId === cameraId &&
+    batch.status === 'running' &&
+    !batchPollError &&
+    !switching &&
+    !guidance?.visionRecovery;
+  const motionPreview = showLiveMotion ? batch?.motionPreview : undefined;
   const motionPhase =
-    !guidance?.visionRecovery &&
+    showLiveMotion &&
     (guidance?.phase === 'moving' || guidance?.phase === 'lifting')
       ? guidance.phase
       : undefined;
   const showReferenceTargets =
-    guidance && guidance.phase !== 'ready' && guidance.phase !== 'failed';
+    showLiveMotion &&
+    guidance &&
+    guidance.phase !== 'ready' &&
+    guidance.phase !== 'failed';
+  const entryPreview = showReferenceTargets
+    ? guidance?.entryPreview
+    : undefined;
   const liveObservation =
     showReferenceTargets &&
     !motionPhase &&
+    !motionPreview &&
     guidance?.phase !== 'manual-placement'
       ? guidance?.observation
       : undefined;
@@ -1059,10 +1241,6 @@ function GuidedContent({
     activeConfig?.correction ?? activeScreen?.correction;
   const activeSideOutline = sideOutlines.find(({ id }) => id === activeId);
   const sideCorrection = activeSideOutline?.correction;
-  const sideBoundaries = activeSideOutline?.previewPositions?.boundaries;
-  const unlabeledSideEstimate = sideBoundaries?.some(
-    ({ estimated }) => !estimated,
-  );
   const landing = liveObservation?.landing;
   const showLandingPoint = Boolean(landing?.point && !landing.issue);
   const overheadReference = {
@@ -1080,7 +1258,7 @@ function GuidedContent({
     sideCorrection && sideCamera && sideReference,
   ];
   const hasReferenceCenter = Boolean(
-    overheadCorrection ||
+    (overheadCorrection && !entryPreview && !motionPreview?.overhead) ||
       (sideCorrection && sideCamera && sideReference.center),
   );
   const hasReferenceTip = referenceViews.some((view) => view?.tip);
@@ -1091,6 +1269,24 @@ function GuidedContent({
   const showReferenceLegend =
     showReferenceTargets &&
     (hasReferenceCenter || hasReferenceTip || hasReferenceLanding);
+  const boundaryIssue =
+    batch?.cameraId === cameraId &&
+    batch.status === 'completed' &&
+    batch.postCalibrationBoundary === 'pending'
+      ? batch.postCalibrationBoundaryIssue
+      : undefined;
+  const boundaryVerified =
+    postponedBatch?.status === 'completed' &&
+    postponedBatch.postCalibrationBoundary === 'verified';
+  const pendingBoundaryCamera =
+    boundaryIssue === 'insufficient-evidence'
+      ? batch?.postCalibrationBoundaryPendingCamera
+      : undefined;
+  const boundaryMessage = pendingBoundaryCamera
+    ? boundaryCameraReviewText[pendingBoundaryCamera]
+    : boundaryIssue
+      ? boundaryIssueText[boundaryIssue]
+      : 'Camera-side boundaries verified';
   const progressClient = useMemo(
     () =>
       createCalibrationClient({
@@ -1105,6 +1301,10 @@ function GuidedContent({
     'batch',
   );
   const previewSession = batchRunning ? progress.session : controller.session;
+  const samplingTarget =
+    showLiveMotion && !motionPreview?.overhead && !outlineBlocked
+      ? calibrationSamplingTarget(previewSession, overheadCorrection, cameraId)
+      : undefined;
   const referenceProgress =
     guidance &&
     (guidance.phase !== 'ready' ||
@@ -1742,11 +1942,9 @@ function GuidedContent({
           state.status === 'ready',
       ),
     );
-  const finishIsPrimary =
-    multipleScreens &&
-    canFinish &&
-    batch?.cameraId === cameraId &&
-    batch.status === 'completed';
+  const batchCompleted =
+    batch?.cameraId === cameraId && batch.status === 'completed';
+  const finishIsPrimary = multipleScreens && canFinish && batchCompleted;
   const batchNeedsAttention =
     batch?.cameraId === cameraId &&
     (batch.status === 'failed' || batch.status === 'stopped');
@@ -1854,7 +2052,7 @@ function GuidedContent({
       }
       onClick={() => batchPanel.current?.open()}
     >
-      {t('Review batch plan')}
+      {t('Calibrate multiple screens')}
     </Button>
   );
   const singleActionDisabled =
@@ -1865,14 +2063,16 @@ function GuidedContent({
       void checkCameraBeforeCalibration();
     else void startSingle().catch((cause) => setError(String(cause)));
   };
+  const overheadPreviewSrc = rawCameraPreviewUrl(cameraId, 'guided-preview');
+  const eyeLevelPreviewSrc =
+    sideCamera && sideScreenPreviewUrl(cameraId, sideCamera.id);
   const overheadPreview = camera && (
-    <div className="guided-preview-frame">
-      <img
-        className="calibration-preview"
-        src={rawCameraPreviewUrl(cameraId, 'guided-preview')}
-        data-testid="calibration-live-camera"
-        alt={camera.name}
-      />
+    <CalibrationPreviewFrame
+      key={overheadPreviewSrc}
+      src={overheadPreviewSrc}
+      name={camera.name}
+      testId="calibration-live-camera"
+    >
       <ScreenOutlines
         labelMode={step === 3 ? 'horizontal' : 'edge'}
         outlines={
@@ -1893,32 +2093,32 @@ function GuidedContent({
           correction={overheadCorrection}
           view={overheadReference}
           limitedPrecision={landing?.degraded}
+          showCenter={!entryPreview && !motionPreview?.overhead}
         />
       )}
-      {motionPhase === 'moving' && (
+      <CalibrationMotionOverlay
+        frame={overheadCorrection}
+        motion={motionPreview?.overhead}
+        status={motionPreview?.status}
+        entry={entryPreview}
+        samplingTarget={samplingTarget}
+      />
+      {!motionPreview && motionPhase === 'moving' && (
         <ReferenceMotionReading phase={motionPhase} />
       )}
-    </div>
+    </CalibrationPreviewFrame>
   );
-  const eyeLevelPreview = sideCamera && (
-    <div className="guided-preview-frame">
-      <img
-        className="calibration-preview"
-        src={sideScreenPreviewUrl(cameraId, sideCamera.id)}
-        alt={sideCamera.name}
-      />
+  const eyeLevelPreview = sideCamera && eyeLevelPreviewSrc && (
+    <CalibrationPreviewFrame
+      key={eyeLevelPreviewSrc}
+      src={eyeLevelPreviewSrc}
+      name={sideCamera.name}
+    >
       <ScreenOutlines
         outlines={sideOutlines}
         labelMode="center"
         view="eye-level"
       />
-      {unlabeledSideEstimate && (
-        <span className="guided-preview-note">
-          {t(
-            'Eye-level boundary is estimated; the overhead preview is authoritative.',
-          )}
-        </span>
-      )}
       {showReferenceTargets && sideCorrection && (
         <ReferencePreviewMarkers
           correction={sideCorrection}
@@ -1927,10 +2127,17 @@ function GuidedContent({
           showCenter={Boolean(sideReference.center)}
         />
       )}
-      {motionPhase === 'lifting' && (
-        <ReferenceMotionReading phase={motionPhase} />
+      {motionPreview?.kind === 'lift' || motionPreview?.kind === 'lower' ? (
+        <span className="guided-reference-motion">
+          {calibrationMotionText(motionPreview)}
+        </span>
+      ) : (
+        !motionPreview &&
+        motionPhase === 'lifting' && (
+          <ReferenceMotionReading phase={motionPhase} />
+        )
       )}
-    </div>
+    </CalibrationPreviewFrame>
   );
   const runningLayout =
     step === 3 && Boolean(camera) && (batchRunning || singleBusy);
@@ -2001,25 +2208,42 @@ function GuidedContent({
               className="guided-running-task"
               aria-label={t('Screen Calibration')}
             >
-              <div className="guided-running-identity" aria-live="polite">
-                <strong>
-                  {(batchRunning ? current?.name : selected?.name) ??
-                    t('Screen Calibration')}
-                </strong>
-                {batchRunning && batch && current && (
-                  <span>
-                    {t('Screen {0} of {1}', [
-                      batch.currentIndex + 1,
-                      batch.items.length,
-                    ])}
-                  </span>
+              <div className="guided-running-main">
+                <div className="guided-running-identity" aria-live="polite">
+                  <strong>
+                    {(batchRunning ? current?.name : selected?.name) ??
+                      t('Screen Calibration')}
+                  </strong>
+                  {batchRunning && batch && current && (
+                    <span>
+                      {t('Screen {0} of {1}', [
+                        batch.currentIndex + 1,
+                        batch.items.length,
+                      ])}
+                    </span>
+                  )}
+                </div>
+                <CalibrationRunningStatus
+                  batch={batchRunning ? (batch ?? undefined) : undefined}
+                  session={previewSession}
+                  guidance={guidance}
+                  motion={motionPreview}
+                  connectionError={
+                    batchRunning
+                      ? (batchPollError ?? progress.connectionError)
+                      : controller.connectionError
+                  }
+                  statusStale={batchRunning && Boolean(batchPollError)}
+                  stopping={lease?.phase === 'cancelling'}
+                />
+              </div>
+              <div className="guided-running-controls">
+                {batchRunning ? (
+                  <div ref={setBatchStopTarget} />
+                ) : (
+                  cancelSingleButton
                 )}
               </div>
-              {batchRunning ? (
-                <div ref={setBatchStopTarget} />
-              ) : (
-                cancelSingleButton
-              )}
             </section>
           )}
           <div
@@ -2088,7 +2312,7 @@ function GuidedContent({
               {screenListError && (
                 <Alert type="warning" showIcon message={t(screenListError)} />
               )}
-              {canChooseScreen && !selectFromScreenList && (
+              {canChooseScreen && !selectFromScreenList && !batchRunning && (
                 <Select
                   aria-label={t('Calibration Screen')}
                   value={
@@ -2107,7 +2331,7 @@ function GuidedContent({
                   onChange={chooseScreen}
                 />
               )}
-              {step === 3 && camera && (!soleScreen || batchActive) && (
+              {step === 3 && (batchActive || (camera && !soleScreen)) && (
                 <div
                   className="guided-batch-panel-slot"
                   {...(switching ? { inert: '' } : {})}
@@ -2118,6 +2342,7 @@ function GuidedContent({
                     cameraId={cameraId}
                     firstScreenId={selectedId}
                     screens={states}
+                    screenStatesBatchId={screenStatesBatchId}
                     selectableScreenIds={
                       selectFromScreenList
                         ? screenOptions.map(({ id }) => id)
@@ -2148,9 +2373,37 @@ function GuidedContent({
                     }
                     onChanged={refresh}
                     onBoundaryPreviewChanged={refreshBoundaryPreviews}
-                    onReferenceGuidance={updateReferenceGuidance}
+                    onBatchSnapshot={acceptBatchSnapshot}
                   />
                 </div>
+              )}
+              {step === 3 && batchRunning && (
+                <>
+                  {runningLayout && (
+                    <div
+                      className="guided-running-actions"
+                      ref={setBatchActionTarget}
+                      {...(switching ? { inert: '' } : {})}
+                    />
+                  )}
+                  <BatchCalibrationDetails
+                    session={progress.session}
+                    guidance={referenceProgress}
+                    screens={screens}
+                    advisory={batch?.acceptance === 'automatic'}
+                    awaitingReview={
+                      current?.status === 'awaiting-acceptance' ||
+                      current?.status === 'awaiting-boundary-review'
+                    }
+                    postponedRetry={
+                      batch?.postponeBoundary &&
+                      current?.status === 'awaiting-placement'
+                        ? (current.placementFallback ?? 'clearance')
+                        : undefined
+                    }
+                    connectionError={batchPollError ?? progress.connectionError}
+                  />
+                </>
               )}
               {step === 3 &&
                 camera &&
@@ -2163,7 +2416,7 @@ function GuidedContent({
                     {debugDrawing}
                   </details>
                 )}
-              {!config ? (
+              {batchRunning ? null : !config ? (
                 !loadError && <Spin />
               ) : (
                 <div
@@ -2383,12 +2636,6 @@ function GuidedContent({
                           message={t('Waiting for the Controller queue')}
                         />
                       )}
-                      {batchRunning && current && !runningLayout && (
-                        <ActiveBatchScreen
-                          controller={progress}
-                          advisory={batch?.acceptance === 'automatic'}
-                        />
-                      )}
                       {!batchActive &&
                         lease?.phase === 'completed' &&
                         batchAction}
@@ -2469,7 +2716,7 @@ function GuidedContent({
                   )}
                 </div>
               )}
-              {step === 3 && !batchActive && !singleBusy && (
+              {step === 3 && !batchActive && !singleBusy && !batchCompleted && (
                 <section
                   className="guided-preflight"
                   aria-label={t('Before you start')}
@@ -2482,10 +2729,19 @@ function GuidedContent({
                     <li>{t('The phone page is full screen and connected.')}</li>
                     <li>
                       {t(
-                        'The target screen and stylus tip are clearly visible in both previews.',
+                        'All target screens and the stylus tip are clearly visible in both previews.',
                       )}
                     </li>
-                    <li>{t('The path between screens is clear.')}</li>
+                    <li>
+                      {t(
+                        'If the tip starts outside the screens, the entire arm has a clear approach to the nearest edge of each target screen.',
+                      )}
+                    </li>
+                    <li>
+                      {t(
+                        'The entire arm has a clear path between screens and back to the safe position.',
+                      )}
+                    </li>
                   </ul>
                 </section>
               )}
@@ -2498,30 +2754,28 @@ function GuidedContent({
                   <header className="guided-camera-head">
                     <div className="guided-camera-head-main">
                       <h2>{t('Dual-camera preview')}</h2>
-                      <span className="guided-live">
-                        <i />
-                        {t('Live')}
-                      </span>
                       <span className="guided-camera-model" title={camera.name}>
                         {camera.name}
                       </span>
                     </div>
-                    <Button
-                      type="link"
-                      size="small"
-                      onClick={() =>
-                        modal.info({
-                          title: t('Reference position illustration'),
-                          content: <TeachingDiagram />,
-                          width: 640,
-                          icon: null,
-                          okText: t('Close'),
-                          maskClosable: true,
-                        })
-                      }
-                    >
-                      {t('Reference position illustration')}
-                    </Button>
+                    {!runningLayout && (
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() =>
+                          modal.info({
+                            title: t('Reference position illustration'),
+                            content: <TeachingDiagram />,
+                            width: 640,
+                            icon: null,
+                            okText: t('Close'),
+                            maskClosable: true,
+                          })
+                        }
+                      >
+                        {t('Reference position illustration')}
+                      </Button>
+                    )}
                   </header>
                   <div className="guided-camera-body">
                     <ProbeStartPreview
@@ -2530,6 +2784,12 @@ function GuidedContent({
                       enabled={canCheckProbeStart}
                       pose={config?.armState?.state.pose}
                       moving={config?.armState?.state.moving}
+                      mappingKey={JSON.stringify(
+                        knownScreens.map(({ id, correction }) => [
+                          id,
+                          correction,
+                        ]),
+                      )}
                       sideCameraId={sideCamera?.id}
                       overhead={overheadPreview}
                       side={
@@ -2568,6 +2828,15 @@ function GuidedContent({
                           </span>
                         )}
                       </div>
+                    )}
+                    {(boundaryIssue || boundaryVerified) && (
+                      <output>
+                        <Typography.Text
+                          type={boundaryVerified ? 'success' : 'secondary'}
+                        >
+                          {t(boundaryMessage)}
+                        </Typography.Text>
+                      </output>
                     )}
                     {!runningLayout && guidance?.phase === 'failed' && (
                       <ReferenceGuidanceProgress
@@ -2651,41 +2920,6 @@ function GuidedContent({
                 />
               )}
             </aside>
-          )}
-          {runningLayout && batchRunning && (
-            <section
-              className="guided-running-progress"
-              aria-label={t('Calibration progress')}
-            >
-              {referenceProgress && (
-                <ReferenceGuidanceProgress
-                  guidance={referenceProgress}
-                  screens={screens}
-                />
-              )}
-              {!referenceProgress &&
-                !progress.session &&
-                !progress.connectionError && (
-                  <Typography.Text className="guided-running-fallback">
-                    {t(
-                      batch?.status === 'stopping'
-                        ? 'Stopping'
-                        : batch?.status === 'waiting'
-                          ? 'Waiting'
-                          : 'Preparing screen',
-                    )}
-                  </Typography.Text>
-                )}
-              <ActiveBatchScreen
-                controller={progress}
-                advisory={batch?.acceptance === 'automatic'}
-              />
-              <div
-                className="guided-running-actions"
-                ref={setBatchActionTarget}
-                {...(switching ? { inert: '' } : {})}
-              />
-            </section>
           )}
         </div>
       </div>
@@ -2905,34 +3139,283 @@ function WizardFooter({
     container,
   );
 }
-function ActiveBatchScreen({
-  controller,
-  advisory,
+const boundaryIssueText: Record<
+  NonNullable<CalibrationBatchState['postCalibrationBoundaryIssue']>,
+  string
+> = {
+  'insufficient-evidence': 'Camera boundaries need more calibration evidence.',
+  'context-changed': 'Camera boundaries are pending because the setup changed.',
+  'camera-unavailable':
+    'Camera boundaries are pending because a camera was unavailable.',
+};
+const boundaryCameraReviewText = {
+  overhead: 'Screens saved. Overhead camera boundary needs review.',
+  side: 'Screens saved. Eye-level camera boundary needs review.',
+};
+
+function CalibrationPreviewFrame({
+  src,
+  name,
+  testId,
+  children,
 }: {
-  controller: ReturnType<typeof useAssistedCalibration>;
-  advisory: boolean;
+  src: string;
+  name: string;
+  testId?: string;
+  children: ReactNode;
 }) {
-  const session = controller.session;
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
   return (
-    <div className="guided-batch-progress">
-      <div>
-        {session && <ExplorationProgress session={session} />}
-        <ExplorationQualitySummary
-          quality={session?.explorationQuality}
-          advisory={advisory}
-        />
-        {session &&
-          ['return-ready', 'positioning-safe'].includes(session.stage) && (
-            <Typography.Paragraph>
-              {t(
-                'Boundary verification is complete. Record a Safe Position clear of the screen and camera; release the robot before recording.',
-              )}
-            </Typography.Paragraph>
-          )}
-        {controller.connectionError && (
-          <Alert type="error" message={controller.connectionError} />
-        )}
-      </div>
+    <div className="guided-preview-frame">
+      <img
+        key={attempt}
+        className="calibration-preview"
+        src={attempt ? `${src}&retry=${attempt}` : src}
+        data-testid={testId}
+        alt={name}
+        onError={() => setFailed(true)}
+      />
+      {failed ? (
+        <div className="guided-preview-disconnected">
+          <output>{t('Camera preview unavailable')}</output>
+          <Button
+            type="default"
+            size="small"
+            onClick={() => {
+              setFailed(false);
+              setAttempt((previous) => previous + 1);
+            }}
+          >
+            {t('Reconnect preview')}
+          </Button>
+        </div>
+      ) : (
+        children
+      )}
     </div>
+  );
+}
+
+function calibrationSamplingTarget(
+  session: AssistedCalibrationState | undefined,
+  frame: CameraCorrection | undefined,
+  cameraId: string,
+): WebPoint | undefined {
+  const mapping = session?.mapping;
+  const capture = session?.capture;
+  if (
+    session?.stage !== 'collecting' ||
+    !session.phoneConnected ||
+    !capture ||
+    capture.phase === 'captured' ||
+    !frame ||
+    !mapping ||
+    mapping.vision.cameraId !== cameraId
+  )
+    return;
+  const { sourceWidth, sourceHeight } = frame;
+  try {
+    const projection = createRawProjection(
+      {
+        id: cameraId,
+        correction: frame,
+        pixelWidth: mapping.vision.width,
+        pixelHeight: mapping.vision.height,
+      },
+      sourceWidth,
+      sourceHeight,
+    );
+    const corrected = applyHomography(mapping.webToImage, capture.target.point);
+    const raw = projection.toImage(corrected);
+    if (projection.contains(raw))
+      return {
+        x: (raw.x / sourceWidth) * 1000,
+        y: (raw.y / sourceHeight) * 1000,
+      };
+  } catch {
+    // An incomplete or stale perspective must not leave a target on the feed.
+  }
+}
+
+function CalibrationMotionOverlay({
+  frame,
+  motion,
+  status,
+  entry,
+  samplingTarget,
+}: {
+  frame?: CameraCorrection;
+  motion?: CalibrationMotionPreview['overhead'];
+  status?: CalibrationMotionPreview['status'];
+  entry?: CalibrationReferenceGuidance['entryPreview'];
+  samplingTarget?: WebPoint;
+}) {
+  const arrow = useId();
+  const width = frame?.sourceWidth ?? 0;
+  const height = frame?.sourceHeight ?? 0;
+  if (width <= 0 || height <= 0) return null;
+  const projectPoint = (point?: WebPoint) =>
+    point &&
+    Number.isFinite(point.x) &&
+    Number.isFinite(point.y) &&
+    point.x >= 0 &&
+    point.x <= 1000 &&
+    point.y >= 0 &&
+    point.y <= 1000
+      ? { x: (point.x / 1000) * width, y: (point.y / 1000) * height }
+      : undefined;
+  const from = projectPoint(motion?.from);
+  const to = projectPoint(motion?.to);
+  const entryTarget = projectPoint(entry?.target);
+  const edgeStart = projectPoint(entry?.edge?.[0]);
+  const edgeEnd = projectPoint(entry?.edge?.[1]);
+  const sample = projectPoint(samplingTarget);
+  if (!entryTarget && !to && !sample) return null;
+  const radius = Math.max(4, Math.min(width, height) / 80);
+  const entryText =
+    entry?.status === 'selected'
+      ? 'Selected screen entrance'
+      : 'Candidate screen entrance';
+  const pathText = to
+    ? 'Motion projection on the screen plane'
+    : 'Current sampling target';
+  const showArrow =
+    from && to && Math.hypot(from.x - to.x, from.y - to.y) > radius;
+  const labels = [
+    entryTarget && t(entryText),
+    (to || sample) && t(pathText),
+  ].filter(Boolean);
+
+  return (
+    <>
+      <svg
+        className="guided-motion-overlay"
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="xMidYMid meet"
+        aria-hidden="true"
+        data-motion={status}
+      >
+        {showArrow && (
+          <>
+            <defs>
+              <marker
+                id={arrow}
+                orient="auto"
+                markerWidth="6"
+                markerHeight="6"
+                refX="5"
+                refY="3"
+              >
+                <path d="M0 0 L6 3 L0 6 Z" />
+              </marker>
+            </defs>
+            <line
+              className="guided-motion-arrow"
+              x1={from.x}
+              y1={from.y}
+              x2={to.x}
+              y2={to.y}
+              markerEnd={`url(#${arrow})`}
+            />
+          </>
+        )}
+        {entryTarget && (
+          <g className="guided-motion-entry" data-entry={entry?.status}>
+            {edgeStart && edgeEnd && (
+              <line
+                x1={edgeStart.x}
+                y1={edgeStart.y}
+                x2={edgeEnd.x}
+                y2={edgeEnd.y}
+              />
+            )}
+            <circle cx={entryTarget.x} cy={entryTarget.y} r={radius} />
+          </g>
+        )}
+        {(to || sample) && (
+          <circle
+            className="guided-motion-target"
+            cx={(to ?? sample)?.x}
+            cy={(to ?? sample)?.y}
+            r={radius}
+          />
+        )}
+      </svg>
+      <span className="guided-motion-legend">{labels.join(' · ')}</span>
+    </>
+  );
+}
+
+function BatchCalibrationDetails({
+  session,
+  guidance,
+  screens,
+  advisory,
+  awaitingReview,
+  postponedRetry,
+  connectionError,
+}: {
+  session?: AssistedCalibrationState;
+  guidance?: CalibrationReferenceGuidance;
+  screens: readonly BoundScreen[];
+  advisory: boolean;
+  awaitingReview: boolean;
+  postponedRetry?: CalibrationBatchState['items'][number]['placementFallback'];
+  connectionError?: string;
+}) {
+  const reference =
+    guidance?.phase === 'checking-transfer' ? undefined : guidance;
+  const failed =
+    session?.stage === 'capture-failed' ||
+    (session?.stage === 'interrupted' && session.collectionFailed);
+  const showSampling =
+    session &&
+    (session.calibration?.auto?.checkingVisibility ||
+      ['avoiding-camera', 'returning', 'safety'].includes(session.stage) ||
+      (session.stage === 'collecting' &&
+        (session.capture ||
+          session.referenceTravel ||
+          session.recheckingPayload)) ||
+      (session.capture && (session.stage === 'reprobing' || failed)));
+  return (
+    <>
+      {connectionError && (
+        <Alert type="error" showIcon message={connectionError} />
+      )}
+      {session &&
+        ['return-ready', 'positioning-safe'].includes(session.stage) && (
+          <Typography.Paragraph>
+            {t(
+              'Boundary verification is complete. Record a Safe Position clear of the screen and camera; release the robot before recording.',
+            )}
+          </Typography.Paragraph>
+        )}
+      {(reference || showSampling || session?.explorationQuality) && (
+        <details
+          className="guided-running-details"
+          open={awaitingReview || failed || undefined}
+        >
+          <summary>{t('Calibration details')}</summary>
+          <div className="guided-running-detail-content">
+            {reference && (
+              <ReferenceGuidanceProgress
+                guidance={reference}
+                screens={screens}
+                postponedRetry={postponedRetry}
+                showRecoveryCountdown={false}
+              />
+            )}
+            {showSampling && session && (
+              <ExplorationProgress session={session} />
+            )}
+            <ExplorationQualitySummary
+              quality={session?.explorationQuality}
+              advisory={advisory}
+            />
+          </div>
+        </details>
+      )}
+    </>
   );
 }

@@ -126,6 +126,7 @@ export function ProbeStartPreview({
   enabled,
   pose,
   moving,
+  mappingKey,
 }: {
   api: BatchClient;
   screenId?: string;
@@ -135,6 +136,7 @@ export function ProbeStartPreview({
   enabled: boolean;
   pose?: CartesianPose;
   moving?: boolean;
+  mappingKey: string;
 }) {
   const request = useRef<AbortController>();
   const checkedPosition = useRef<{ pose?: CartesianPose }>();
@@ -152,7 +154,7 @@ export function ProbeStartPreview({
       request.current = undefined;
       checkedPosition.current = undefined;
     };
-  }, [api, screenId, sideCameraId, enabled]);
+  }, [api, screenId, sideCameraId, enabled, mappingKey]);
   useLayoutEffect(() => {
     if (
       !checkedPosition.current ||
@@ -197,6 +199,7 @@ export function ProbeStartPreview({
     }
   };
   const markerCoverage = result?.markerCoverage;
+  const entrancePreview = result?.entrancePreview;
   const noMarkersInEitherView =
     markerCoverage &&
     [markerCoverage.overhead, markerCoverage.side].every(
@@ -216,7 +219,7 @@ export function ProbeStartPreview({
             loading={checking}
             onClick={() => void check()}
           >
-            {t('Check probe start')}
+            {t('Check both views and screen entry')}
           </Button>
           {result && (
             <Typography.Text type="secondary">
@@ -228,7 +231,7 @@ export function ProbeStartPreview({
           {needsRecheck && (
             <output>
               <Typography.Text type="secondary">
-                {t('Robot position changed. Check the probe start again.')}
+                {t('Robot position changed. Check both views again.')}
               </Typography.Text>
             </output>
           )}
@@ -269,12 +272,53 @@ export function ProbeStartPreview({
             </div>
             <div className="guided-probe-start-view">
               {preview}
+              {label === 'Overhead Preview' && enabled && entrancePreview && (
+                <svg
+                  className="guided-entry-preview"
+                  viewBox={`0 0 ${entrancePreview.width} ${entrancePreview.height}`}
+                  aria-label={t(
+                    'Candidate screen entries in the overhead image',
+                  )}
+                  role="img"
+                >
+                  {entrancePreview.screens.map(
+                    ({ screenId, name, edge, target }) => (
+                      <g key={screenId}>
+                        <title>{name}</title>
+                        <line
+                          x1={edge[0].x}
+                          y1={edge[0].y}
+                          x2={edge[1].x}
+                          y2={edge[1].y}
+                          stroke="#ffd066"
+                          strokeWidth="2"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <circle
+                          cx={target.x}
+                          cy={target.y}
+                          r={entrancePreview.height / 100}
+                          fill="#ffd066"
+                          stroke="#152333"
+                          strokeWidth="1.5"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </g>
+                    ),
+                  )}
+                </svg>
+              )}
               {enabled && !result?.tipError && tip !== undefined && (
                 <output className="guided-probe-start-hint">
                   <TipMargin point={tip} />
                 </output>
               )}
             </div>
+            {label === 'Overhead Preview' && enabled && entrancePreview && (
+              <Typography.Text type="secondary">
+                {t('Candidate screen entries in the overhead image')}
+              </Typography.Text>
+            )}
             {enabled && markerCoverage && (
               <output className="guided-probe-marker-coverage">
                 <MarkerCoverageHint
