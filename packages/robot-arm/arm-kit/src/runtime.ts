@@ -4023,12 +4023,18 @@ export class RobotArmRuntime extends RobotKernel {
       cameraId: string;
       screenProfileId: string;
     },
-    point: 'reference',
+    point: InstallationTeachingPoint,
+    allowManualCameraBoundary = false,
   ) {
-    if (point !== 'reference')
+    if (
+      !['reference', 'cameraBoundary', 'cameraBoundaryEnd'].includes(point) ||
+      (point !== 'reference' && !allowManualCameraBoundary)
+    )
       throw new RobotArmError(
         'INVALID_ARGUMENT',
-        'The camera-side boundary is measured by the probe, not recorded by hand.',
+        allowManualCameraBoundary
+          ? 'Unknown installation position'
+          : 'The camera-side boundary is measured by the probe, not recorded by hand.',
       );
     if (this.teachingCaptureBusy)
       throw new RobotArmError(
@@ -4090,11 +4096,28 @@ export class RobotArmRuntime extends RobotKernel {
       const draft: import('./contracts.js').InstallationTeachingDraft = previous
         ? structuredClone(previous)
         : { ...input, id: randomUUID(), context, poses: {} };
-      // A new reference invalidates whatever boundary poses an old draft kept.
-      draft.poses = {};
+      if (point === 'reference') draft.poses = {};
+      else if (!draft.poses.reference)
+        throw new RobotArmError(
+          'NOT_READY',
+          'Record the reference position first',
+          409,
+        );
+      if (point === 'cameraBoundaryEnd' && !draft.poses.cameraBoundary)
+        throw new RobotArmError(
+          'NOT_READY',
+          'Record boundary point A first',
+          409,
+        );
+      if (point === 'cameraBoundary') {
+        const { cameraBoundaryEnd: _previousEnd, ...poses } = draft.poses;
+        draft.poses = poses;
+      }
       draft.id = randomUUID();
       draft.poses[point] = structuredClone(
-        this.installationTeachingCapturePose(point, measured, draft.poses),
+        allowManualCameraBoundary
+          ? measured
+          : this.installationTeachingCapturePose(point, measured, draft.poses),
       );
       await this.profileStore.saveInstallationTeachingDraft(draft, check);
       return draft;
@@ -4110,17 +4133,20 @@ export class RobotArmRuntime extends RobotKernel {
       this.teachingCaptureBusy = false;
     }
   }
-  async teachInstallation(input: {
-    binding: {
-      robotProfileId: string;
-      toolProfileId: string;
-      cameraId: string;
-      screenProfileId: string;
-    };
-    draftId: string;
-    corridorConfirmed: boolean;
-    safeStartOnly?: boolean;
-  }) {
+  async teachInstallation(
+    input: {
+      binding: {
+        robotProfileId: string;
+        toolProfileId: string;
+        cameraId: string;
+        screenProfileId: string;
+      };
+      draftId: string;
+      corridorConfirmed: boolean;
+      safeStartOnly?: boolean;
+    },
+    allowManualCameraBoundary = false,
+  ) {
     return this.configure(async () => {
       const { binding } = input;
       if (input.corridorConfirmed !== true)
@@ -4150,21 +4176,23 @@ export class RobotArmRuntime extends RobotKernel {
           'Record installation positions for the current equipment',
           409,
         );
-      const poses = this.installationTeachingSavePoses(draft.poses);
+      const poses = allowManualCameraBoundary
+        ? draft.poses
+        : this.installationTeachingSavePoses(draft.poses);
       const { reference, cameraBoundary, cameraBoundaryEnd } = poses;
-      if (!reference)
+      if (
+        !reference ||
+        (allowManualCameraBoundary && (!cameraBoundary || !cameraBoundaryEnd))
+      )
         throw new RobotArmError(
           'NOT_READY',
-          'Record the installation reference position first',
+          allowManualCameraBoundary
+            ? 'Record the reference and both camera-side boundary points'
+            : 'Record the installation reference position first',
           409,
         );
       const tool = this.profileStore.getTool(binding.toolProfileId);
       this.assertAppliedPayload(tool);
-      /*
-       * The camera side is measured by the probe. A teaching recorded from an
-       * old draft may still carry A/B poses; keep deriving its plane so the
-       * legacy profile stays constrained, but never require it.
-       */
       const boundary =
         cameraBoundary && cameraBoundaryEnd
           ? taughtCameraBoundary(
@@ -4575,8 +4603,15 @@ export class RobotArmRuntime extends RobotKernel {
       throw e;
     }
   }
-  async exitDragMode(): Promise<void> {
-    if (this.recoveryRequired && !this.leased) {
+  async exitDragMode(allowStatelessStandalone = false): Promise<void> {
+    if (
+      (this.recoveryRequired && !this.leased) ||
+      (allowStatelessStandalone && !this.leased)
+    ) {
+      if (allowStatelessStandalone && !this.recoveryRequired) {
+        const state = await this.adapter.getState();
+        if (!state.dragMode) return;
+      }
       try {
         // Stop invalidated the Drag lease. The measured exit needs a new,
         // recovery-only control lease so another Stop can still interrupt it.

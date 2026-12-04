@@ -2,6 +2,7 @@ import { expect, it, rstest } from '@rstest/core';
 import { assertCameraBoundary } from '../src/application/teaching-constraints.js';
 import { type InstallationTeaching, RobotArmError } from '../src/contracts.js';
 import { RobotDriverBoundary } from '../src/kernel/driver-boundary.js';
+import { RobotArmRuntime } from '../src/runtime.js';
 import { ProfileStore } from '../src/runtime/profile-store.js';
 import { TestRobotAdapter } from '../src/testkit/test-adapter.js';
 import { fixture, pose } from './fixtures.js';
@@ -421,6 +422,60 @@ it('refuses to record the camera-side boundary by hand', async () => {
     await f.cleanup();
   }
 });
+
+it('records both camera-side boundary points when single-camera teaching is enabled', async () => {
+  const f = await fixture();
+  try {
+    const binding = { ...f.binding, cameraId: 'cam' };
+    await f.runtime.enterDragMode(binding);
+    await f.runtime.captureInstallationPoint(binding, 'reference', true);
+
+    f.adapter.setPoseForTesting(pose(100, 0, 100));
+    await f.runtime.captureInstallationPoint(binding, 'cameraBoundary', true);
+    f.adapter.setPoseForTesting(pose(140, 0, 100));
+    const draft = await f.runtime.captureInstallationPoint(
+      binding,
+      'cameraBoundaryEnd',
+      true,
+    );
+    expect(draft.poses.cameraBoundary).toBeDefined();
+    expect(draft.poses.cameraBoundaryEnd).toBeDefined();
+
+    await f.runtime.exitDragMode();
+    const saved = await f.runtime.teachInstallation(
+      {
+        binding,
+        draftId: draft.id,
+        corridorConfirmed: true,
+      },
+      true,
+    );
+    expect(saved.poses.cameraBoundary).toBeDefined();
+    expect(saved.poses.cameraBoundaryEnd).toBeDefined();
+    expect(saved.cameraBoundary?.normal).toEqual({ x: 0, y: 1 });
+  } finally {
+    await f.cleanup();
+  }
+});
+
+it('can exit a surviving physical Drag mode after the local lease is lost', async () => {
+  const f = await fixture();
+  try {
+    await f.runtime.enterDragMode(f.binding);
+    const replacement = new RobotArmRuntime({
+      adapter: f.adapter,
+      profileStore: f.store,
+      auditStore: f.auditStore,
+    });
+    await replacement.initialize();
+    expect((await replacement.state()).state.dragMode).toBe(true);
+    await replacement.exitDragMode(true);
+    expect((await replacement.state()).state.dragMode).toBe(false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 it('can confirm Drag exit after Stop while retaining the explicit recovery gate', async () => {
   const f = await fixture();
   try {

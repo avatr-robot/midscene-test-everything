@@ -54,6 +54,7 @@ import {
   type CameraProfileUpdate,
   type CameraViewpoint,
   activateCameraImaging,
+  calibrationCameraMode,
   cameraForScreenCalibration,
   cameraRailEntries,
   cameraScreenNeedsCalibration,
@@ -62,7 +63,6 @@ import {
   cameraViewpointCandidates,
   cameraViewpointOrDefault,
   inferCameraViewpoints,
-  isCameraRailVisible,
   selectCameraScreen,
   updateCameraCaptureSettings,
   useCameras,
@@ -207,16 +207,10 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
     return () => clearTimeout(timer);
   }, [cameras, status, refresh]);
   const selected = cameras.find((camera) => camera.id === selectedId);
+  const calibrationMode = calibrationCameraMode(cameras);
   const depthCamera = selected?.kind === 'depth';
   const viewpointCameras = useMemo(
     () => cameraViewpointCandidates(cameras),
-    [cameras],
-  );
-  const visibleColorCameras = useMemo(
-    () =>
-      cameras.filter(
-        (camera) => camera.kind !== 'depth' && isCameraRailVisible(camera),
-      ),
     [cameras],
   );
   const selectedViewpoint = cameraViewpointOrDefault(selected, cameras);
@@ -982,24 +976,6 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                       }))}
                     />
                   )}
-                  {!depthCamera && visibleColorCameras.length === 1 && (
-                    <Tag
-                      className="camera-viewpoint-value"
-                      color={selectedViewpoint ? 'blue' : undefined}
-                    >
-                      {selectedViewpoint === 'front'
-                        ? language === 'zh'
-                          ? '平视'
-                          : 'Eye level'
-                        : selectedViewpoint === 'top'
-                          ? language === 'zh'
-                            ? '俯视'
-                            : 'Overhead'
-                          : language === 'zh'
-                            ? '标记位置'
-                            : 'Set viewpoint'}
-                    </Tag>
-                  )}
                   {!depthCamera && viewpointCameras.length > 1 && (
                     <Tooltip
                       title={
@@ -1131,6 +1107,7 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                     ) && Boolean(perspectiveClearTarget)
                   }
                   clearTarget={perspectiveClearTarget}
+                  calibrationMode={calibrationMode}
                   robot={
                     connected && setupSession
                       ? {

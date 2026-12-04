@@ -455,6 +455,8 @@ export class PlaygroundDevices {
         onImagingPattern: async (request) => {
           await this.setCameraImagingPattern(entry.cameraId, request, [id]);
         },
+        allowManualCameraBoundary: async () =>
+          !(await this.dualCameraScreens.sideCamera(entry.cameraId)),
         basePath: `/api/devices/${encodeURIComponent(id)}/calibration`,
         phoneLinks: () => this.phoneLinks(token),
       });

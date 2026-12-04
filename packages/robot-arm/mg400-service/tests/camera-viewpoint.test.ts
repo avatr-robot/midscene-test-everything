@@ -1,12 +1,42 @@
 import { expect, it } from '@rstest/core';
 import {
   type CameraEntry,
+  calibrationCameraMode,
   cameraForScreenCalibration,
   cameraViewpointAssignments,
   cameraViewpointCandidates,
   cameraViewpointOf,
   cameraViewpointOrDefault,
 } from '../src/ui/cameras';
+
+it('selects calibration mode from the visible color cameras', () => {
+  const color: CameraEntry = {
+    id: 'color',
+    name: 'Color camera',
+    kind: 'color' as const,
+    stream: { state: 'running' },
+  };
+  const second: CameraEntry = {
+    id: 'second',
+    name: 'Second camera',
+    kind: 'color' as const,
+    stream: { state: 'running' },
+  };
+  const depth: CameraEntry = {
+    id: 'depth',
+    name: 'Depth camera',
+    kind: 'depth' as const,
+    stream: { state: 'running' },
+  };
+  const hiddenBuiltIn: CameraEntry = {
+    id: 'builtin',
+    name: 'Built-in camera',
+    kind: 'color' as const,
+  };
+
+  expect(calibrationCameraMode([color, depth, hiddenBuiltIn])).toBe('single');
+  expect(calibrationCameraMode([color, second, depth])).toBe('dual');
+});
 
 it('assigns the opposite viewpoint to the other camera', () => {
   const cameras = [
@@ -69,7 +99,7 @@ it('uses only running color cameras for mutual viewpoint assignment', () => {
   ).toEqual(['side', 'overhead']);
 });
 
-it('defaults a lone visible color camera to the overhead position', () => {
+it('treats a lone visible color camera as overhead regardless of its label', () => {
   const single: CameraEntry = {
     id: 'only',
     name: 'Only camera',
@@ -79,7 +109,7 @@ it('defaults a lone visible color camera to the overhead position', () => {
   expect(cameraViewpointOrDefault(single, [single])).toBe('top');
   expect(
     cameraViewpointOrDefault({ ...single, label: 'front' as const }, [single]),
-  ).toBe('front');
+  ).toBe('top');
   expect(
     cameraViewpointOrDefault(single, [
       single,
@@ -91,6 +121,17 @@ it('defaults a lone visible color camera to the overhead position', () => {
       },
     ]),
   ).toBeUndefined();
+  expect(
+    cameraViewpointOrDefault({ ...single, label: 'front' as const }, [
+      single,
+      {
+        id: 'second',
+        name: 'Second camera',
+        kind: 'color' as const,
+        stream: { state: 'running' },
+      },
+    ]),
+  ).toBe('front');
 });
 
 it('opens screen calibration on the overhead camera from any preview', () => {

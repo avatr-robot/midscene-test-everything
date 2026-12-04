@@ -229,6 +229,8 @@ export interface AssistedCalibrationOptions {
   markerCodes?: readonly number[];
   /** Shows or clears the test pattern on every screen owned by this camera. */
   onImagingPattern?: (request?: string) => Promise<void>;
+  /** The single-camera workflow still supports a hand-taught boundary. */
+  allowManualCameraBoundary?: () => boolean | Promise<boolean>;
 }
 
 export type CalibrationReferenceSource = {
@@ -1947,11 +1949,62 @@ export class CalibrationWorkflow {
         action === 'position-boundary' ||
         action === 'record-boundary'
       ) {
-        throw new RobotArmError(
-          'INVALID_COMMAND',
-          'The camera-side boundary is measured by the probe; teaching it by hand is no longer supported.',
-          409,
-        );
+        if (!(await this.options.allowManualCameraBoundary?.()))
+          throw new RobotArmError(
+            'INVALID_COMMAND',
+            'The camera-side boundary is measured by the probe; teaching it by hand is no longer supported.',
+            409,
+          );
+        if (action === 'position-boundary') {
+          if (
+            !confirmed ||
+            s.stage !== 'ready' ||
+            !s.referencePosition ||
+            this.capture
+          )
+            throw new RobotArmError(
+              'INVALID_STAGE',
+              'Record the reference position first',
+              409,
+            );
+          await this.assertMechanicalFrame();
+          this.recordPositionRequested = false;
+          if (s.teachingId || s.cameraBoundaryEndPosition) {
+            s.cameraBoundaryPosition = undefined;
+            s.cameraBoundaryEndPosition = undefined;
+          }
+          s.teachingId = undefined;
+          s.stage = 'positioning-boundary';
+          this.capture = this.recordPosition(false, true)
+            .catch((e) => {
+              if (s.stage === 'positioning-boundary') s.stage = 'ready';
+              s.error = errorText(e);
+            })
+            .finally(() => {
+              this.capture = undefined;
+              this.changed();
+            });
+        } else {
+          if (!confirmed || s.stage !== 'positioning-boundary' || !this.capture)
+            throw new RobotArmError(
+              'INVALID_STAGE',
+              'Position the arm at the camera-side boundary first',
+              409,
+            );
+          const recordingEnd = Boolean(s.cameraBoundaryPosition);
+          this.recordPositionRequested = true;
+          await this.capture;
+          if (
+            !(recordingEnd
+              ? s.cameraBoundaryEndPosition
+              : s.cameraBoundaryPosition)
+          )
+            throw new RobotArmError(
+              'NOT_READY',
+              s.error ?? 'Boundary was not recorded',
+              409,
+            );
+        }
       } else if (action === 'save-teaching') {
         if (
           !confirmed ||

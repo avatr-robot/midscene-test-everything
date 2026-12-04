@@ -2483,6 +2483,8 @@ export const migratedZh: Record<string, string> = {
     '清除 {0} 已应用的透视校正？',
   'Saved screens are kept for recalibration.':
     '已保存的屏幕会保留，下次透视校正可重新标定。',
+  'Clearing the perspective also resets the single-camera reference and camera-side A/B teaching for this camera.':
+    '清除透视后，该单相机的参考位以及相机侧 A/B 示教也会被清除，需要重新示教。',
   'Screen bindings and page links are deleted; pair the pages and select the screen again.':
     '将删除屏幕绑定和页面关联，需重新配对页面并重新选屏。',
   Clear: '清除',

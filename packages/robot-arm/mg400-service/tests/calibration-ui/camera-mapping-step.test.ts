@@ -412,3 +412,34 @@ it('stays usable when the camera has no saved screen yet', () => {
   expect(html).toContain('camera-checklist-list');
   expect(pendingCount(html)).toBe(4);
 });
+
+it('only asks for an eye-level camera in dual-camera mode', () => {
+  const props = {
+    camera,
+    screens: [{ id: 'screen-a', name: 'Screen A', correction }],
+    screenId: 'screen-a',
+    base: '/api/devices/screen-a/calibration',
+    correction,
+    phoneConnected: true,
+    footer: null,
+    screenAssociation: {
+      data: {
+        screens: [{ screenId: 'screen-a', status: 'pending' as const }],
+      },
+      busy: false,
+    },
+    onPair() {},
+    onDetect() {},
+    onApply: async () => {},
+    onContinue() {},
+    refresh: async () => {},
+  };
+  const single = renderToStaticMarkup(
+    createElement(CameraMappingStep, { ...props, cameraMode: 'single' }),
+  );
+  expect(single).not.toContain('请将屏幕相机设为俯视，并指定一台平视相机。');
+  const dual = renderToStaticMarkup(
+    createElement(CameraMappingStep, { ...props, cameraMode: 'dual' }),
+  );
+  expect(dual).toContain('请将屏幕相机设为俯视，并指定一台平视相机。');
+});

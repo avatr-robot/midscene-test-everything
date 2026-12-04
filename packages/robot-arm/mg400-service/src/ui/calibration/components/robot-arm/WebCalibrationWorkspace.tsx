@@ -1,6 +1,7 @@
-import { App, Button, Checkbox, Popconfirm, Typography } from 'antd';
+import { App, Button, Checkbox, Popconfirm, Space, Typography } from 'antd';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { CalibrationCameraMode } from '../../../cameras';
 import { CalibrationRequestError } from '../../client';
 import type { AssistedCalibrationController } from '../../hooks/useAssistedCalibration';
 import { calibrationErrorText, t, useCalibrationLanguage } from '../../i18n';
@@ -9,6 +10,17 @@ import { speakCalibration } from '../../voice/calibration';
 import { ExplorationQualitySummary } from './CalibrationQualityWarnings';
 import { ExplorationProgress } from './ExplorationProgress';
 import { SetupNotice } from './SetupNotice';
+
+export function calibrationCollectionAction(mode: CalibrationCameraMode) {
+  return mode === 'dual' ? 'start-unattended-slide' : 'start-fast';
+}
+
+export function calibrationStartAction(
+  mode: CalibrationCameraMode,
+  hasTeaching: boolean,
+) {
+  return mode === 'dual' && !hasTeaching ? 'bootstrap' : 'create';
+}
 
 export function WebCalibrationWorkspace({
   controller,
@@ -19,6 +31,7 @@ export function WebCalibrationWorkspace({
   readyToStart = true,
   cameraCheckRequired = false,
   prepareFromTeaching = false,
+  calibrationMode = 'dual',
   autoReferenceAvailable = false,
   screenName,
   showSessionCancel = true,
@@ -43,6 +56,7 @@ export function WebCalibrationWorkspace({
   readyToStart?: boolean;
   cameraCheckRequired?: boolean;
   prepareFromTeaching?: boolean;
+  calibrationMode?: CalibrationCameraMode;
   autoReferenceAvailable?: boolean;
   screenName?: string;
   showSessionCancel?: boolean;
@@ -75,6 +89,7 @@ export function WebCalibrationWorkspace({
       (stage === 'boundary-review' || stage === 'review'),
   );
   const completed = stage === 'completed' || completedAttempt;
+  const automaticTeaching = calibrationMode === 'dual';
   const activeMotion =
     recovering ||
     finishingAutomatically ||
@@ -148,6 +163,7 @@ export function WebCalibrationWorkspace({
   useEffect(() => {
     if (
       !prepareFromTeaching ||
+      !automaticTeaching ||
       prepared.current ||
       s ||
       completed ||
@@ -162,6 +178,7 @@ export function WebCalibrationWorkspace({
     start(controller.create);
   }, [
     prepareFromTeaching,
+    automaticTeaching,
     s,
     completed,
     busy,
@@ -172,11 +189,17 @@ export function WebCalibrationWorkspace({
     controller.create,
   ]);
   const firstStep =
-    (prepareFromTeaching && (!s || s.teachingId)) ||
-    (s?.teachingId && s.referencePosition)
+    automaticTeaching &&
+    ((prepareFromTeaching && (!s || s.teachingId)) ||
+      (s?.teachingId && s.referencePosition))
       ? 1
       : 0;
   const placingScreen = Boolean(s?.teachingId && !s.referencePosition);
+  const singleCameraTeachingReady =
+    !automaticTeaching &&
+    Boolean(
+      s?.teachingId && s.cameraBoundaryPosition && s.cameraBoundaryEndPosition,
+    );
   const quality = s?.explorationQuality;
   const steps = [
     'Set a calibration reference position',
@@ -282,14 +305,15 @@ export function WebCalibrationWorkspace({
       }
       onClick={() =>
         start(
-          setup.teaching
-            ? controller.create
-            : () => controller.bootstrap(drawLogo),
+          calibrationStartAction(calibrationMode, Boolean(setup.teaching)) ===
+            'bootstrap'
+            ? () => controller.bootstrap(drawLogo)
+            : controller.create,
         )
       }
     >
       {t(
-        setup.teaching
+        automaticTeaching
           ? 'Start automatic calibration'
           : 'Start guided calibration',
       )}
@@ -302,13 +326,16 @@ export function WebCalibrationWorkspace({
     >
       {t(placingScreen ? 'Record sampling start' : 'Record Reference Position')}
     </Button>
-  ) : stage === 'ready' && !s.referencePosition && !s.teachingId ? (
+  ) : stage === 'ready' &&
+    automaticTeaching &&
+    !s.referencePosition &&
+    !s.teachingId ? (
     <Button
       type="primary"
       disabled={busy || (!checkBeforeStart && !readyToCapture)}
       onClick={() => start(() => controller.bootstrap(drawLogo))}
     >
-      {t('Start guided calibration')}
+      {t('Start automatic calibration')}
     </Button>
   ) : stage === 'ready' && !s.referencePosition ? (
     <Button
@@ -318,7 +345,40 @@ export function WebCalibrationWorkspace({
     >
       {t('Enter Drag Mode')}
     </Button>
-  ) : stage === 'ready' && !s.teachingId && s.referencePosition ? (
+  ) : !automaticTeaching && stage === 'positioning-boundary' ? (
+    <Button
+      type="primary"
+      loading={busy}
+      onClick={() => command('record-boundary', true)}
+    >
+      {t(s.cameraBoundaryPosition ? 'Record Boundary B' : 'Record Boundary A')}
+    </Button>
+  ) : !automaticTeaching &&
+    stage === 'ready' &&
+    !s.teachingId &&
+    s.cameraBoundaryEndPosition ? (
+    <Button
+      type="primary"
+      disabled={busy || !confirmed}
+      onClick={() => command('save-teaching', true)}
+    >
+      {t('Save Installation Teaching')}
+    </Button>
+  ) : !automaticTeaching &&
+    stage === 'ready' &&
+    s.referencePosition &&
+    !singleCameraTeachingReady ? (
+    <Button
+      type="primary"
+      disabled={busy || !readyToCapture}
+      onClick={() => command('position-boundary', true)}
+    >
+      {t(s.cameraBoundaryPosition ? 'Teach Boundary B' : 'Teach Boundary A')}
+    </Button>
+  ) : automaticTeaching &&
+    stage === 'ready' &&
+    !s.teachingId &&
+    s.referencePosition ? (
     <Button
       type="primary"
       disabled={busy || !confirmed}
@@ -337,7 +397,7 @@ export function WebCalibrationWorkspace({
       onClick={() =>
         start(() =>
           controller.command(
-            'start-unattended-slide',
+            calibrationCollectionAction(calibrationMode),
             true,
             undefined,
             drawLogo,
@@ -345,7 +405,9 @@ export function WebCalibrationWorkspace({
         )
       }
     >
-      {t('Start automatic calibration')}
+      {t(
+        automaticTeaching ? 'Start automatic calibration' : 'Start Calibration',
+      )}
     </Button>
   ) : stage === 'boundary-review' ? (
     <>
@@ -547,13 +609,17 @@ export function WebCalibrationWorkspace({
           {stage === 'ready' &&
             s?.referencePosition &&
             !reviewing &&
-            !(prepareFromTeaching && s.teachingId) && (
+            !(automaticTeaching && s.teachingId) && (
               <div>
                 <Typography.Paragraph>
                   {t(
-                    s.teachingId
-                      ? 'Saved installation start is shared by the screens on this camera.'
-                      : 'The camera-side boundary is measured automatically before the calibration starts.',
+                    automaticTeaching
+                      ? s.teachingId
+                        ? 'Saved installation start is shared by the screens on this camera.'
+                        : 'The camera-side boundary is measured automatically before the calibration starts.'
+                      : singleCameraTeachingReady
+                        ? 'Saved installation teaching is shared by screens on this camera.'
+                        : 'Record two points on the intended camera-side boundary.',
                   )}
                 </Typography.Paragraph>
                 {s.teachingId && (
@@ -564,8 +630,40 @@ export function WebCalibrationWorkspace({
                     {t('Reteach Installation')}
                   </Button>
                 )}
+                {!automaticTeaching &&
+                  s.cameraBoundaryEndPosition &&
+                  !s.teachingId && (
+                    <Space direction="vertical">
+                      <Button
+                        disabled={busy || !readyToCapture}
+                        onClick={() => {
+                          setConfirmed(false);
+                          command('position-boundary', true);
+                        }}
+                      >
+                        {t('Teach Boundary A')}
+                      </Button>
+                      <Checkbox
+                        checked={confirmed}
+                        onChange={(e) => setConfirmed(e.target.checked)}
+                      >
+                        {t(
+                          'The phone is securely fixed, the stylus is vertical, and the full arm has camera clearance on the reference side of the boundary. There are no other obstacles.',
+                        )}
+                      </Checkbox>
+                    </Space>
+                  )}
               </div>
             )}
+          {!automaticTeaching && stage === 'positioning-boundary' && (
+            <Typography.Paragraph>
+              {t(
+                s?.cameraBoundaryPosition
+                  ? 'Move along the intended boundary at the reference height. Record point B at least 20 mm from A.'
+                  : 'At the reference height, place the tip at the first point on the intended boundary. Keep the whole arm clear of the camera and stand.',
+              )}
+            </Typography.Paragraph>
+          )}
           {stage === 'avoiding-camera' && (
             <Typography.Paragraph>
               {t('Moving to the camera-avoidance position')}
@@ -623,11 +721,13 @@ export function WebCalibrationWorkspace({
                       )}
                 </Typography.Paragraph>
               )}
-              {stage === 'ready' && s?.referencePosition && s.teachingId && (
+              {stage === 'ready' && s?.referencePosition && (
                 <>
                   <Typography.Paragraph>
                     {t(
-                      'Calibration automatically retries eligible interruptions, verifies the boundaries, finds a Safe Position, and saves the result when all checks pass.',
+                      automaticTeaching
+                        ? 'Calibration automatically retries eligible interruptions, verifies the boundaries, finds a Safe Position, and saves the result when all checks pass.'
+                        : 'Calibration collects points from the manually recorded reference, runs boundary verification, then pauses for a Safe Position and final confirmation.',
                     )}
                   </Typography.Paragraph>
                   <Checkbox
@@ -639,7 +739,7 @@ export function WebCalibrationWorkspace({
                     }}
                   >
                     {t(
-                      'I confirm the screen is horizontal and securely fixed, the tool has elastic compliance, and the workspace is clear for sampling and automatic boundary verification.',
+                      'I confirm the screen is horizontal and securely fixed, the tool has elastic compliance, and the workspace is clear for sampling and boundary verification.',
                     )}
                   </Checkbox>
                 </>

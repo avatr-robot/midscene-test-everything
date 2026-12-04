@@ -3,9 +3,14 @@ import type { CameraCorrection } from '@midscene/robotics-shared/contracts';
 import { App, Button } from 'antd';
 import { Camera, Eraser, ScanLine, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { clearCameraPerspective } from '../calibration/clear-perspective';
 import { ScreenCalibClient } from '../calibration/marker-client';
 import type { CameraView } from '../camera-preview';
-import { type CameraScreen, focusEyeLevelCamera } from '../cameras';
+import {
+  type CalibrationCameraMode,
+  type CameraScreen,
+  focusEyeLevelCamera,
+} from '../cameras';
 import { useLanguage, useT } from '../i18n';
 import type { CameraPerspectiveClearTarget } from '../workspace-eye-level-outlines';
 import {
@@ -20,6 +25,7 @@ export function CameraPerspectiveActions({
   showEditPerspective = true,
   showClearPerspective = Boolean(screen.hasCorrection),
   clearTarget,
+  calibrationMode = 'dual',
   robot,
   disabled,
   onChanged,
@@ -29,12 +35,14 @@ export function CameraPerspectiveActions({
   showEditPerspective?: boolean;
   showClearPerspective?: boolean;
   clearTarget?: CameraPerspectiveClearTarget;
+  calibrationMode?: CalibrationCameraMode;
   robot?: { session: string; detect(): void };
   disabled: boolean;
   onChanged(view: CameraView): Promise<void>;
 }) {
   const t = useT();
   const zh = useLanguage() === 'zh';
+  const singleCamera = calibrationMode === 'single';
   const { message, modal } = App.useApp();
   const [draft, setDraft] = useState<PerspectiveDraft>();
   const [request, setRequest] = useState(0);
@@ -218,13 +226,21 @@ export function CameraPerspectiveActions({
             modal.confirm({
               title: t('clearCorrectionTitle'),
               content: clearTarget?.screenIds
-                ? zh
-                  ? `清除“${clearTarget.screenName}”的透视校正和页面映射，屏幕本身会保留。`
-                  : `Clear perspective correction and page mapping for “${clearTarget.screenName}”. The screen itself is kept.`
-                : robot
+                ? singleCamera
                   ? zh
-                    ? '清除这台相机下所有屏幕的透视校正和页面映射，屏幕本身会保留。'
-                    : 'Clear perspective correction and page mapping for every screen on this camera. The screens themselves are kept.'
+                    ? `清除“${clearTarget.screenName}”的透视校正和页面映射，同时清除该单相机的参考位和相机侧 A/B 示教。屏幕本身会保留。`
+                    : `Clear perspective correction and page mapping for “${clearTarget.screenName}”, and reset the single-camera reference and camera-side A/B teaching. The screen itself is kept.`
+                  : zh
+                    ? `清除“${clearTarget.screenName}”的透视校正和页面映射，屏幕本身会保留。`
+                    : `Clear perspective correction and page mapping for “${clearTarget.screenName}”. The screen itself is kept.`
+                : robot
+                  ? singleCamera
+                    ? zh
+                      ? '清除这台相机下所有屏幕的透视校正和页面映射，同时清除该单相机的参考位和相机侧 A/B 示教。屏幕本身会保留。'
+                      : 'Clear perspective correction and page mapping for every screen on this camera, and reset the single-camera reference and camera-side A/B teaching. The screens themselves are kept.'
+                    : zh
+                      ? '清除这台相机下所有屏幕的透视校正和页面映射，屏幕本身会保留。'
+                      : 'Clear perspective correction and page mapping for every screen on this camera. The screens themselves are kept.'
                   : t('clearCorrectionBody'),
               okText: t('clearCorrection'),
               okButtonProps: { danger: true },
@@ -233,11 +249,14 @@ export function CameraPerspectiveActions({
                 if (scope.current.signal.aborted) return;
                 try {
                   if (robot) {
-                    await new ScreenCalibClient(
-                      clearTarget?.cameraId ?? cameraId,
-                    ).clearCameraPerspectives(
-                      clearTarget?.cameraId ?? cameraId,
-                      clearTarget?.screenIds,
+                    const clearCameraId = clearTarget?.cameraId ?? cameraId;
+                    await clearCameraPerspective(
+                      new ScreenCalibClient(clearCameraId),
+                      {
+                        cameraId: clearCameraId,
+                        cameraMode: calibrationMode,
+                        screenIds: clearTarget?.screenIds,
+                      },
                     );
                   } else {
                     const response = await fetch(

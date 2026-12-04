@@ -18,6 +18,7 @@ import {
 import { Check, CircleSlash, ScanLine } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { CalibrationCameraMode } from '../../../cameras';
 import { CameraCornerEditor } from '../../CameraCornerEditor';
 import { CorrectedPreview } from '../../CorrectedPreview';
 import { calibrationErrorText, t, useCalibrationLanguage } from '../../i18n';
@@ -60,6 +61,7 @@ export function CameraMappingStep({
   phoneConnected,
   phoneFullscreen = phoneConnected,
   mappingReady = true,
+  cameraMode = 'dual',
   mapping,
   mappingError,
   screenAssociation,
@@ -93,6 +95,7 @@ export function CameraMappingStep({
    */
   phoneFullscreen?: boolean;
   mappingReady?: boolean;
+  cameraMode?: CalibrationCameraMode;
   mapping?: WebCalibrationMapping;
   mappingError?: string;
   screenAssociation?: {
@@ -137,6 +140,7 @@ export function CameraMappingStep({
   const canConfirm =
     mapped && phoneConnected && phoneFullscreen && validity !== 'invalid';
   const verified = canConfirm && mappingReady && !mappingError;
+  const dualCameraMode = cameraMode === 'dual';
   const notice = error ?? mappingError;
   const associationResults = screenAssociation?.data?.screens ?? [];
   const associatedCount = associationResults.filter(
@@ -319,7 +323,9 @@ export function CameraMappingStep({
           showIcon
           message={calibrationErrorText(screenAssociation.error)}
         />
-      ) : screenAssociation?.data && !screenAssociation.data.sideCamera ? (
+      ) : dualCameraMode &&
+        screenAssociation?.data &&
+        !screenAssociation.data.sideCamera ? (
         <Typography.Text type="secondary">
           {t(
             'Set the screen camera to Overhead and assign exactly one Eye-level camera.',
@@ -480,7 +486,11 @@ export function CameraMappingStep({
           {t('Clear every applied perspective correction for this camera?')}
         </Typography.Paragraph>
         <Typography.Text type="secondary">
-          {t('Saved screens are kept for recalibration.')}
+          {t(
+            dualCameraMode
+              ? 'Saved screens are kept for recalibration.'
+              : 'Clearing the perspective also resets the single-camera reference and camera-side A/B teaching for this camera.',
+          )}
         </Typography.Text>
         {clearError && <Alert type="error" showIcon message={clearError} />}
       </Modal>

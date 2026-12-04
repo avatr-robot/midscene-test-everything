@@ -39,6 +39,7 @@ afterEach(() => {
 async function setup(
   deviceId = 'cam',
   provided?: Awaited<ReturnType<typeof fixture>>,
+  allowManualCameraBoundary = false,
 ) {
   const f = provided ?? (await fixture());
   const originalBinding = f.store.list().workstation!;
@@ -115,6 +116,7 @@ async function setup(
   const forScreen = (owner: string) =>
     new CalibrationWorkflow(f.runtime, {
       deviceId: owner,
+      allowManualCameraBoundary: () => allowManualCameraBoundary,
       vision: {
         assertPerspectiveCurrent,
         binding,
@@ -1842,6 +1844,95 @@ it('records the installation start, requires corridor confirmation and reuses th
     expect(recreated.referencePosition).toEqual(reference);
     expect(recreated.teachingId).toBe(saved.teachingId);
     expect(f.adapter.movements).toHaveLength(0);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it('records matching camera-side boundary points and reuses the taught plane', async () => {
+  const f = await setup('cam', undefined, true);
+  try {
+    await f.recordReference();
+    const reference = f.service.status()!.referencePosition!;
+
+    await f.service.command(f.state.id, 'position-boundary', true);
+    await rstest.waitFor(async () =>
+      expect((await f.adapter.getState()).dragMode).toBe(true),
+    );
+    f.adapter.setPoseForTesting(
+      pose(
+        reference.positionMm.x,
+        reference.positionMm.y + 50,
+        reference.positionMm.z,
+      ),
+    );
+    await f.service.command(f.state.id, 'record-boundary', true);
+
+    await f.service.command(f.state.id, 'position-boundary', true);
+    await rstest.waitFor(async () =>
+      expect((await f.adapter.getState()).dragMode).toBe(true),
+    );
+    f.adapter.setPoseForTesting(
+      pose(
+        reference.positionMm.x + 40,
+        reference.positionMm.y + 50,
+        reference.positionMm.z,
+      ),
+    );
+    await f.service.command(f.state.id, 'record-boundary', true);
+
+    await expect(
+      f.service.command(f.state.id, 'save-teaching', false),
+    ).rejects.toMatchObject({ code: 'CONFIRMATION_REQUIRED' });
+    const saved = await f.service.command(f.state.id, 'save-teaching', true);
+    expect(saved.teachingId).toBeDefined();
+    expect(saved.cameraBoundaryPosition).toBeDefined();
+    expect(saved.cameraBoundaryEndPosition).toBeDefined();
+    expect(f.service.setup().teaching?.cameraBoundary.normal).toEqual({
+      x: 0,
+      y: 1,
+    });
+
+    const recreated = await f.service.create();
+    expect(recreated.referencePosition).toEqual(reference);
+    expect(recreated.teachingId).toBe(saved.teachingId);
+    expect(recreated.cameraBoundaryPosition).toBeDefined();
+    expect(recreated.cameraBoundaryEndPosition).toBeDefined();
+    expect(f.adapter.movements).toHaveLength(0);
+
+    rstest
+      .spyOn(AutomaticCapture.prototype, 'run')
+      .mockImplementation(async (host) => {
+        await new Promise<void>((resolve) =>
+          host.signal.addEventListener('abort', () => resolve(), {
+            once: true,
+          }),
+        );
+      });
+    f.adapter.setPoseForTesting(reference);
+    const collecting = await f.service.command(
+      recreated.id,
+      'start-fast',
+      true,
+    );
+    expect(collecting.stage).toBe('collecting');
+    expect(collecting.errorDetails?.code).not.toBe('CAMERA_ENVELOPE_REQUIRED');
+  } finally {
+    await f.dispose();
+  }
+});
+
+it('keeps hand-taught boundaries disabled for probe-based camera setups', async () => {
+  const f = await setup();
+  try {
+    await f.recordReference();
+    await expect(
+      f.service.command(f.state.id, 'position-boundary', true),
+    ).rejects.toMatchObject({
+      code: 'INVALID_COMMAND',
+      message:
+        'The camera-side boundary is measured by the probe; teaching it by hand is no longer supported.',
+    });
   } finally {
     await f.dispose();
   }
