@@ -14,11 +14,16 @@ import type { PlaygroundDevices } from './devices.js';
 import {
   type TwinCameraPose,
   type TwinCameraProbeSample,
-  type TwinCameraScreenSample,
   estimateCameraPose,
   estimateProbeCameraPose,
 } from './twin-camera.js';
+import { estimateVerifiedScreenCameraPose } from './twin-current-camera.js';
 import { visualScreenOriginMm, visualTipOffsetMm } from './twin-geometry.js';
+import {
+  type CurrentTwinScreen,
+  readCurrentTwinSideEvidence,
+  recentTwinBoundaryBatch,
+} from './twin-side-evidence.js';
 import type {
   TwinBlockedReason,
   TwinCameraSnapshot,
@@ -51,7 +56,7 @@ type CameraSource = {
   name: string;
   robotProfileId: string;
   toolProfileId: string;
-  samples: TwinCameraScreenSample[];
+  samples: CurrentTwinScreen[];
 };
 
 function cameraSnapshot(
@@ -122,18 +127,87 @@ async function eyeLevelCameraSnapshot(
     horizontalFlip: sideSettings.horizontalFlip,
     verticalFlip: sideSettings.verticalFlip,
   };
+  const overheadSize = {
+    width: screen.correction.sourceWidth,
+    height: screen.correction.sourceHeight,
+    horizontalFlip: overheadSettings.horizontalFlip,
+    verticalFlip: overheadSettings.verticalFlip,
+  };
+  const tool = store.getTool(scope.toolProfileId);
+  const state = data.calibrationBatch;
+  const batch =
+    state?.postponeBoundary && state.cameraId === cameraId ? state : undefined;
+  const audit = controllerRuntime(devices.arm).auditStore;
+  const recent = batch
+    ? undefined
+    : recentTwinBoundaryBatch(audit?.recent(200) ?? [], cameraId);
+  const current = batch ?? recent;
+  if (current) {
+    // A postponed batch establishes the current screen geometry. Returning to
+    // a previous planar probe here would draw a different installation.
+    if (
+      source.samples.some(
+        ({ rawCalibration }) =>
+          rawCalibration.robotProfileId !== scope.robotProfileId ||
+          rawCalibration.toolProfileId !== scope.toolProfileId,
+      ) ||
+      (batch &&
+        (batch.status !== 'completed' ||
+          batch.postCalibrationBoundaryIssue === 'context-changed' ||
+          batch.robotProfileId !== scope.robotProfileId ||
+          batch.toolProfileId !== scope.toolProfileId ||
+          batch.items.length !== source.samples.length ||
+          !source.samples.every(({ screenId, rawCalibration }) =>
+            batch.items.some(
+              (item) =>
+                item.deviceId === screenId &&
+                item.status === 'completed' &&
+                item.calibrationProfileId === rawCalibration.id,
+            ),
+          ))) ||
+      (recent &&
+        (recent.outcome === 'stopped' ||
+          recent.detail?.issue === 'context-changed' ||
+          source.samples.some(
+            ({ rawCalibration }) =>
+              Date.parse(rawCalibration.updatedAt) > Date.parse(recent.at),
+          )))
+    )
+      return;
+    const evidence = await readCurrentTwinSideEvidence({
+      auditFile: audit?.filePath,
+      batchId: current.id,
+      cameraId,
+      sideCameraId: side.id,
+      overheadFrame: overheadSize,
+      sideFrame: sideSize,
+      screens: source.samples,
+    }).catch(() => undefined);
+    if (!evidence) return;
+    const { screenGroups, references, supplemental } = evidence;
+    const verified =
+      estimateVerifiedScreenCameraPose(screenGroups, references, sideSize) ??
+      (supplemental.length
+        ? estimateVerifiedScreenCameraPose(
+            screenGroups,
+            [...references, ...supplemental],
+            sideSize,
+          )
+        : undefined);
+    if (!verified) return;
+    const { pose } = verified;
+    return cameraSnapshot(side.id, side.name, 'eye-level', {
+      ...pose,
+      positionMm: visualScreenOriginMm(pose.positionMm, tool),
+    });
+  }
+
   const probes = store.installationCameraProbes({
     ...scope,
     sideCameraId: side.id,
-    overheadSize: {
-      width: screen.correction.sourceWidth,
-      height: screen.correction.sourceHeight,
-      horizontalFlip: overheadSettings.horizontalFlip,
-      verticalFlip: overheadSettings.verticalFlip,
-    },
+    overheadSize,
     sideSize,
   });
-  const tool = store.getTool(scope.toolProfileId);
   const fit = (samples: readonly TwinCameraProbeSample[]) =>
     estimateProbeCameraPose(
       samples.map(({ tip, side }) => ({
@@ -307,6 +381,8 @@ export async function buildTwinScene(
         samples: [],
       };
       source.samples.push({
+        screenId: target.id,
+        rawCalibration: calibration,
         calibration: {
           origin: originMm,
           xAxis: { ...calibration.xAxis },
