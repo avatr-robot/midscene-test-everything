@@ -2,7 +2,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { CalibrationPageLayout } from '@midscene/robotics-shared/assisted-contracts';
 import { markerNoiseAllowancePx } from '@midscene/robotics-shared/marker-contracts';
 import sharp from 'sharp';
-import { decodeArucoMarkers } from './aruco-markers.js';
+import {
+  decodeArucoMarkers,
+  decodeArucoMarkersAtScale,
+} from './aruco-markers.js';
 import { RobotVisionError } from './errors.js';
 import { MarkerCalibrationDetector } from './screen-marker-detector.js';
 import {
@@ -22,6 +25,7 @@ import type {
 
 export { markerSvg } from './aruco-markers.js';
 type Markers = CalibrationPageLayout['markers'];
+type ArucoMarkers = Awaited<ReturnType<typeof decodeArucoMarkers>>;
 
 export function calibrationMarkerBlackCorners(
   marker: Pick<Markers[number], 'x' | 'y' | 'size'>,
@@ -48,40 +52,74 @@ export function hasMappingMarkerCoverage(fit: number, check: number) {
   );
 }
 
-export async function detectCalibrationMarkers(jpeg: Buffer, markers: Markers) {
-  function uniqueContours(
-    found: Awaited<ReturnType<typeof decodeArucoMarkers>>,
-  ) {
-    // A sharp, front-facing border can decode twice, from its outer and inner contours.
-    // Use the outside corners for fitting and keep spatially distinct copies ambiguous.
-    const diagonal = (m: (typeof found)[number]) =>
-      pointDistance(m.corners[0], m.corners[2]);
-    const unique: typeof found = [];
-    for (const marker of found.sort((a, b) => diagonal(b) - diagonal(a))) {
-      if (
-        !unique.some(
-          (other) =>
-            other.id === marker.id &&
-            marker.corners.every(
-              (p, i) =>
-                pointDistance(p, other.corners[i]) <= 0.08 * diagonal(other),
-            ),
-        )
+function uniqueContours(found: ArucoMarkers) {
+  // A sharp, front-facing border can decode twice, from its outer and inner contours.
+  // Use the outside corners for fitting and keep spatially distinct copies ambiguous.
+  const diagonal = (m: ArucoMarkers[number]) =>
+    pointDistance(m.corners[0], m.corners[2]);
+  const unique: ArucoMarkers = [];
+  for (const marker of found.sort((a, b) => diagonal(b) - diagonal(a))) {
+    if (
+      !unique.some(
+        (other) =>
+          other.id === marker.id &&
+          marker.corners.every(
+            (p, i) =>
+              pointDistance(p, other.corners[i]) <= 0.08 * diagonal(other),
+          ),
       )
-        unique.push(marker);
-    }
-    return unique;
+    )
+      unique.push(marker);
   }
-  let observed = uniqueContours(await decodeArucoMarkers(jpeg));
-  const counts = markers.map(
-    ({ code }) => observed.filter((m) => m.id === code).length,
+  return unique;
+}
+
+function markerIdsToRetry(
+  observed: ArucoMarkers,
+  expectedIds: readonly number[],
+) {
+  const counts = expectedIds.map(
+    (id) => observed.filter((marker) => marker.id === id).length,
   );
-  // Enhance only an incomplete read. A duplicate ID is already ambiguous.
-  if (counts.includes(0) && counts.every((count) => count <= 1))
-    observed = uniqueContours([
-      ...observed,
-      ...(await decodeArucoMarkers(jpeg, true)),
-    ]);
+  // A spatially ambiguous ID cannot be resolved by another pass of this frame.
+  if (counts.some((count) => count > 1)) return new Set<number>();
+  return new Set(expectedIds.filter((_, index) => counts[index] === 0));
+}
+
+export async function readCalibrationMarkerCorners(
+  jpeg: Buffer,
+  expectedIds: readonly number[],
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const raw = uniqueContours(await decodeArucoMarkers(jpeg));
+  signal?.throwIfAborted();
+  if (!markerIdsToRetry(raw, expectedIds).size) return raw;
+
+  const enhanced = await decodeArucoMarkers(jpeg, true).catch(() => []);
+  signal?.throwIfAborted();
+  const observed = uniqueContours([...raw, ...enhanced]);
+  // Try a larger scale as well for the short edges of an oblique marker.
+  for (const scale of [0.5, 2 / 3]) {
+    const missing = markerIdsToRetry(observed, expectedIds);
+    if (!missing.size) break;
+    const smaller = await decodeArucoMarkersAtScale(jpeg, scale).catch(
+      () => [],
+    );
+    signal?.throwIfAborted();
+    // Keep the earlier corner measurements for IDs we already read.
+    observed.push(
+      ...uniqueContours(smaller.filter(({ id }) => missing.has(id))),
+    );
+  }
+  return observed;
+}
+
+export async function detectCalibrationMarkers(jpeg: Buffer, markers: Markers) {
+  const observed = await readCalibrationMarkerCorners(
+    jpeg,
+    markers.map(({ code }) => code),
+  );
   return fitCalibrationMarkerMapping(observed, markers);
 }
 
