@@ -690,6 +690,7 @@ export interface CameraKeepOut {
     | 'taught'
     | 'derived-screen-group'
     | 'derived-camera-edge'
+    | 'derived-camera-position'
     | 'derived-probe';
 }
 export interface CameraAvoidanceEstimate {
@@ -714,6 +715,8 @@ export interface InstallationCameraSide {
   probeHomography?: number[];
   /** A bench point observed in this view, fixing the visible side of the plane. */
   probeReference?: ScreenPoint;
+  /** Lens XY estimates from the full fit and independent screen holdouts. */
+  boundaryLensPositions?: ScreenPoint[];
 }
 /**
  * The motion envelope: one forbidden half-plane per camera, derived from the

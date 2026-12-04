@@ -263,6 +263,35 @@ it('ranks misread overhead observations without accepting the fit', () => {
   ).toBeUndefined();
 });
 
+it('suggests rereading a small pixel error that destabilizes the camera direction', () => {
+  const project = ({ x, y }: Vec) => {
+    const depth = 1 + 0.00022 * y;
+    return { x: (500 + 2 * x) / depth, y: (500 + 2 * y) / depth };
+  };
+  const samples = [...probePattern(50), ...probePattern(34, 0.37)].map(
+    ({ dx, dy }) => {
+      const tip = { x: dx, y: dy, z: PROBE_Z };
+      return { tip, overhead: project(tip) };
+    },
+  );
+  const tip = { x: 22, y: 30, z: PROBE_Z };
+  const pixel = project(tip);
+  const misread = { tip, overhead: { ...pixel, x: pixel.x + 8 } };
+  expect(
+    fitProbeCamera({ role: 'overhead', observations: [...samples, misread] }),
+  ).toBeUndefined();
+  const [candidate] = probeOverheadRefinementCandidates([...samples, misread]);
+  expect(candidate.observation).toBe(misread);
+  expect(candidate.errorPx).toBeLessThan(12);
+  expect(candidate.directionChangeDeg).toBeGreaterThan(30);
+  expect(
+    fitProbeCamera({
+      role: 'overhead',
+      observations: [...samples, { tip, overhead: pixel }],
+    }),
+  ).toBeDefined();
+});
+
 it('keeps the measured side when the robot origin is behind the camera', () => {
   const fit = fitProbeCamera({
     role: 'overhead',

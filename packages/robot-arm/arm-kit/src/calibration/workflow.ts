@@ -16,10 +16,14 @@ import type {
   AutomaticCaptureHost,
   AutomaticExplorationMode,
   CalibrationLogoStatus,
+  CalibrationMarkerProbeShadowSummary,
   CalibrationPageLayout,
   CalibrationPageReply,
   CalibrationPageUpdate,
   CalibrationPhoneStatus,
+  CalibrationProbeProgress,
+  CalibrationProbeProjectionDiagnostic,
+  CalibrationProbeSupplementProgress,
   CalibrationRecoveryDecision,
   CalibrationRecoveryEvidence,
   CalibrationRecoveryHistoryEntry,
@@ -93,6 +97,8 @@ import { AutomaticCapture } from './exploration/capture.js';
 import { fitExploration } from './exploration/fit.js';
 import type { FastSamplingCheckpoint } from './exploration/sampler.js';
 import type { CalibrationRecoveryAdvisor } from './exploration/types.js';
+import { MarkerProbeAudit } from './marker-probe-audit.js';
+import type { ProbeScreenMarkers } from './marker-probe.js';
 import { invertMapping, pointDistance, project } from './phone/geometry.js';
 import {
   CalibrationPhoneSession,
@@ -103,10 +109,11 @@ import {
   type ProbeDerivation,
   deriveProbeEnvelopeFromSavedProbe,
   installationCameraSides,
+  probePlaneMatchesHeight,
   probeReferenceApproach,
   savedProbeMatchesLive,
 } from './probe-derivation.js';
-import { runCameraProbe } from './probe-session.js';
+import { PROBE_BOX_MM, runCameraProbe } from './probe-session.js';
 import { knownScreenTravelHeight, pageOrderedQuad } from './screen-position.js';
 import { CalibrationSetup, calibrationGeometryKey } from './setup.js';
 import { SAMPLED_SURFACE_LIMIT_MM } from './surface.js';
@@ -273,6 +280,11 @@ export interface ReferenceLandingCheck {
 
 export interface ReferenceInspection {
   check(): void;
+  /** Reads real screen marker corners from this observation's original image pair. */
+  probeScreenMarkers?: () => Promise<ProbeScreenMarkers | undefined>;
+  readIndependentProbeTips?: (
+    signal: AbortSignal,
+  ) => Promise<Pick<StereoCameraSample, 'overhead' | 'side'> | undefined>;
   overheadTip?: WebPoint;
   /** Refines geometry in this observation's source frame without refreshing clearance. */
   refineOverheadTip?: (hint: WebPoint) => Promise<WebPoint | undefined>;
@@ -287,12 +299,15 @@ export interface ReferenceInspection {
   suggestsLowClearance?: true;
   sideTip?: WebPoint;
   landing?: ReferenceLandingDebug;
+  /** Both visible tips measured in the same landing observation. */
+  landingTipObservation?: Pick<StereoCameraSample, 'overhead' | 'side'>;
   timing?: ReferenceObservationTiming;
   usedPreviousClearance?: boolean;
   cameraFrames?: Pick<InstallationCameraProbe, 'overheadSize' | 'sideSize'>;
   /** Both coordinates were measured in one current frame pair. */
   currentProbeTips?: Pick<StereoCameraSample, 'overhead' | 'side'> & {
     cameraFrames: NonNullable<ReferenceInspection['cameraFrames']>;
+    probeScreenMarkers?: ReferenceInspection['probeScreenMarkers'];
     check(): void;
     compared?: true;
   };
@@ -302,11 +317,31 @@ export interface ReferenceInspection {
 
 export interface ReferencePositioningOptions {
   bootstrap?: boolean;
+  readModelRequestCount?: () => number;
+  onMarkerProbeShadow?: (summary: CalibrationMarkerProbeShadowSummary) => void;
   onPhase?: (phase: CalibrationReferencePhase) => void;
+  onProbeProjection?: (
+    diagnostic?: CalibrationProbeProjectionDiagnostic,
+  ) => void;
+  onProbeSupplement?: (progress: CalibrationProbeSupplementProgress) => void;
+  onProbeProgress?: (progress: CalibrationProbeProgress) => void;
+  onReferenceCameraWitness?: (witness: ReferenceCameraWitness) => void;
+  onVisionFailure?: (
+    reason: 'timeout' | 'network',
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+  onVisionReadSucceeded?: () => void;
   /** The eye-level camera, used to name its half-plane in the probe envelope. */
   sideCameraId?: string;
   /** Controller pose at the operator's explicit clearance confirmation. */
   operatorClearancePose?: CartesianPose;
+}
+
+export interface ReferenceCameraWitness {
+  envelopeId: string;
+  sideCameraId: string;
+  frames: NonNullable<ReferenceInspection['cameraFrames']>;
+  sample: StereoCameraSample;
 }
 
 /** Coordinates an explicit calibration task; setup and phone requests have independent lifetimes. */
@@ -2942,6 +2977,15 @@ export class CalibrationWorkflow {
     check: () => void;
     sideCameraId?: string;
     preferredCenter?: WebPoint;
+    onFixedCameraCheck: (reason: string) => void;
+    startMarkerAudit: (audit: MarkerProbeAudit) => void;
+    readBoundaryModelRequests: () => number | undefined;
+    envelopeStarted: number;
+    probeStart: CartesianPose;
+    onMarkerProbeShadow?: ReferencePositioningOptions['onMarkerProbeShadow'];
+    onProbeProjection?: ReferencePositioningOptions['onProbeProjection'];
+    onProbeSupplement?: ReferencePositioningOptions['onProbeSupplement'];
+    onProbeProgress?: ReferencePositioningOptions['onProbeProgress'];
     measure: <T>(event: string, run: () => Promise<T>) => Promise<T>;
   }) {
     const input = this.input!;
@@ -2960,6 +3004,13 @@ export class CalibrationWorkflow {
       this.options.deviceId,
       ...screenCorrections.map(({ screenId }) => screenId),
     ];
+    const withProbeScreenId = (
+      diagnostic?: CalibrationProbeProjectionDiagnostic,
+    ) =>
+      diagnostic && {
+        ...diagnostic,
+        screenId: mappedIds[diagnostic.screenIndex],
+      };
     const screenScope = () => {
       const data = store.list();
       return {
@@ -2987,14 +3038,54 @@ export class CalibrationWorkflow {
     );
     const cameraIds = { overhead: input.cameraId, side: args.sideCameraId };
     const previousEnvelope = store.installationEnvelope(input);
-    const completeScreenScope =
+    const coversActiveScreens =
       scope.screenIds.length > 0 &&
       scope.screenIds.length === mappedIds.length &&
-      scope.screenIds.every(
-        (id) => mappedIds.includes(id) && scope.screenMappingFingerprints[id],
-      );
+      scope.screenIds.every((id) => mappedIds.includes(id));
+    const completeScreenScope =
+      coversActiveScreens &&
+      scope.screenIds.every((id) => scope.screenMappingFingerprints[id]);
     const canReuseForGroup =
       Boolean(args.sideCameraId) && !previousEnvelope && completeScreenScope;
+    const startTip = contactPoint(args.probeStart, args.tool.offsetMm);
+    const workAreaCorners = [-PROBE_BOX_MM, PROBE_BOX_MM].flatMap((dx) =>
+      [-PROBE_BOX_MM, PROBE_BOX_MM].map((dy) => ({
+        x: startTip.x + dx,
+        y: startTip.y + dy,
+      })),
+    );
+    const markerAudit =
+      args.sideCameraId &&
+      new MarkerProbeAudit(
+        {
+          correction,
+          additionalCorrections,
+          cameraIds: { overhead: input.cameraId, side: args.sideCameraId },
+          workAreaCorners,
+        },
+        args.readBoundaryModelRequests,
+        args.envelopeStarted,
+        args.onMarkerProbeShadow,
+      );
+    if (markerAudit) {
+      args.startMarkerAudit(markerAudit);
+      // Cold installations can have all current outlines before each screen
+      // has a durable mapping fingerprint. The shadow never reuses these fits.
+      if (!coversActiveScreens)
+        markerAudit.invalidate('incomplete-screen-mappings');
+    }
+    const hasProbeHistory = Boolean(profiles.installationCameraProbes?.length);
+    if (!args.sideCameraId) args.onFixedCameraCheck('no-side-camera');
+    else if (previousEnvelope)
+      args.onFixedCameraCheck('current-envelope-present');
+    else if (!completeScreenScope)
+      args.onFixedCameraCheck('incomplete-screen-mappings');
+    else
+      args.onFixedCameraCheck(
+        hasProbeHistory
+          ? 'no-independent-observations'
+          : 'no-saved-observations',
+      );
     let cameraFrames: ReferenceInspection['cameraFrames'];
     let orientation: CartesianPose['orientation'] | undefined;
     let consistentCapture = true;
@@ -3029,20 +3120,47 @@ export class CalibrationWorkflow {
       additionalCorrections,
       cameraIds,
       preferredCenter: args.preferredCenter,
+      onProbeProgress: (progress) => {
+        if (progress.stage !== 'verified') args.onProbeProgress?.(progress);
+      },
+      onProbeProjection: (diagnostic) => {
+        args.onProbeProjection?.(withProbeScreenId(diagnostic));
+      },
+      onProbeSupplement: (progress) => {
+        args.onProbeSupplement?.({
+          ...progress,
+          before: withProbeScreenId(progress.before),
+          after: withProbeScreenId(progress.after),
+        });
+      },
       reuse: canReuseForGroup
         ? (observations) => {
-            if (!consistentCapture) return;
+            if (!consistentCapture) {
+              args.onFixedCameraCheck('inconsistent-capture-or-orientation');
+              return;
+            }
+            if (!cameraCandidates?.length) return;
             const witnesses = observations.filter((observation) =>
               independentObservations.has(observationKey(observation)),
             );
-            if (witnesses.length < MIN_PROBE_REUSE_SAMPLES) return;
-            const match = cameraCandidates?.find(
-              ({ saved, derivation }) =>
-                witnesses.every(
-                  ({ tip }) =>
-                    Math.abs(tip.z - saved.planeZmm) <=
-                    REFERENCE_POSITION_TOLERANCE_MM,
-                ) && savedProbeMatchesLive(derivation, witnesses),
+            if (witnesses.length < MIN_PROBE_REUSE_SAMPLES) {
+              args.onFixedCameraCheck('insufficient-independent-observations');
+              return;
+            }
+            const atHeight = cameraCandidates.filter(({ saved }) =>
+              witnesses.every(({ tip }) =>
+                probePlaneMatchesHeight(saved.planeZmm, tip.z),
+              ),
+            );
+            const match = atHeight.find(({ derivation }) =>
+              savedProbeMatchesLive(derivation, witnesses),
+            );
+            args.onFixedCameraCheck(
+              match
+                ? 'verified'
+                : atHeight.length
+                  ? 'live-projection-mismatch'
+                  : 'probe-height-mismatch',
             );
             if (!match) return;
             reusedCamera = match.saved;
@@ -3096,26 +3214,34 @@ export class CalibrationWorkflow {
             side: view.sideTip,
           };
           independentObservations.add(observationKey(observation));
-          if (canReuseForGroup)
-            cameraCandidates ??= store
-              .installationCameraProbes({
-                ...input,
-                sideCameraId: args.sideCameraId,
-                ...view.cameraFrames,
-              })
-              .flatMap((saved) => {
-                if (
-                  Math.abs(tip.z - saved.planeZmm) >
-                  REFERENCE_POSITION_TOLERANCE_MM
-                )
-                  return [];
-                const derivation = deriveProbeEnvelopeFromSavedProbe({
-                  probe: saved,
-                  correction,
-                  additionalCorrections,
-                });
-                return derivation ? [{ saved, derivation }] : [];
+          if (canReuseForGroup && !cameraCandidates) {
+            const captures = store.installationCameraProbes({
+              ...input,
+              sideCameraId: args.sideCameraId,
+              ...view.cameraFrames,
+            });
+            const planes = captures.filter((saved) =>
+              probePlaneMatchesHeight(saved.planeZmm, tip.z),
+            );
+            cameraCandidates = planes.flatMap((saved) => {
+              const derivation = deriveProbeEnvelopeFromSavedProbe({
+                probe: saved,
+                correction,
+                additionalCorrections,
               });
+              return derivation ? [{ saved, derivation }] : [];
+            });
+            if (!hasProbeHistory)
+              args.onFixedCameraCheck('no-saved-observations');
+            else if (!captures.length)
+              args.onFixedCameraCheck('no-matching-camera-setup-or-capture');
+            else if (!planes.length)
+              args.onFixedCameraCheck('probe-height-mismatch');
+            else if (!cameraCandidates.length)
+              args.onFixedCameraCheck('saved-fit-unusable-for-screen-group');
+            else
+              args.onFixedCameraCheck('insufficient-independent-observations');
+          }
         }
         const refine = view.refineOverheadTip;
         return {
@@ -3123,6 +3249,38 @@ export class CalibrationWorkflow {
           sideTip: view.sideTip,
           clearance: view.travelClearance,
           checkObservation: view.check,
+          onSample: markerAudit
+            ? (sample) => {
+                if (!consistentCapture)
+                  markerAudit.invalidate('capture-changed');
+                // A clearance comparison may have selected a separate current-only
+                // tip reading. Use its own marker frames for both coordinates.
+                if (
+                  currentTips &&
+                  !currentTips.compared &&
+                  currentTips.probeScreenMarkers &&
+                  semanticJson(currentTips.cameraFrames) ===
+                    semanticJson(view.cameraFrames)
+                ) {
+                  markerAudit.sample(
+                    {
+                      tip: sample.tip,
+                      overhead: currentTips.overhead,
+                      side: currentTips.side,
+                    },
+                    true,
+                    currentTips.probeScreenMarkers,
+                  );
+                } else {
+                  markerAudit.sample(
+                    sample,
+                    view.independentProbeFrame === true,
+                    view.probeScreenMarkers,
+                    view.readIndependentProbeTips,
+                  );
+                }
+              }
+            : undefined,
           refineOverheadTip: refine
             ? (hint) => args.measure('tipRefinement', () => refine(hint))
             : undefined,
@@ -3131,6 +3289,10 @@ export class CalibrationWorkflow {
       signal: args.signal,
     });
     const retainedCamera = probe.reused ? reusedCamera : undefined;
+    if (markerAudit) {
+      if (probe.reused) markerAudit.invalidate('fixed-camera-reused');
+      else markerAudit.fullProbe = probe.derivation;
+    }
     const retainedCameraKey = retainedCamera && semanticJson(retainedCamera);
     let checkStereoEvidence: (() => void) | undefined;
     const assertCurrent = () => {
@@ -3319,11 +3481,16 @@ export class CalibrationWorkflow {
       }
     });
     args.check();
+    args.onProbeProgress?.({ stage: 'verified', moves: probe.poses.length });
     return {
       envelope,
       attempts: probe.attempts,
       rejectedPreflights: probe.rejectedPreflights,
       supplementalSamples: probe.supplementalSamples,
+      viewRecoverySamples: probe.viewRecoverySamples,
+      projectionSupplementalSamples: probe.projectionSupplementalSamples,
+      viewLimited: probe.viewLimited,
+      inwardSearch: probe.inwardSearch,
       overheadRereads: probe.overheadRereads,
       stereoScreenCount,
       fixedCameraReuse: canReuseForGroup
@@ -4330,6 +4497,7 @@ export class CalibrationWorkflow {
     const referenceStarted = performance.now();
     const referenceTiming = new Map<string, { count: number; ms: number }>();
     const referenceSteps: VisualReferenceStep[] = [];
+    const referenceCameraWitnesses: ReferenceCameraWitness[] = [];
     let markerWaitMs = 0;
     let referenceFailure: { code: string; message: string } | undefined;
     let referenceQuality: ReferenceQuality | undefined;
@@ -4396,12 +4564,70 @@ export class CalibrationWorkflow {
               409,
             );
         };
+        let witnessEnvelopeId: string | undefined;
+        const witnessPoses: CartesianPose[] = [];
+        const collectCameraWitness = async (
+          inspection: ReferenceInspection,
+          pose: CartesianPose | undefined,
+        ) => {
+          const sideCameraId = options.sideCameraId;
+          const frames = inspection.cameraFrames;
+          if (
+            !options.onReferenceCameraWitness ||
+            !witnessEnvelopeId ||
+            !sideCameraId ||
+            !frames ||
+            !pose ||
+            witnessPoses.length >= 8 ||
+            witnessPoses.some((samplePose) => near(pose, samplePose))
+          )
+            return;
+
+          const probe = inspection.independentProbeFrame
+            ? inspection.currentProbeTips
+            : undefined;
+          const pairedTips = probe ?? inspection.landingTipObservation;
+          const overhead = pairedTips?.overhead;
+          const side = pairedTips?.side;
+          if (
+            !overhead ||
+            !side ||
+            ![overhead.x, overhead.y, side.x, side.y].every(
+              (value) => Number.isFinite(value) && value >= 0 && value <= 1000,
+            )
+          )
+            return;
+
+          // This is optional evidence from an existing paired observation.
+          // A readback after capture confirms that the observed pose held still.
+          const actual = await host.read().catch(() => undefined);
+          if (!actual || !near(actual, pose)) return;
+          try {
+            inspection.check();
+          } catch {
+            return;
+          }
+          witnessPoses.push(actual);
+          referenceCameraWitnesses.push({
+            envelopeId: witnessEnvelopeId,
+            sideCameraId,
+            frames,
+            sample: {
+              tip: contactPoint(actual, tool.offsetMm),
+              overhead,
+              side,
+            },
+          });
+        };
         const inspect = async (
           centered: boolean,
           tipOnly = false,
           clearanceCheck?: ReferenceClearanceCheck,
           landingCheck?: ReferenceLandingCheck,
         ) => {
+          assertMarkers();
+          const recoverVision = options.onVisionFailure;
+          const observationPose = recoverVision ? await host.read() : undefined;
           assertMarkers();
           const started = performance.now();
           const observeCurrent = () =>
@@ -4420,25 +4646,59 @@ export class CalibrationWorkflow {
               }
               return view;
             });
-          const inspection = await observeCurrent().catch((error: unknown) => {
-            if (
-              !isRobotArmError(error) ||
-              error.details?.referenceObservationExpired !== true
-            )
-              throw error;
-            assertMarkers();
-            debug(
-              `Reference observation expired; recapturing at rest for ${s.id}`,
-            );
-            return observeCurrent();
-          });
+          let retriedExpiredFrame = false;
+          let inspection: ReferenceInspection;
+          for (;;) {
+            try {
+              inspection = await observeCurrent();
+              break;
+            } catch (error) {
+              observationSignal.throwIfAborted();
+              if (!isRobotArmError(error)) throw error;
+              const reason = error.details?.modelFailure;
+              if (
+                recoverVision &&
+                (reason === 'timeout' || reason === 'network')
+              ) {
+                assertMarkers();
+                if (!(await recoverVision(reason, observationSignal)))
+                  throw error;
+                observationSignal.throwIfAborted();
+              } else {
+                if (
+                  error.details?.referenceObservationExpired !== true ||
+                  retriedExpiredFrame
+                )
+                  throw error;
+                retriedExpiredFrame = true;
+              }
+              assertMarkers();
+              const currentMapping = await this.configuration.assertCurrent();
+              if (!sameVisionMapping(currentMapping.vision, mapping.vision))
+                throw new RobotArmError(
+                  'VISION_BINDING_CHANGED',
+                  'Camera correction changed. Check camera mapping.',
+                  409,
+                );
+              if (observationPose && !near(await host.read(), observationPose))
+                throw new RobotArmError(
+                  'NOT_READY',
+                  'The robot moved after the reference positioning check.',
+                  409,
+                );
+              assertMarkers();
+              debug(`Recapturing the reference at rest for ${s.id}`);
+            }
+          }
           timeReference('observe', performance.now() - started);
           if (inspection.timing) {
             timeReference('capture', inspection.timing.captureMs);
             timeReference('verify', inspection.timing.verifyMs);
           }
+          await collectCameraWitness(inspection, observationPose);
           checkCameras = inspection.check;
           assertMarkers();
+          options.onVisionReadSucceeded?.();
           return inspection;
         };
         const start = await this.runtime.assertCalibrationMotionReady(
@@ -4799,10 +5059,17 @@ export class CalibrationWorkflow {
           );
           let envelopeReuseCheck = approach
             ? 'current-pose-or-clearance'
-            : 'no-current-envelope';
-          let alignmentReading:
-            | { pose: CartesianPose; view: ReferenceInspection }
-            | undefined;
+            : savedProbe
+              ? 'no-usable-probe-projection'
+              : 'no-current-envelope';
+          if (
+            savedProbe &&
+            (!savedProbe.screenIds?.length ||
+              !savedProbe.screenIds.every(
+                (id) => savedProbe.screenMappingFingerprints?.[id],
+              ))
+          )
+            envelopeReuseCheck = 'incomplete-screen-mappings';
           const independentlyCleared = (
             pose: CartesianPose,
             view: ReferenceInspection,
@@ -4821,7 +5088,38 @@ export class CalibrationWorkflow {
                 capturedAt,
               };
           };
+          const clearanceComparison = (
+            pose: CartesianPose,
+            anchor: ReturnType<typeof independentlyCleared>,
+            maximumRiseMm: number,
+          ) => {
+            if (!anchor) return;
+            const deltaZMm =
+              contactPoint(pose, tool.offsetMm).z - anchor.tipZMm;
+            if (
+              deltaZMm >= -REFERENCE_POSITION_TOLERANCE_MM &&
+              deltaZMm <= maximumRiseMm &&
+              quaternionDistance(pose.orientation, anchor.orientation) <=
+                REFERENCE_ORIENTATION_TOLERANCE_RAD
+            )
+              return { capturedAt: anchor.capturedAt, deltaZMm };
+          };
+          let alignmentReading:
+            | {
+                pose: CartesianPose;
+                view: ReferenceInspection;
+                clearanceAnchor: ReturnType<typeof independentlyCleared>;
+              }
+            | undefined;
           const envelopeStarted = performance.now();
+          const probeRunId = randomUUID();
+          const readRequests = options.readModelRequestCount;
+          const initialModelRequests = readRequests?.() ?? 0;
+          let finalModelRequests: number | undefined;
+          const readBoundaryModelRequests = () =>
+            finalModelRequests ??
+            (readRequests && readRequests() - initialModelRequests);
+          let markerAudit: MarkerProbeAudit | undefined;
           const timings = new Map<string, { count: number; ms: number }>();
           envelopeTiming = timings;
           let phase: 'storedEnvelope' | 'clearance' | 'probe' | undefined;
@@ -4840,11 +5138,19 @@ export class CalibrationWorkflow {
           let attempts: number | undefined;
           let rejectedPreflights: unknown;
           let supplementalSamples: unknown;
+          let viewRecoverySamples: unknown;
+          let projectionSupplementalSamples: unknown;
+          let viewLimited: unknown;
+          let inwardSearch: unknown;
           let overheadRereads: unknown;
           let stereoScreenCount: number | undefined;
+          let probeProjection: CalibrationProbeProjectionDiagnostic | undefined;
+          let probeProgress: CalibrationProbeProgress | undefined;
           let screenProjectionSpreadMm: unknown;
           let fixedCameraReuse: string | undefined;
+          let fixedCameraReuseReason: string | undefined;
           let clearanceReused = false;
+          let clearanceReferenceRetained = false;
           let measuredEnvelope: InstallationEnvelope | undefined;
           const measureBoundary = this.runtime.withProbeWindow(async () => {
             if (
@@ -4950,6 +5256,9 @@ export class CalibrationWorkflow {
                     cleared(view)
                       ? {
                           pose: searchStart,
+                          clearanceAnchor: view.usedPreviousClearance
+                            ? alignmentClearance
+                            : undefined,
                           view: {
                             ...view,
                             check: () => {
@@ -4964,19 +5273,11 @@ export class CalibrationWorkflow {
                   const tip = contactPoint(searchStart, tool.offsetMm);
                   const predicted = approach.project(tip);
                   const anchor = alignmentClearance;
-                  const deltaZMm = anchor
-                    ? tip.z - anchor.tipZMm
-                    : Number.POSITIVE_INFINITY;
-                  const comparison =
-                    anchor &&
-                    deltaZMm >= -REFERENCE_POSITION_TOLERANCE_MM &&
-                    deltaZMm <= BOOTSTRAP_MAX_LIFT_MM &&
-                    quaternionDistance(
-                      searchStart.orientation,
-                      anchor.orientation,
-                    ) <= REFERENCE_ORIENTATION_TOLERANCE_RAD
-                      ? { capturedAt: anchor.capturedAt, deltaZMm }
-                      : undefined;
+                  const comparison = clearanceComparison(
+                    searchStart,
+                    anchor,
+                    BOOTSTRAP_MAX_LIFT_MM,
+                  );
                   const overheadReentry =
                     (reentering && predicted && nearOverheadEdge(predicted)) ||
                     undefined;
@@ -5100,10 +5401,8 @@ export class CalibrationWorkflow {
                           ...capture,
                           sideCameraId: options.sideCameraId,
                         })
-                        .some(
-                          ({ planeZmm }) =>
-                            Math.abs(planeZmm - approach.planeZmm) <=
-                            REFERENCE_POSITION_TOLERANCE_MM,
+                        .some(({ planeZmm }) =>
+                          probePlaneMatchesHeight(planeZmm, approach.planeZmm),
                         );
                     let currentTips = freshCurrentTips(view);
                     if (
@@ -5187,23 +5486,57 @@ export class CalibrationWorkflow {
               );
               // Establish clearance before any XY sampling. Recovery lifts
               // vertically from the measured pose and never lowers blind.
-              const alignedView =
+              const alignment =
                 alignmentReading?.pose === searchStart
-                  ? alignmentReading.view
+                  ? alignmentReading
                   : undefined;
-              if (alignedView) await assertSearchPose();
-              const startReading = alignedView && currentReading(alignedView);
+              if (alignment) await assertSearchPose();
+              const startReading = alignment && currentReading(alignment.view);
               clearanceReused = startReading !== undefined;
               let initial: ReferenceInspection | undefined =
                 await prepareClearance(startReading, undefined, true);
               const probeStart = searchStart;
-              let confirmed = independentlyCleared(probeStart, initial);
+              const probeStartZ = contactPoint(probeStart, tool.offsetMm).z;
+              // A confirmed lift can still be the probe's clearance reference
+              // when live reprojection rejects the stored envelope.
+              const retainedClearance =
+                initial === startReading
+                  ? alignment?.clearanceAnchor
+                  : undefined;
+              clearanceReferenceRetained = retainedClearance !== undefined;
+              let confirmed =
+                independentlyCleared(probeStart, initial) ?? retainedClearance;
               let previousSideTip = initial.sideTip;
               let previousOverheadTip = initial.overheadTip;
-              let preferComparison = false;
+              let preferComparison = clearanceReferenceRetained;
               setPhase('probe');
               onPhase?.('probing-camera-sides');
               const probe = await this.probeCameraEnvelope({
+                probeStart,
+                startMarkerAudit: (audit) => {
+                  markerAudit = audit;
+                },
+                readBoundaryModelRequests,
+                envelopeStarted,
+                onMarkerProbeShadow: options.onMarkerProbeShadow,
+                onProbeProgress: (progress) => {
+                  probeProgress = progress;
+                  options.onProbeProgress?.(progress);
+                },
+                onProbeProjection: (diagnostic) => {
+                  probeProjection = diagnostic;
+                  options.onProbeProjection?.(diagnostic);
+                },
+                onProbeSupplement: (progress) => {
+                  debug(
+                    `Camera-side supplemental sample ${JSON.stringify({
+                      attemptId: s.id,
+                      probeRunId,
+                      ...progress,
+                    })}`,
+                  );
+                  options.onProbeSupplement?.(progress);
+                },
                 host: { read, preflight },
                 inspect: async (pose) => {
                   if (initial) {
@@ -5216,17 +5549,20 @@ export class CalibrationWorkflow {
                     previousSideTip = undefined;
                     previousOverheadTip = undefined;
                   }
-                  const deltaZMm = confirmed
-                    ? contactPoint(pose, tool.offsetMm).z - confirmed.tipZMm
-                    : Number.POSITIVE_INFINITY;
+                  const tipZMm = contactPoint(pose, tool.offsetMm).z;
+                  const usingRetainedClearance =
+                    confirmed !== undefined && confirmed === retainedClearance;
                   const comparison =
-                    confirmed &&
-                    Math.abs(deltaZMm) <= REFERENCE_POSITION_TOLERANCE_MM &&
-                    quaternionDistance(
-                      pose.orientation,
-                      confirmed.orientation,
-                    ) <= REFERENCE_ORIENTATION_TOLERANCE_RAD
-                      ? { capturedAt: confirmed.capturedAt, deltaZMm }
+                    !usingRetainedClearance ||
+                    Math.abs(tipZMm - probeStartZ) <=
+                      REFERENCE_POSITION_TOLERANCE_MM
+                      ? clearanceComparison(
+                          pose,
+                          confirmed,
+                          usingRetainedClearance
+                            ? BOOTSTRAP_MAX_LIFT_MM
+                            : REFERENCE_POSITION_TOLERANCE_MM,
+                        )
                       : undefined;
                   const probeTip = { hint: previousOverheadTip };
                   // Once a comparison was needed, start with the fresh
@@ -5236,7 +5572,7 @@ export class CalibrationWorkflow {
                       ? await inspect(false, false, {
                           detail: true,
                           sideTip: previousSideTip,
-                          tipZMm: contactPoint(pose, tool.offsetMm).z,
+                          tipZMm,
                           previousClearance: comparison,
                           probeTip,
                         })
@@ -5265,11 +5601,19 @@ export class CalibrationWorkflow {
                 check,
                 sideCameraId: options.sideCameraId,
                 preferredCenter: approach?.center,
+                onFixedCameraCheck: (reason) => {
+                  fixedCameraReuseReason = reason;
+                },
                 measure: measureEnvelope,
               });
               attempts = probe.attempts;
               rejectedPreflights = probe.rejectedPreflights;
               supplementalSamples = probe.supplementalSamples;
+              viewRecoverySamples = probe.viewRecoverySamples;
+              projectionSupplementalSamples =
+                probe.projectionSupplementalSamples;
+              viewLimited = probe.viewLimited;
+              inwardSearch = probe.inwardSearch;
               overheadRereads = probe.overheadRereads;
               stereoScreenCount = probe.stereoScreenCount;
               fixedCameraReuse = probe.fixedCameraReuse;
@@ -5291,6 +5635,11 @@ export class CalibrationWorkflow {
             vendorCode = armError?.details?.vendorCode;
             rejectedPreflights ??= armError?.details?.rejectedPreflights;
             supplementalSamples ??= armError?.details?.supplementalSamples;
+            viewRecoverySamples ??= armError?.details?.viewRecoverySamples;
+            projectionSupplementalSamples ??=
+              armError?.details?.projectionSupplementalSamples;
+            viewLimited ??= armError?.details?.viewLimited;
+            inwardSearch ??= armError?.details?.inwardSearch;
             overheadRereads ??= armError?.details?.overheadRereads;
             screenProjectionSpreadMm =
               armError?.details?.screenProjectionSpreadMm;
@@ -5299,12 +5648,16 @@ export class CalibrationWorkflow {
           } finally {
             setPhase();
             envelopeTiming = undefined;
+            const modelRequests = readBoundaryModelRequests();
+            finalModelRequests = modelRequests;
             debug(
               `Camera-side envelope timing ${JSON.stringify({
                 attemptId: s.id,
+                probeRunId,
                 path,
                 ok: failure === undefined,
                 totalMs: Math.round(performance.now() - envelopeStarted),
+                modelRequests,
                 failure,
                 probeReason,
                 vendorCode,
@@ -5318,17 +5671,42 @@ export class CalibrationWorkflow {
                 attempts,
                 rejectedPreflights,
                 supplementalSamples,
+                viewRecoverySamples,
+                projectionSupplementalSamples,
+                viewLimited,
+                inwardSearch,
                 overheadRereads,
                 stereoScreenCount,
                 screenProjectionSpreadMm,
+                probeProjection,
+                probeProgress,
                 clearanceReused,
+                clearanceReferenceRetained,
                 fixedCameraReuse,
+                fixedCameraReuseReason,
                 storedEnvelopeCheck: envelopeReuseCheck,
                 planeZmm: measuredEnvelope?.probe?.planeZmm,
                 boundaries: measuredEnvelope?.boundaries,
               })}`,
             );
+            // Finish the marker audit in the background. The boundary request
+            // count ends here, before the final audit read or landing requests.
+            if (markerAudit) {
+              void markerAudit
+                .finish(failure ? 'probe-incomplete' : undefined)
+                .then((shadow) => {
+                  debug(
+                    `Camera-side marker shadow ${JSON.stringify({ probeRunId, attemptId: s.id, path, modelRequests, ...shadow })}`,
+                  );
+                })
+                .catch((error) =>
+                  debug(
+                    `Camera-side marker diagnostics unavailable: ${errorText(error)}`,
+                  ),
+                );
+            }
           }
+          witnessEnvelopeId = measuredEnvelope?.id;
           searchStart = await host.read();
         }
         let expected = target;
@@ -5566,6 +5944,8 @@ export class CalibrationWorkflow {
       const actual = await task;
       check();
       s.referencePosition = actual;
+      for (const witness of referenceCameraWitnesses)
+        options.onReferenceCameraWitness?.(witness);
       s.bootstrap = bootstrap || undefined;
       this.fixedFirstProbe = 'outline' in saved;
       aligned = true;

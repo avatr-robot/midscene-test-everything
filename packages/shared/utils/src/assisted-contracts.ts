@@ -379,6 +379,8 @@ export interface CalibrationBoundaryOverlay {
   allowed: WebPoint;
   /** True for an approximate screen quad or a projection at probe height. */
   estimated?: boolean;
+  /** The saved boundary direction was verified against the fitted lens side. */
+  cameraPositionVerified?: true;
 }
 /** Approximate stylus footprints in the original camera image, in source pixels. */
 export interface CalibrationPreviewPositions {
@@ -878,6 +880,7 @@ export interface ReferenceObservationDebug {
 export type CalibrationReferencePhase =
   | 'preparing'
   | 'probing-camera-sides'
+  | 'checking-transfer'
   | 'checking-height'
   | 'rechecking-height'
   | 'lifting'
@@ -891,9 +894,55 @@ export type CalibrationReferencePhase =
   | 'manual-placement'
   | 'failed';
 
+/** Candidate evaluation alongside the normal boundary probe. */
+export interface CalibrationMarkerProbeShadowSummary {
+  status: 'collecting' | 'candidate' | 'verified' | 'rejected';
+  reason?: string;
+  holdoutCount?: number;
+}
+
+export interface CalibrationProbeProjectionDiagnostic {
+  /** Zero-based index in the probe's screen group, with the target first. */
+  screenIndex: number;
+  screenId?: string;
+  /** Zero-based page corner in clockwise order from the top left. */
+  cornerIndex: number;
+  /** Null when a validation projection has no finite intersection. */
+  spreadMm: number | null;
+  limitMm: number;
+}
+
+export interface CalibrationProbeSupplementProgress {
+  remaining: number;
+  before?: CalibrationProbeProjectionDiagnostic;
+  after?: CalibrationProbeProjectionDiagnostic;
+  completed?: true;
+}
+
+export interface CalibrationProbeProgress {
+  stage: 'short-probe' | 'full-probe' | 'verified';
+  /** Probe moves completed and observed by the session. */
+  moves: number;
+}
+
+export interface CalibrationVisionRecovery {
+  status: 'retrying' | 'waiting';
+  reason: 'timeout' | 'network';
+  attempt: number;
+  /** Wall-clock deadline in milliseconds for the current recovery window. */
+  deadlineAt: number;
+  usingBackup?: boolean;
+}
+
 export interface CalibrationReferenceGuidance {
   screenId: string;
   phase: CalibrationReferencePhase;
+  visionRecovery?: CalibrationVisionRecovery;
+  usingBackupModel?: true;
+  probeProjection?: CalibrationProbeProjectionDiagnostic;
+  probeSupplement?: CalibrationProbeSupplementProgress;
+  probeProgress?: CalibrationProbeProgress;
+  markerProbeShadow?: CalibrationMarkerProbeShadowSummary;
   observation?: ReferenceObservationDebug;
   /** Latest overhead tip check. Null means the model returned no usable point. */
   overheadTip?: WebPoint | null;
@@ -958,6 +1007,8 @@ export interface CalibrationBatchState {
     screenProfileId?: string;
     name: string;
     runIds: string[];
+    /** Terminal marker comparison for the latest attempt on this screen. */
+    markerProbeShadow?: CalibrationMarkerProbeShadowSummary;
     progress?: {
       phase: string;
       message?: string;
@@ -995,9 +1046,46 @@ export interface CalibrationBatchState {
   }>;
 }
 
+/** Below 12% frame margin a normal 10 mm first leg needs intermediate checks. */
+export const PROBE_START_EDGE_MARGIN = 120;
+
+export interface CalibrationProbeMarkerCoverage {
+  missingFitIds: number[];
+  missingCheckIds: number[];
+}
+
+export interface CalibrationProbeStartCheck {
+  capturedAt: string;
+  overheadTip: WebPoint | null;
+  sideTip: WebPoint | null;
+  tipError?: string;
+  markerCoverage?: {
+    /** Expected marker IDs in clockwise order from the page's top left. */
+    fitIds: readonly number[];
+    overhead?: CalibrationProbeMarkerCoverage;
+    side?: CalibrationProbeMarkerCoverage;
+  };
+}
+
+export interface CalibrationBoundaryPreview {
+  path:
+    | 'screen-geometry'
+    | 'stored-envelope'
+    | 'fixed-camera'
+    | 'full-probe'
+    | 'missing-camera';
+  reason: string;
+  storedBoundaryReason?: string;
+  markerProbeCheck?: 'pending';
+  probeHeights?: { currentTipZmm: number; savedPlanesZmm: number[] };
+}
+
 export interface CalibrationBatchPlan {
   cameraId: string;
   version: string;
+  /** Saved boundary version used to refresh the camera preview. */
+  envelopeFingerprint?: string;
+  boundaryPreview?: CalibrationBoundaryPreview;
   screens: {
     screenId: string;
     name: string;
@@ -1040,6 +1128,8 @@ export interface CalibrationBatchCommand {
     | 'retry'
     | 'skip'
     | 'stop'
+    | 'extend-vision-recovery'
+    | 'manual-vision-reference'
     | 'accept'
     | 'record-safe-position'
     | 'confirm-shared-parking'

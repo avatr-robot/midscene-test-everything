@@ -8,6 +8,7 @@ import {
   deriveProbeEnvelopeFromProbe,
   deriveProbeEnvelopeFromSavedProbe,
   installationCameraSides,
+  projectProbeScreens,
   savedProbeMatchesLive,
 } from '../src/calibration/probe-derivation.js';
 import type {
@@ -111,6 +112,43 @@ it('turns a probe into both camera boundaries and the screen quad', () => {
   expect(boundaries[0].point.y).toBeCloseTo(minY - 15, 6);
   expect(boundaries[1].point.y).toBeCloseTo(maxY + 15, 6);
   expect(boundaries[0].offsetMm).toBe(15);
+});
+
+it('records the screen displacement from each omitted observation', () => {
+  const projected = projectProbeScreens([correction], {
+    homography: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    validationHomographies: [
+      [1, 0, 9, 0, 1, 0, 0, 0, 1],
+      [1, 0, 0, 0, 1, 23, 0, 0, 1],
+    ],
+  });
+  expect(projected?.holdoutSpreadsMm[0]).toBeCloseTo(9);
+  expect(projected?.holdoutSpreadsMm[1]).toBeCloseTo(23);
+  expect(projected?.worstCorner?.spreadMm).toBeCloseTo(23);
+});
+
+it('identifies the worst page corner across rotated screen outlines', () => {
+  const shifted: CameraCorrection = {
+    sourceWidth: 1000,
+    sourceHeight: 1000,
+    rotation: 90,
+    points: {
+      topLeft: { x: 700, y: 100 },
+      topRight: { x: 900, y: 100 },
+      bottomRight: { x: 900, y: 300 },
+      bottomLeft: { x: 700, y: 300 },
+    },
+  };
+  const result = projectProbeScreens([correction, shifted], {
+    homography: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    validationHomographies: [[1, 0, 0, 0, 1, 0, -0.0001, 0, 1]],
+  });
+  expect(result?.worstCorner).toMatchObject({
+    screenIndex: 1,
+    cornerIndex: 3,
+    target: { x: 900, y: 300 },
+  });
+  expect(result?.worstCorner?.spreadMm).toBeGreaterThan(15);
 });
 
 it('digests the exact probe inputs', () => {

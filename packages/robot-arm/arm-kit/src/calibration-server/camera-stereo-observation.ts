@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import { solveLinearSystem } from '@midscene/robotics-shared/camera/vision-geometry';
 import {
   calibrationMarkerBlackCorners,
@@ -11,6 +12,7 @@ import {
   triangulateStereoPoint,
 } from '../calibration/camera-stereo.js';
 import { fitSamplePlane } from '../calibration/exploration/plane.js';
+import type { ProbeMarkerView } from '../calibration/marker-probe.js';
 import { pageOrderedQuad } from '../calibration/screen-position.js';
 import type { CameraFrame } from '../camera/types.js';
 import {
@@ -44,56 +46,159 @@ export function cameraProbeImage(
   }
 }
 
-/** Recover a screen in the probe's coordinate frame from shared markers. */
-export async function observeStereoScreen(input: {
-  model: StereoCameraModel;
-  layout: CalibrationPageLayout;
-  /** Require the fresh overhead markers to agree with this screen's mapping. */
-  correction?: CameraCorrection;
+interface ScreenMarkerFrames {
   overhead: CameraFrame;
   side: CameraFrame;
   overheadSize: CameraProbeImage;
   sideSize: CameraProbeImage;
-}) {
-  const { model, layout, correction, overheadSize, sideSize } = input;
-  if (
-    correction &&
-    (correction.sourceWidth !== overheadSize.width ||
-      correction.sourceHeight !== overheadSize.height)
-  )
-    return;
-  const readings = await Promise.all(
-    [input.overhead, input.side].map(({ jpeg }) =>
-      detectCalibrationMarkers(jpeg, layout.markers),
-    ),
-  ).catch((error: unknown) => {
-    if (!correction) throw error;
-    return undefined;
-  });
-  if (!readings) return;
-  const [overhead, side] = readings;
-  if (
-    [overhead, side].some(
-      ({ markerErrorPx }) =>
-        !Number.isFinite(markerErrorPx) || markerErrorPx > 8,
-    )
-  )
-    return;
+}
 
+type MarkerDetection = Awaited<ReturnType<typeof detectCalibrationMarkers>>;
+type MarkerPair = [MarkerDetection, MarkerDetection];
+
+async function decodeProbeMarkers(
+  frames: ScreenMarkerFrames,
+  layout: CalibrationPageLayout,
+  signal: AbortSignal,
+): Promise<MarkerPair | undefined> {
+  signal.throwIfAborted();
+  const url = import.meta.url.endsWith('.ts')
+    ? new URL(
+        '../../dist/calibration-server/probe-marker-decode-worker.js',
+        import.meta.url,
+      )
+    : new URL('./probe-marker-decode-worker.js', import.meta.url);
+  const images = [frames.overhead, frames.side].map((frame) =>
+    Uint8Array.from(frame.jpeg),
+  );
+  const worker = new Worker(url, {
+    workerData: { images, markers: layout.markers },
+    transferList: images.map((image) => image.buffer),
+  });
+  let abort: (() => void) | undefined;
+  try {
+    return await new Promise<MarkerPair | undefined>((resolve, reject) => {
+      abort = () => resolve(undefined);
+      signal.addEventListener('abort', abort, { once: true });
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', () => resolve(undefined));
+    });
+  } finally {
+    if (abort) signal.removeEventListener('abort', abort);
+    void worker.terminate().catch(() => undefined);
+  }
+}
+
+/** Share completed raw corners. A foreground stereo check never waits on optional background work. */
+export function createScreenMarkerReader(frames: ScreenMarkerFrames) {
+  const decoded = new Map<string, MarkerPair>();
+  const foreground = new Map<string, Promise<MarkerPair | undefined>>();
+  const background = new Map<string, Promise<MarkerPair | undefined>>();
+  return async (
+    layout: CalibrationPageLayout,
+    correction?: CameraCorrection,
+    shadowSignal?: AbortSignal,
+  ) => {
+    const { overheadSize } = frames;
+    if (
+      correction &&
+      (correction.sourceWidth !== overheadSize.width ||
+        correction.sourceHeight !== overheadSize.height)
+    )
+      return;
+    const key = JSON.stringify(layout.markers);
+    let readings = decoded.get(key);
+    if (!readings) {
+      const cache = shadowSignal ? background : foreground;
+      let pending = cache.get(key);
+      if (!pending) {
+        pending = shadowSignal
+          ? decodeProbeMarkers(frames, layout, shadowSignal)
+          : Promise.all([
+              detectCalibrationMarkers(frames.overhead.jpeg, layout.markers),
+              detectCalibrationMarkers(frames.side.jpeg, layout.markers),
+            ]);
+        cache.set(key, pending);
+      }
+      readings = await pending.catch((error: unknown) => {
+        if (!correction) throw error;
+        return undefined;
+      });
+      if (readings) decoded.set(key, readings);
+    }
+    if (
+      !readings ||
+      readings.some(
+        ({ markerErrorPx }) =>
+          !Number.isFinite(markerErrorPx) || markerErrorPx > 8,
+      )
+    )
+      return;
+    const [overhead, side] = readings;
+    const { width, height } = layout;
+    const displayCorners = correction
+      ? quadToArray(screenMarkerLayout(layout).points)
+      : [
+          { x: 0, y: 0 },
+          { x: width, y: 0 },
+          { x: width, y: height },
+          { x: 0, y: height },
+        ];
+    if (
+      correction &&
+      !matchesCurrentScreen(overhead.webToImage, displayCorners, correction)
+    )
+      return;
+    return { overhead, side, displayCorners };
+  };
+}
+
+/** Preserve the independently observed raw image corners, including held-out markers. */
+export function probeMarkerView(
+  layout: CalibrationPageLayout,
+  reading: MarkerDetection,
+  size: CameraProbeImage,
+  capturedAt: number,
+): ProbeMarkerView {
+  return {
+    width: size.width,
+    height: size.height,
+    capturedAt,
+    markers: layout.markers.flatMap((marker) => {
+      const decoded = reading.markerCorners.find(
+        ({ id }) => id === marker.code,
+      );
+      return decoded
+        ? [
+            {
+              id: marker.code,
+              purpose: marker.purpose,
+              page: calibrationMarkerBlackCorners(marker),
+              image: decoded.corners,
+            },
+          ]
+        : [];
+    }),
+  };
+}
+
+/** Recover a screen in the probe's coordinate frame from shared markers. */
+export async function observeStereoScreen(
+  input: ScreenMarkerFrames & {
+    model: StereoCameraModel;
+    layout: CalibrationPageLayout;
+    /** Require the fresh overhead markers to agree with this screen's mapping. */
+    correction?: CameraCorrection;
+    readMarkers?: ReturnType<typeof createScreenMarkerReader>;
+  },
+) {
+  const { model, layout, correction, overheadSize, sideSize } = input;
+  const readMarkers = input.readMarkers ?? createScreenMarkerReader(input);
+  const pair = await readMarkers(layout, correction);
+  if (!pair) return;
+  const { overhead, side, displayCorners } = pair;
   const { width, height } = layout;
-  const displayCorners = correction
-    ? quadToArray(screenMarkerLayout(layout).points)
-    : [
-        { x: 0, y: 0 },
-        { x: width, y: 0 },
-        { x: width, y: height },
-        { x: 0, y: height },
-      ];
-  if (
-    correction &&
-    !matchesCurrentScreen(overhead.webToImage, displayCorners, correction)
-  )
-    return;
   const normalizedPage = ({ x, y }: ScreenPoint) => ({
     x: x / width - 0.5,
     y: y / height - 0.5,

@@ -1204,6 +1204,15 @@ export class ProfileStore {
     toolProfileId: string;
     cameraId: string;
   }): InstallationEnvelope | undefined {
+    return this.installationEnvelopeStatus(input).envelope;
+  }
+
+  installationEnvelopeStatus(
+    input: Pick<
+      InstallationEnvelope,
+      'robotProfileId' | 'toolProfileId' | 'cameraId'
+    >,
+  ): { envelope?: InstallationEnvelope; reason?: string } {
     const robot = this.getRobot(input.robotProfileId);
     const tool = this.getTool(input.toolProfileId);
     const envelope = this.data.installationEnvelopes?.find(
@@ -1214,15 +1223,20 @@ export class ProfileStore {
         entry.robotGeometryRevision === robot.geometryRevision &&
         entry.toolGeometryRevision === tool.geometryRevision,
     );
-    if (!envelope || this.envelopeStale(envelope)) return;
-    return structuredClone(envelope);
+    if (!envelope)
+      return {
+        reason:
+          'No boundary is saved for the current overhead camera and robot/tool geometry.',
+      };
+    const reason = this.envelopeMismatch(envelope);
+    return reason ? { reason } : { envelope: structuredClone(envelope) };
   }
   /**
    * An envelope measured against a different camera mapping or screen set no
    * longer describes this installation. Reporting it as absent is the safe
    * answer: the motion gate then refuses until a probe refreshes it.
    */
-  private envelopeStale(envelope: InstallationEnvelope) {
+  private envelopeMismatch(envelope: InstallationEnvelope) {
     const screenMappings = envelope.screenMappingFingerprints;
     // A batch updates the workstation preview as it switches screens.
     // Complete per-screen bindings describe the installation throughout.
@@ -1235,7 +1249,7 @@ export class ProfileStore {
       envelope.visionFingerprint !== undefined &&
       envelope.visionFingerprint !== fingerprint
     )
-      return true;
+      return 'The workstation camera mapping has changed since the boundary was saved.';
     if (
       Object.entries(screenMappings ?? {}).some(
         ([id, saved]) =>
@@ -1243,8 +1257,8 @@ export class ProfileStore {
           saved,
       )
     )
-      return true;
-    if (!envelope.screenIds) return false;
+      return 'A screen mapping has changed since the boundary was saved.';
+    if (!envelope.screenIds) return;
     const current = (this.data.screenTargets ?? [])
       .filter(
         (target) =>
@@ -1255,10 +1269,11 @@ export class ProfileStore {
       .map((target) => target.id)
       .sort();
     const saved = [...envelope.screenIds].sort();
-    return (
+    if (
       current.length !== saved.length ||
       current.some((id, index) => id !== saved[index])
-    );
+    )
+      return 'The screen group has changed since the boundary was saved.';
   }
   /** Every fresh envelope this installation has, over all of its cameras. */
   installationEnvelopes(
@@ -1274,7 +1289,7 @@ export class ProfileStore {
           entry.toolProfileId === tool.id &&
           entry.robotGeometryRevision === robot.geometryRevision &&
           entry.toolGeometryRevision === tool.geometryRevision &&
-          !this.envelopeStale(entry),
+          !this.envelopeMismatch(entry),
       )
       .map((entry) => structuredClone(entry));
   }

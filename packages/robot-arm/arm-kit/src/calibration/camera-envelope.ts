@@ -21,6 +21,10 @@ export interface ProbeObservation {
 
 export type ProbeCameraRole = 'overhead' | 'side';
 
+export function triangleArea(a: ScreenPoint, b: ScreenPoint, c: ScreenPoint) {
+  return Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / 2;
+}
+
 /**
  * What one camera's probe pattern resolved: where the bench plane lands in its
  * image, and which side of the screens the camera stands on.
@@ -60,9 +64,11 @@ export interface ProbeFitOptions {
   maxHeightSpreadMm?: number;
 }
 
+export const MIN_PROBE_FOOTPRINT_MM2 = 300;
+
 const DEFAULT_OPTIONS: Required<ProbeFitOptions> = {
   minSpanMm: 25,
-  minAreaMm2: 300,
+  minAreaMm2: MIN_PROBE_FOOTPRINT_MM2,
   maxResidualPx: 12,
   maxHeightSpreadMm: 1.5,
 };
@@ -86,7 +92,7 @@ function finitePoint<T extends { x: number; y: number }>(
 }
 
 /** Area covered by the probe positions. */
-function footprint(points: readonly ScreenPoint[]): number {
+export function probeFootprintMm2(points: readonly ScreenPoint[]): number {
   const hull = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
   const cross = (o: ScreenPoint, a: ScreenPoint, b: ScreenPoint) =>
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
@@ -142,7 +148,7 @@ export function probeCameraStillMatches(
     pairs.length !== observations.length ||
     pairs.length < MIN_PROBE_REUSE_SAMPLES ||
     span(tips) < DEFAULT_OPTIONS.minSpanMm ||
-    footprint(tips) < DEFAULT_OPTIONS.minAreaMm2 ||
+    probeFootprintMm2(tips) < DEFAULT_OPTIONS.minAreaMm2 ||
     !screens.length
   )
     return false;
@@ -150,7 +156,7 @@ export function probeCameraStillMatches(
     pairs.length === MIN_PROBE_REUSE_SAMPLES &&
     tips.some(
       (_, index) =>
-        footprint(tips.filter((_, other) => index !== other)) <
+        probeFootprintMm2(tips.filter((_, other) => index !== other)) <
         DEFAULT_OPTIONS.minAreaMm2 / 4,
     )
   )
@@ -217,22 +223,48 @@ export function fitProbeCamera(
   return fitProbeCameraWithValidation(input)?.fit;
 }
 
-/** Only suggest rereads when the camera geometry can predict held-out points. */
+/** Rank held-out readings that destabilize direction or have large pixel errors. */
 export function probeOverheadRefinementCandidates(
   observations: readonly ProbeObservation[],
-): { observation: ProbeObservation; errorPx: number }[] {
-  const result = fitProbeCameraWithValidation({
-    role: 'overhead',
-    observations,
-    options: { maxResidualPx: Number.MAX_VALUE },
-  });
+): {
+  observation: ProbeObservation;
+  errorPx: number;
+  directionChangeDeg?: number;
+}[] {
+  const result = fitProbeCameraWithValidation(
+    {
+      role: 'overhead',
+      observations,
+      options: { maxResidualPx: Number.MAX_VALUE },
+    },
+    true,
+  );
   return (result?.validation ?? [])
-    .filter(({ errorPx }) => errorPx > DEFAULT_OPTIONS.maxResidualPx)
-    .sort((a, b) => b.errorPx - a.errorPx)
-    .map(({ observation, errorPx }) => ({ observation, errorPx }));
+    .filter(
+      ({ errorPx, directionAgreement }) =>
+        directionAgreement < MIN_DIRECTION_AGREEMENT ||
+        errorPx > DEFAULT_OPTIONS.maxResidualPx,
+    )
+    .sort(
+      (a, b) =>
+        Math.min(a.directionAgreement, MIN_DIRECTION_AGREEMENT) -
+          Math.min(b.directionAgreement, MIN_DIRECTION_AGREEMENT) ||
+        b.errorPx - a.errorPx,
+    )
+    .map(({ observation, errorPx, directionAgreement }) => ({
+      observation,
+      errorPx,
+      ...(directionAgreement < MIN_DIRECTION_AGREEMENT && {
+        directionChangeDeg:
+          (Math.acos(Math.max(-1, directionAgreement)) * 180) / Math.PI,
+      }),
+    }));
 }
 
-function fitProbeCameraWithValidation(input: ProbeFitInput) {
+function fitProbeCameraWithValidation(
+  input: ProbeFitInput,
+  collectDirectionDiagnostics = false,
+) {
   const options = { ...DEFAULT_OPTIONS, ...input.options };
   const pairs = input.observations.flatMap((observation) => {
     const pixel = observation[input.role];
@@ -246,7 +278,7 @@ function fitProbeCameraWithValidation(input: ProbeFitInput) {
   const tips = pairs.map(({ tip }) => ({ x: tip.x, y: tip.y }));
   const spanMm = span(tips);
   if (!(spanMm >= options.minSpanMm)) return;
-  if (footprint(tips) < options.minAreaMm2) return;
+  if (probeFootprintMm2(tips) < options.minAreaMm2) return;
   const centre = {
     x: tips.reduce((sum, tip) => sum + tip.x, 0) / tips.length,
     y: tips.reduce((sum, tip) => sum + tip.y, 0) / tips.length,
@@ -289,6 +321,7 @@ function fitProbeCameraWithValidation(input: ProbeFitInput) {
     const validation: {
       observation: ProbeObservation;
       errorPx: number;
+      directionAgreement: number;
       homography: number[];
     }[] = [];
     for (const [omitted, pair] of pairs.entries()) {
@@ -299,10 +332,12 @@ function fitProbeCameraWithValidation(input: ProbeFitInput) {
       const agreement =
         held.towardCamera.x * towardCamera.x +
         held.towardCamera.y * towardCamera.y;
-      if (agreement < MIN_DIRECTION_AGREEMENT) return;
+      if (agreement < MIN_DIRECTION_AGREEMENT && !collectDirectionDiagnostics)
+        return;
       validation.push({
         observation: pair.observation,
         errorPx,
+        directionAgreement: agreement,
         homography: held.h,
       });
     }
@@ -323,6 +358,14 @@ function fitProbeCameraWithValidation(input: ProbeFitInput) {
       );
     const foreshortening = Math.abs(determinant) / largerSquared;
     if (!(foreshortening >= MIN_FORESHORTENING)) return;
+    // An unstable direction can rank rereads, but cannot supply a fit.
+    if (
+      validation.some(
+        ({ directionAgreement }) =>
+          directionAgreement < MIN_DIRECTION_AGREEMENT,
+      )
+    )
+      return { fit: undefined, validation };
     return {
       fit: {
         role: input.role,

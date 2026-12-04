@@ -8,6 +8,13 @@ type CameraRole = keyof StereoImages;
 
 export type StereoCameraSample = StereoImages & { tip: Vector3 };
 
+export interface CameraProjectionObservation {
+  /** Observed point in robot-base millimetres. */
+  tip: Vector3;
+  /** Its pixel location on the full-frame 0–1000 grid. */
+  pixel: ScreenPoint;
+}
+
 export interface StereoCameraFit {
   /** Robot-base millimetres to full-frame coordinates on the 0–1000 grid. */
   projection: Projection;
@@ -53,6 +60,24 @@ function validSample({ tip, overhead, side }: StereoCameraSample) {
   );
 }
 
+function validProjectionObservation({
+  tip,
+  pixel,
+}: CameraProjectionObservation) {
+  return [tip.x, tip.y, tip.z].every(Number.isFinite) && imagePoint(pixel);
+}
+
+function projectionObservations(
+  samples: readonly StereoCameraSample[],
+  role: CameraRole,
+): CameraProjectionObservation[] {
+  return samples.map((sample) => ({ tip: sample.tip, pixel: sample[role] }));
+}
+
+function compareSamplePosition(a: { tip: Vector3 }, b: { tip: Vector3 }) {
+  return a.tip.z - b.tip.z || a.tip.x - b.tip.x || a.tip.y - b.tip.y;
+}
+
 function mean(values: readonly number[]) {
   return values.reduce((sum, value) => sum + value, 0) / values.length;
 }
@@ -89,7 +114,7 @@ function hasXYCoverage(points: readonly ScreenPoint[]) {
   return (xx + yy - Math.hypot(xx - yy, 2 * xy)) / 2 >= MIN_XY_VARIANCE_MM2;
 }
 
-function coverage(samples: readonly StereoCameraSample[]) {
+function coverage(samples: readonly { tip: Vector3 }[]) {
   if (samples.length < MIN_SAMPLES) return false;
   const heights = samples.map(({ tip }) => tip.z).sort((a, b) => a - b);
   const quartile = Math.floor(heights.length / 4);
@@ -109,7 +134,7 @@ function project(
   const [u, v, depth] = projection.map(
     ([a, b, c, d]) => a * x + b * y + c * z + d,
   );
-  if (!(depth > 0)) return;
+  if (!(depth > 0) || !Number.isFinite(depth)) return;
   const point = { x: u / depth, y: v / depth };
   if (Number.isFinite(point.x) && Number.isFinite(point.y)) return point;
 }
@@ -126,11 +151,10 @@ function projectionError(
 }
 
 function fitProjection(
-  samples: readonly StereoCameraSample[],
-  role: CameraRole,
+  samples: readonly CameraProjectionObservation[],
 ): Projection | undefined {
   const world = samples.map(({ tip }) => [tip.x, tip.y, tip.z]);
-  const image = samples.map((sample) => [sample[role].x, sample[role].y]);
+  const image = samples.map(({ pixel }) => [pixel.x, pixel.y]);
   const centroid = (points: number[][]) =>
     points[0].map((_, index) => mean(points.map((point) => point[index])));
   const worldCenter = centroid(world);
@@ -194,30 +218,36 @@ function fitProjection(
   }
 }
 
+function projectionCentre(projection: Projection): Vector3 | undefined {
+  try {
+    const [x, y, z] = solveLinearSystem(
+      projection.map((row) => row.slice(0, 3)),
+      projection.map((row) => -row[3]),
+    );
+    if ([x, y, z].every(Number.isFinite)) return { x, y, z };
+  } catch {
+    // A singular camera projection has no finite lens centre.
+  }
+}
+
 function fitCamera(
-  samples: readonly StereoCameraSample[],
-  role: CameraRole,
+  samples: readonly CameraProjectionObservation[],
 ): StereoCameraFit | undefined {
-  const projection = fitProjection(samples, role);
+  const projection = fitProjection(samples);
   if (!projection) return;
   const rmsError = rms(
-    samples.map((sample) =>
-      projectionError(projection, sample.tip, sample[role]),
-    ),
+    samples.map(({ tip, pixel }) => projectionError(projection, tip, pixel)),
   );
   if (!(rmsError <= MAX_FIT_RMS)) return;
   const holdoutErrors: number[] = [];
   for (let fold = 0; fold < 3; fold++) {
     const validation = fitProjection(
       samples.filter((_, index) => index % 3 !== fold),
-      role,
     );
     if (!validation) return;
-    for (const [index, sample] of samples.entries()) {
+    for (const [index, { tip, pixel }] of samples.entries()) {
       if (index % 3 === fold)
-        holdoutErrors.push(
-          projectionError(validation, sample.tip, sample[role]),
-        );
+        holdoutErrors.push(projectionError(validation, tip, pixel));
     }
   }
   const holdoutRmsError = rms(holdoutErrors);
@@ -226,16 +256,59 @@ function fitCamera(
     holdoutErrors.some((error) => error > MAX_HOLDOUT_ERROR)
   )
     return;
-  try {
-    const [x, y, z] = solveLinearSystem(
-      projection.map((row) => row.slice(0, 3)),
-      projection.map((row) => -row[3]),
-    );
-    if ([x, y, z].every(Number.isFinite))
-      return { projection, position: { x, y, z }, rmsError, holdoutRmsError };
-  } catch {
-    // A finite camera centre is required for checking stereo ray separation.
+  const position = projectionCentre(projection);
+  if (position) return { projection, position, rmsError, holdoutRmsError };
+}
+
+function validScreenCorners(corners: readonly CameraProjectionObservation[]) {
+  if (corners.length !== 4 || !corners.every(validProjectionObservation))
+    return false;
+  const world = new Set(corners.map(({ tip }) => `${tip.x},${tip.y},${tip.z}`));
+  const image = new Set(corners.map(({ pixel }) => `${pixel.x},${pixel.y}`));
+  return world.size === 4 && image.size === 4;
+}
+
+/** Fit a lens centre with the full geometry and with each screen left out in turn. */
+export function fitCameraPositionFromScreenProbes(
+  probeSamples: readonly CameraProjectionObservation[],
+  screenSamples: readonly (readonly CameraProjectionObservation[])[],
+): readonly Vector3[] | undefined {
+  if (
+    !probeSamples.length ||
+    !probeSamples.every(validProjectionObservation) ||
+    screenSamples.length < 2 ||
+    !screenSamples.every(validScreenCorners)
+  )
+    return;
+  const observations = [...probeSamples, ...screenSamples.flat()].sort(
+    compareSamplePosition,
+  );
+  if (!coverage(observations)) return;
+  const fit = fitCamera(observations);
+  if (!fit) return;
+  const centres = [fit.position];
+  for (const [index, heldOut] of screenSamples.entries()) {
+    const training = [
+      ...probeSamples,
+      ...screenSamples.filter((_, i) => i !== index).flat(),
+    ].sort(compareSamplePosition);
+    // Validate the omitted screen as a group using the projection that never
+    // saw its corners. It still has to place all training and held-out points
+    // in front of the lens, even when the omitted screen reduces Z coverage.
+    const projection = fitProjection(training);
+    if (
+      !projection ||
+      !heldOut.every(
+        ({ tip, pixel }) =>
+          projectionError(projection, tip, pixel) <= MAX_HOLDOUT_ERROR,
+      )
+    )
+      return;
+    const centre = projectionCentre(projection);
+    if (!centre) return;
+    centres.push(centre);
   }
+  return centres;
 }
 
 /** Fit a fixed camera pair from visible stylus observations at several heights. */
@@ -244,8 +317,10 @@ export function fitStereoCameraModel(
 ): StereoCameraModel | undefined {
   const valid = samples.filter(validSample);
   if (!coverage(valid)) return;
-  const overheadDraft = fitProjection(valid, 'overhead');
-  const sideDraft = fitProjection(valid, 'side');
+  const overheadDraft = fitProjection(
+    projectionObservations(valid, 'overhead'),
+  );
+  const sideDraft = fitProjection(projectionObservations(valid, 'side'));
   if (!overheadDraft || !sideDraft) return;
   const errors = valid.map(({ tip, overhead, side }) =>
     Math.max(
@@ -258,12 +333,10 @@ export function fitStereoCameraModel(
   const cutoff = Math.max(5, Math.min(12, middle + 4 * spread));
   const inliers = valid
     .filter((_, index) => errors[index] <= cutoff)
-    .sort(
-      (a, b) => a.tip.z - b.tip.z || a.tip.x - b.tip.x || a.tip.y - b.tip.y,
-    );
+    .sort(compareSamplePosition);
   if (inliers.length < 0.75 * valid.length || !coverage(inliers)) return;
-  const overhead = fitCamera(inliers, 'overhead');
-  const side = fitCamera(inliers, 'side');
+  const overhead = fitCamera(projectionObservations(inliers, 'overhead'));
+  const side = fitCamera(projectionObservations(inliers, 'side'));
   if (overhead && side)
     return {
       overhead,

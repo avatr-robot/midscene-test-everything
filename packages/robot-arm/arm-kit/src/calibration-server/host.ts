@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -22,7 +22,10 @@ import {
   calibrationPhonePage,
   phoneMarkerElements,
 } from '../calibration/phone/page.js';
-import { sameLayout } from '../calibration/phone/session.js';
+import {
+  sameLayout,
+  sameLayoutGeometry,
+} from '../calibration/phone/session.js';
 import { pageOrderedQuad } from '../calibration/screen-position.js';
 import {
   type AssistedCalibrationOptions,
@@ -56,7 +59,9 @@ import type { ArmController } from '../controller.js';
 import { contactPoint, flangePose, quaternionDistance } from '../domain.js';
 import {
   cameraProbeImage,
+  createScreenMarkerReader,
   observeStereoScreen,
+  probeMarkerView,
 } from './camera-stereo-observation.js';
 import { createCalibrationHandler } from './handler.js';
 
@@ -121,7 +126,12 @@ export interface ReferenceObservation {
 export type HostReferenceOptions = Omit<
   ReferencePositioningOptions,
   'sideCameraId'
->;
+> & {
+  readMarkerProbeTips?: (
+    frames: CameraFrame[],
+    signal: AbortSignal,
+  ) => Promise<{ overheadTip: WebPoint | null; sideTip: WebPoint | null }>;
+};
 
 const REFERENCE_FRAME_MAX_AGE_MS = 1_000;
 const REFERENCE_FRAME_MAX_SKEW_MS = 300;
@@ -129,6 +139,7 @@ const REFERENCE_INITIAL_MARKER_WAIT_MS = 3_000;
 const REFERENCE_SCREEN_DRIFT_MM = 2;
 const REFERENCE_OBSERVATION_MAX_AGE_MS = 25_000;
 const REFERENCE_PROBE_TIP_DETAIL_TIMEOUT_MS = 12_000;
+const SHADOW_MARKER_DECODE_TIMEOUT_MS = 3_000;
 const MAX_STEREO_PROBE_ANGLE_RAD = (0.5 * Math.PI) / 180;
 const debugStereo = getDebug('robot-arm:web-calibration');
 
@@ -347,6 +358,11 @@ export class CalibrationHost {
       ) => {
         const tipOnly = overheadOnly ?? false;
         const captureStarted = performance.now();
+        const markerRequest =
+          clearanceCheck && this.service.phoneView().markerRequest;
+        const markerPage = markerRequest
+          ? this.service.markerObservation(markerRequest)
+          : undefined;
         const capture = async () => {
           const startedAt = Date.now();
           const [overhead, side] = await Promise.all([
@@ -604,18 +620,90 @@ export class CalibrationHost {
               operatorConfirmedHeight: true,
             }),
           };
-        const stereoFrames =
-          clearanceCheck?.probeTip && cameraFrames && side
+        const markerFrames =
+          clearanceCheck && cameraFrames && side
             ? { overhead, side, ...cameraFrames }
             : undefined;
+        const readScreenMarkers =
+          markerFrames && createScreenMarkerReader(markerFrames);
+        const probeScreenMarkers: ReferenceInspection['probeScreenMarkers'] =
+          markerFrames &&
+          readScreenMarkers &&
+          markerPage &&
+          markerRequest &&
+          sameLayoutGeometry(mapping.layout, markerPage.layout)
+            ? async () => {
+                const currentPage = () => {
+                  observationSignal.throwIfAborted();
+                  if (observationExpired()) return false;
+                  checkCameras();
+                  const current = this.service.markerObservation(markerRequest);
+                  return (
+                    current?.pageId === markerPage.pageId &&
+                    current.browserInstanceId ===
+                      markerPage.browserInstanceId &&
+                    sameLayout(current.layout, markerPage.layout) &&
+                    overheadCamera.isBindingCurrent(mapping.vision)
+                  );
+                };
+                if (!currentPage()) return;
+                const pair = await readScreenMarkers(
+                  markerPage.layout,
+                  correction,
+                  AbortSignal.any([
+                    observationSignal,
+                    frameTimeout,
+                    AbortSignal.timeout(SHADOW_MARKER_DECODE_TIMEOUT_MS),
+                  ]),
+                );
+                if (!currentPage() || !pair) return;
+                const contextKey = createHash('sha256')
+                  .update(
+                    semanticJson([
+                      this.options.deviceId,
+                      markerPage.pageId,
+                      markerPage.browserInstanceId,
+                      markerRequest,
+                      markerPage.layout.revision,
+                      mapping.vision.fingerprint,
+                      markerPage.layout.width,
+                      markerPage.layout.height,
+                      markerPage.layout.topInset,
+                      markerPage.layout.screen,
+                      markerPage.layout.markers,
+                      correction,
+                      overheadCamera.camera.id,
+                      sideCamera.camera.id,
+                      cameraFrames,
+                    ]),
+                  )
+                  .digest('hex');
+                return {
+                  contextKey,
+                  overhead: probeMarkerView(
+                    markerPage.layout,
+                    pair.overhead,
+                    markerFrames.overheadSize,
+                    markerFrames.overhead.capturedAt,
+                  ),
+                  side: probeMarkerView(
+                    markerPage.layout,
+                    pair.side,
+                    markerFrames.sideSize,
+                    markerFrames.side.capturedAt,
+                  ),
+                };
+              }
+            : undefined;
         const stereoScreenCorners: ReferenceInspection['stereoScreenCorners'] =
-          stereoFrames
+          clearanceCheck?.probeTip && markerFrames
             ? async (model, layout, correction) => {
                 observationSignal.throwIfAborted();
                 if (observationExpired()) return;
                 checkCameras();
                 const screen = await observeStereoScreen({
-                  ...stereoFrames,
+                  ...markerFrames,
+                  readMarkers: readScreenMarkers,
                   model,
                   layout,
                   correction,
@@ -626,10 +714,36 @@ export class CalibrationHost {
                 return screen?.corners;
               }
             : undefined;
+        const readTips = options.readMarkerProbeTips;
         return {
           ...observed,
+          ...(readTips &&
+            clearanceReference &&
+            side &&
+            probeScreenMarkers && {
+              readIndependentProbeTips: async (auditSignal: AbortSignal) => {
+                const signal = AbortSignal.any([
+                  auditSignal,
+                  observationSignal,
+                  frameTimeout,
+                ]);
+                signal.throwIfAborted();
+                checkObservation();
+                const tips = await readTips([overhead, side], signal);
+                signal.throwIfAborted();
+                checkObservation();
+                if (
+                  tips.overheadTip &&
+                  tips.sideTip &&
+                  (await probeScreenMarkers()) &&
+                  !signal.aborted
+                )
+                  return { overhead: tips.overheadTip, side: tips.sideTip };
+              },
+            }),
           usedPreviousClearance: Boolean(clearanceReference),
           cameraFrames,
+          probeScreenMarkers,
           stereoScreenCorners,
           ...(cameraFrames &&
             clearanceCheck &&
@@ -639,6 +753,7 @@ export class CalibrationHost {
                 overhead: observed.overheadTip,
                 side: observed.sideTip,
                 cameraFrames,
+                probeScreenMarkers,
                 check: checkObservation,
                 ...(clearanceReference && { compared: true as const }),
               },

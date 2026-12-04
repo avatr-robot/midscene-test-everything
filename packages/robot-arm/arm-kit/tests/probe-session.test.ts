@@ -1,4 +1,5 @@
 import { expect, it } from '@rstest/core';
+import { insideEnvelope } from '../src/calibration/camera-envelope.js';
 import {
   type ProbeHost,
   type ProbeReading,
@@ -153,7 +154,7 @@ it('stops once actual positions fit both sides at the confirmed starting height'
 });
 
 it('starts towards the mapped screen when the tip is near a frame edge', async () => {
-  const initialPose = { ...start, positionMm: { ...start.positionMm, x: 410 } };
+  const initialPose = { ...start, positionMm: { ...start.positionMm, x: 375 } };
   const robot = fakeRobot(() => 'clear', initialPose);
   await runCameraProbe({
     host: robot.host,
@@ -435,7 +436,7 @@ it.each([
   },
 );
 
-it('returns to a visited position when the final sample is outside the envelope', async () => {
+it('returns inside both camera boundaries when the final sample is outside', async () => {
   const initialPose = {
     ...start,
     positionMm: { ...start.positionMm, y: -35, z: 5 },
@@ -457,7 +458,9 @@ it('returns to a visited position when the final sample is outside the envelope'
   expect(result.poses.at(-2)?.positionMm.y).toBeLessThan(
     initialPose.positionMm.y,
   );
-  expect(robot.pose()).toEqual(initialPose);
+  expect(
+    insideEnvelope(robot.pose().positionMm, result.derivation.boundaries),
+  ).toBe(true);
 });
 
 it('fits both camera sides when the tip starts near an edge and stays visible', async () => {
@@ -515,7 +518,7 @@ it('stops after one short move when an initially visible eye-level tip is lost',
 });
 
 it.each([2, 4])(
-  'uses the first short move to widen the probe while preserving picture margin (%s units/mm)',
+  'reverses the short move if the eye-level margin shrinks (%s units/mm)',
   async (imageUnitsPerMm) => {
     const robot = fakeRobot(() => 'clear');
     await expect(
@@ -536,10 +539,222 @@ it.each([2, 4])(
         options: { settleMs: 0, attempts: 1 },
       }),
     ).rejects.toMatchObject({ code: 'PROBE_INCOMPLETE' });
-    expect(robot.moves[0].positionMm.x).toBeCloseTo(5);
-    expect(Math.abs(robot.moves[1].positionMm.y)).toBeGreaterThan(0);
+    expect(robot.moves[0].positionMm.x).toBeGreaterThan(0);
+    expect(robot.moves[0].positionMm.x).toBeLessThan(5);
+    expect(robot.moves[1].positionMm.x).toBeLessThan(
+      robot.moves[0].positionMm.x,
+    );
   },
 );
+
+it.each(['overheadTip', 'sideTip'] as const)(
+  'turns inward before spending a second stop along the edge in %s',
+  async (view) => {
+    const robot = fakeRobot(() => 'clear');
+    await expect(
+      runCameraProbe({
+        host: robot.host,
+        tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+        motion: {
+          actionSpeed: { kind: 'ratio', value: 0.1 },
+          actionAcceleration: { kind: 'ratio', value: 0.1 },
+        },
+        correction,
+        cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+        observe: async (pose) => ({
+          ...(await robot.observe()),
+          [view]: { x: 500, y: 890 + pose.positionMm.x },
+          clearance: robot.moves.length >= 2 ? 'too-low' : 'clear',
+        }),
+        signal: new AbortController().signal,
+        options: { settleMs: 0 },
+      }),
+    ).rejects.toMatchObject({
+      details: { probeReason: 'clearance-unconfirmed' },
+    });
+    expect(robot.moves).toHaveLength(2);
+    const [first, second] = robot.moves.map((pose) => pose.positionMm);
+    expect(second.x).toBeLessThan(first.x);
+    expect(second.y).toBeCloseTo(first.y);
+  },
+);
+
+it.each(['overhead', 'side'] as const)(
+  'stops before the first move when the tip is visible inside the %s edge reserve',
+  async (view) => {
+    const robot = fakeRobot(() => 'clear');
+    await expect(
+      runCameraProbe({
+        host: robot.host,
+        tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+        motion: {
+          actionSpeed: { kind: 'ratio', value: 0.1 },
+          actionAcceleration: { kind: 'ratio', value: 0.1 },
+        },
+        correction,
+        cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+        observe: async () => ({
+          ...(await robot.observe()),
+          [view === 'overhead' ? 'overheadTip' : 'sideTip']: { x: 989, y: 500 },
+        }),
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({
+      code: 'PROBE_INCOMPLETE',
+      details: { probeReason: 'frame-margin-limited', view },
+    });
+    expect(robot.moves).toHaveLength(0);
+  },
+);
+
+it('holds position when the only reachable target would keep moving the tip outward', async () => {
+  const robot = fakeRobot(() => 'clear');
+  await expect(
+    runCameraProbe({
+      host: {
+        ...robot.host,
+        preflight: async ([pose]) => {
+          if (Math.abs(pose.positionMm.y) > 0.01 || pose.positionMm.x < 0)
+            throw new RobotArmError(
+              'UNREACHABLE_TARGET',
+              'Outside the test workspace',
+              409,
+            );
+        },
+      },
+      tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+      motion: {
+        actionSpeed: { kind: 'ratio', value: 0.1 },
+        actionAcceleration: { kind: 'ratio', value: 0.1 },
+      },
+      correction,
+      cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+      observe: async (pose) => ({
+        ...(await robot.observe()),
+        overheadTip: { x: 920 + pose.positionMm.x * 3, y: 500 },
+      }),
+      signal: new AbortController().signal,
+      options: { settleMs: 0, attempts: 1 },
+    }),
+  ).rejects.toMatchObject({
+    details: { probeReason: 'frame-margin-limited', view: 'overhead' },
+  });
+  expect(robot.moves).toHaveLength(1);
+  expect(920 + 3 * robot.pose().positionMm.x).toBeLessThan(960);
+});
+
+it('looks for an inward point before committing to a template', async () => {
+  const robot = fakeRobot(() => 'clear');
+  await expect(
+    runCameraProbe({
+      host: {
+        ...robot.host,
+        preflight: async ([pose]) => {
+          if (Math.abs(pose.positionMm.y) > 0.01)
+            throw new RobotArmError(
+              'UNREACHABLE_TARGET',
+              'Outside the test workspace',
+              409,
+            );
+        },
+      },
+      tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+      motion: {
+        actionSpeed: { kind: 'ratio', value: 0.1 },
+        actionAcceleration: { kind: 'ratio', value: 0.1 },
+      },
+      correction,
+      cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+      observe: async ({ positionMm: { x } }) => ({
+        ...(await robot.observe()),
+        overheadTip: { x: 920 + x * 3, y: 500 },
+        clearance: x < 0 ? 'too-low' : 'clear',
+      }),
+      signal: new AbortController().signal,
+      options: { settleMs: 0, attempts: 1 },
+    }),
+  ).rejects.toMatchObject({
+    details: { probeReason: 'clearance-unconfirmed', clearance: 'too-low' },
+  });
+  expect(robot.moves).toHaveLength(2);
+  expect(robot.pose().positionMm.x).toBeLessThan(0);
+});
+
+it('tries the transverse axis when the first move leaves the margin unchanged', async () => {
+  const robot = fakeRobot(() => 'clear');
+  await expect(
+    runCameraProbe({
+      host: robot.host,
+      tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+      motion: {
+        actionSpeed: { kind: 'ratio', value: 0.1 },
+        actionAcceleration: { kind: 'ratio', value: 0.1 },
+      },
+      correction,
+      cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+      observe: async ({ positionMm: { y } }) => ({
+        ...(await robot.observe()),
+        overheadTip: { x: 920 + 3 * y, y: 500 },
+        clearance: robot.moves.length >= 2 ? 'too-low' : 'clear',
+      }),
+      signal: new AbortController().signal,
+      options: { settleMs: 0 },
+    }),
+  ).rejects.toMatchObject({
+    details: { probeReason: 'clearance-unconfirmed', clearance: 'too-low' },
+  });
+  expect(robot.moves).toHaveLength(2);
+  const [first, second] = robot.moves.map(({ positionMm }) => positionMm);
+  expect(first.x).toBeGreaterThan(0);
+  expect(second.x).toBeCloseTo(first.x);
+  expect(Math.abs(second.y - first.y)).toBeGreaterThan(0);
+});
+
+it('reserves two supplemental samples for screen projection guidance', async () => {
+  const robot = fakeRobot(() => 'clear');
+  await expect(
+    runCameraProbe({
+      host: {
+        ...robot.host,
+        preflight: async ([
+          {
+            positionMm: { x, y },
+          },
+        ]) => {
+          if (!robot.moves.length && (x < 0 || Math.abs(y) > 0.01))
+            throw new RobotArmError(
+              'UNREACHABLE_TARGET',
+              'Outside the test workspace',
+              409,
+            );
+        },
+      },
+      tool: { offsetMm: { x: 0, y: 0, z: 0 } },
+      motion: {
+        actionSpeed: { kind: 'ratio', value: 0.1 },
+        actionAcceleration: { kind: 'ratio', value: 0.1 },
+      },
+      correction,
+      cameraIds: { overhead: 'top-cam', side: 'front-cam' },
+      observe: async ({ positionMm: { x, y } }) => ({
+        // Starting near the overhead right edge blocks the first full leg.
+        // The one-dimensional side view keeps the projection fit degenerate.
+        overheadTip: { x: 920 + x * 3, y: 500 + y * 3 },
+        sideTip: { x: 500 + y, y: 500 },
+        clearance: 'clear',
+      }),
+      signal: new AbortController().signal,
+      options: { settleMs: 0, attempts: 1 },
+    }),
+  ).rejects.toMatchObject({
+    details: {
+      probeReason: 'view-recovery-exhausted',
+      supplementalSamples: 4,
+      viewRecoverySamples: 4,
+      projectionSupplementalSamples: 0,
+    },
+  });
+});
 
 it('does not start moving when the eye-level tip is missing', async () => {
   const robot = fakeRobot(() => 'clear');

@@ -56,6 +56,7 @@ export interface PreviewBoundary {
   cameraId?: string;
   point: ScreenPoint;
   normal: ScreenPoint;
+  cameraPositionVerified?: true;
 }
 
 /** How far along the boundary line the two image samples sit. */
@@ -196,6 +197,7 @@ function projectBoundary(
     end,
     allowed,
     ...(estimated && { estimated: true }),
+    ...(boundary.cameraPositionVerified && { cameraPositionVerified: true }),
   };
 }
 
@@ -376,6 +378,9 @@ function previewBoundaries(
       ...(keepOut.cameraId ? { cameraId: keepOut.cameraId } : {}),
       point: keepOut.point,
       normal: keepOut.normal,
+      ...(keepOut.source === 'derived-camera-position' && {
+        cameraPositionVerified: true,
+      }),
     });
   }
   return [...overhead, ...other];
