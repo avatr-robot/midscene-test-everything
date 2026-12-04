@@ -14,6 +14,8 @@ const markers = [
   },
   { kind: 'safe', label: 'Safe Parking Position', color: '#ffcc66' },
 ] as const;
+const boundaryColor = '#eab0ff';
+const geometryPreviewColor = '#9ddbe2';
 
 type BoundaryPoint = { x: number; y: number };
 type ImageLine = Pick<CalibrationBoundaryOverlay, 'start' | 'end' | 'allowed'>;
@@ -93,6 +95,15 @@ export function previewBoundaries(
 }
 
 function boundaryName(line: CalibrationBoundaryOverlay, nameCamera: boolean) {
+  if (line.geometryPreview) {
+    const label =
+      line.role === 'side'
+        ? t('Boundary preview · eye-level camera')
+        : t('Boundary preview · overhead camera');
+    return line.marginMm === undefined
+      ? label
+      : t('{0} · {1} mm from screens', [label, line.marginMm.toFixed(1)]);
+  }
   if (!nameCamera || !line.role) return t('Camera-side Boundary');
   return line.role === 'side'
     ? t('Camera-side Boundary · eye-level camera')
@@ -236,7 +247,9 @@ export function CalibrationPositionMarkers({
       ? (screenCorners ?? Object.values(correction.points)).filter((point) =>
           drawn.some(
             ({ line, overlay }) =>
-              !line.estimated && overlay.isForbidden(point),
+              !line.geometryPreview &&
+              !line.estimated &&
+              overlay.isForbidden(point),
           ),
         )
       : [];
@@ -251,8 +264,15 @@ export function CalibrationPositionMarkers({
       aria-label={t('Calibration positions')}
     >
       {drawn.map(({ line, overlay }, index) => (
-        <g key={`boundary-${index}`} aria-label={t('Forbidden side')}>
-          {overlay.forbidden.length >= 3 && (
+        <g
+          key={`boundary-${index}`}
+          aria-label={
+            line.geometryPreview
+              ? boundaryName(line, true)
+              : t('Forbidden side')
+          }
+        >
+          {!line.geometryPreview && overlay.forbidden.length >= 3 && (
             <polygon
               points={overlay.forbidden.map((p) => `${p.x},${p.y}`).join(' ')}
               fill="#ff4d4f"
@@ -265,9 +285,11 @@ export function CalibrationPositionMarkers({
               y1={overlay.crossings[0].y}
               x2={overlay.crossings[1].x}
               y2={overlay.crossings[1].y}
-              stroke="#eab0ff"
+              stroke={
+                line.geometryPreview ? geometryPreviewColor : boundaryColor
+              }
               strokeWidth={2 * unit}
-              strokeDasharray={`${6 * unit} ${4 * unit}`}
+              strokeDasharray={`${(line.geometryPreview ? 2 : 6) * unit} ${4 * unit}`}
             />
           )}
         </g>
@@ -337,6 +359,7 @@ export function CalibrationPositionMarkers({
         if (
           view !== 'eye-level' &&
           line.role === 'overhead' &&
+          !line.geometryPreview &&
           !line.estimated &&
           !line.cameraPositionVerified
         )
@@ -354,7 +377,8 @@ export function CalibrationPositionMarkers({
             drawn.length > 1 ||
             line.cameraPositionVerified === true,
         );
-        const estimated = line.estimated === true && !anchor.outside;
+        const estimated =
+          !line.geometryPreview && line.estimated === true && !anchor.outside;
         const label = anchor.outside
           ? t('{0} · outside frame', [name])
           : estimated
@@ -367,7 +391,7 @@ export function CalibrationPositionMarkers({
             x={anchor.x + (right ? -4 : 4) * unit}
             y={anchor.y}
             textAnchor={right ? 'end' : 'start'}
-            fill="#eab0ff"
+            fill={line.geometryPreview ? geometryPreviewColor : boundaryColor}
             stroke="#152333"
             strokeWidth={3 * unit}
             strokeLinejoin="round"

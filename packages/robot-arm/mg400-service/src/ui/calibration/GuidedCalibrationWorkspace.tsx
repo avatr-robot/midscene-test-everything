@@ -84,6 +84,7 @@ import {
   CalibrationBatchPanel,
   type CalibrationBatchPanelHandle,
 } from './components/robot-arm/CalibrationBatchPanel';
+import { previewBoundaries } from './components/robot-arm/CalibrationPositionMarkers';
 import { ExplorationQualitySummary } from './components/robot-arm/CalibrationQualityWarnings';
 import { CameraMappingStep } from './components/robot-arm/CameraMappingStep';
 import { ExplorationProgress } from './components/robot-arm/ExplorationProgress';
@@ -171,6 +172,46 @@ function withBoundaryPreview(
     verifiedBoundaryPreviewKey: preview?.verifiedBoundaryPreviewKey,
     boundaryPreviewDeferred: preview?.boundaryPreviewDeferred,
   };
+}
+
+function appendGeometryBoundaries(
+  positions: CalibrationPreviewPositions | undefined,
+  preview: NonNullable<
+    CalibrationBatchState['postCalibrationBoundaryPreviews']
+  >['side'],
+  cameraId: string | undefined,
+  pairedCameraId: string | undefined,
+  sourceWidth: number,
+  sourceHeight: number,
+): CalibrationPreviewPositions | undefined {
+  if (
+    !preview ||
+    preview.cameraId !== cameraId ||
+    preview.width !== sourceWidth ||
+    preview.height !== sourceHeight ||
+    !preview.lines.length
+  )
+    return positions;
+  const existing = previewBoundaries(positions);
+  const additional = preview.lines.filter((line) => {
+    if (line.cameraId !== cameraId && line.cameraId !== pairedCameraId)
+      return false;
+    return !existing.some((saved) => {
+      if (!saved.cameraPositionVerified || line.cameraId !== saved.cameraId)
+        return false;
+      const dx = saved.end.x - saved.start.x;
+      const dy = saved.end.y - saved.start.y;
+      const length = Math.hypot(dx, dy);
+      return [line.start, line.end].every(
+        ({ x, y }) =>
+          Math.abs(dx * (y - saved.start.y) - dy * (x - saved.start.x)) <
+          length,
+      );
+    });
+  });
+  return additional.length
+    ? { ...positions, boundaries: [...existing, ...additional] }
+    : positions;
 }
 
 function mergeBoundaryPreviews(
@@ -1096,6 +1137,12 @@ function GuidedContent({
   const sideCameraId = sideCamera?.id;
   const postponedBatch =
     batch?.cameraId === cameraId && batch.postponeBoundary ? batch : undefined;
+  const geometryPreviews =
+    step === 3 &&
+    postponedBatch?.status === 'completed' &&
+    postponedBatch.postCalibrationBoundaryIssue !== 'context-changed'
+      ? postponedBatch.postCalibrationBoundaryPreviews
+      : undefined;
   const verifiedOnly =
     dualCameraMode &&
     step === 3 &&
@@ -1210,6 +1257,14 @@ function GuidedContent({
                 neighborPreview,
               );
           }
+          previewPositions = appendGeometryBoundaries(
+            previewPositions,
+            geometryPreviews?.overhead,
+            cameraId,
+            sideCameraId,
+            quad.sourceWidth,
+            quad.sourceHeight,
+          );
         }
         return [
           {
@@ -1230,24 +1285,33 @@ function GuidedContent({
       if (match.status !== 'associated' || !screen) return [];
       const { sourceWidth, sourceHeight, left, top, right, bottom } =
         match.region;
+      let previewPositions: CalibrationPreviewPositions | undefined;
+      if (screen.id === activeId && !outlineBlocked) {
+        const positions = match.previewPositions;
+        previewPositions = appendGeometryBoundaries(
+          verifiedOnly
+            ? withBoundaryPreview(positions, {
+                boundaries: verifiedBoundaryLines(
+                  positions,
+                  cameraId,
+                  sideCameraId,
+                ),
+              })
+            : positions,
+          geometryPreviews?.side,
+          sideCameraId,
+          cameraId,
+          sourceWidth,
+          sourceHeight,
+        );
+      }
       return [
         {
           id: screen.id,
           name: screen.name,
           active: screen.id === activeId,
           // Both boundaries use the same camera view as this associated screen.
-          previewPositions:
-            screen.id === activeId && !outlineBlocked
-              ? verifiedOnly
-                ? withBoundaryPreview(match.previewPositions, {
-                    boundaries: verifiedBoundaryLines(
-                      match.previewPositions,
-                      cameraId,
-                      sideCameraId,
-                    ),
-                  })
-                : match.previewPositions
-              : undefined,
+          previewPositions,
           correction: {
             sourceWidth,
             sourceHeight,
@@ -1340,15 +1404,20 @@ function GuidedContent({
   const boundaryVerified =
     postponedBatch?.status === 'completed' &&
     postponedBatch.postCalibrationBoundary === 'verified';
+  const boundaryReview =
+    postponedBatch?.status === 'completed' &&
+    postponedBatch.postCalibrationBoundaryReview === 'retrying';
   const pendingBoundaryCamera =
     boundaryIssue === 'insufficient-evidence'
       ? batch?.postCalibrationBoundaryPendingCamera
       : undefined;
-  const boundaryMessage = pendingBoundaryCamera
-    ? boundaryCameraReviewText[pendingBoundaryCamera]
-    : boundaryIssue
-      ? boundaryIssueText[boundaryIssue]
-      : 'Camera-side boundaries verified';
+  const boundaryMessage = boundaryReview
+    ? 'Screens saved. Reviewing the camera boundary in the background.'
+    : pendingBoundaryCamera
+      ? boundaryCameraReviewText[pendingBoundaryCamera]
+      : boundaryIssue
+        ? boundaryIssueText[boundaryIssue]
+        : 'Camera-side boundaries verified';
   const progressClient = useMemo(
     () =>
       createCalibrationClient({
@@ -1424,7 +1493,11 @@ function GuidedContent({
     addingScreen.current?.abort();
     setClosing(true);
     try {
-      if (batch && batch.cameraId === batchClient.cameraId)
+      if (
+        batch &&
+        batch.status !== 'completed' &&
+        batch.cameraId === batchClient.cameraId
+      )
         await batchClient.calibrationBatchCommand(batch.id, {
           revision: batch.revision,
           action: 'stop',
@@ -2975,7 +3048,7 @@ function GuidedContent({
                         )}
                       </div>
                     )}
-                    {(boundaryIssue || boundaryVerified) && (
+                    {(boundaryIssue || boundaryVerified || boundaryReview) && (
                       <output>
                         <Typography.Text
                           type={boundaryVerified ? 'success' : 'secondary'}

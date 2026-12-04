@@ -61,6 +61,8 @@ export const assistedCalibrationZh: Record<string, string> = {
     '屏幕已保存，俯视相机边界待复核。',
   'Screens saved. Eye-level camera boundary needs review.':
     '屏幕已保存，平视相机边界待复核。',
+  'Screens saved. Reviewing the camera boundary in the background.':
+    '屏幕已保存，正在后台复核相机边界。',
   'Camera boundaries are pending because the setup changed.':
     '标定配置发生变化，相机边界待复核。',
   'Camera boundaries are pending because a camera was unavailable.':
@@ -94,6 +96,9 @@ export const assistedCalibrationZh: Record<string, string> = {
   'Camera-side Boundary': '相机侧边界',
   'Camera-side Boundary · overhead camera': '相机侧边界 · 俯视相机',
   'Camera-side Boundary · eye-level camera': '相机侧边界 · 平视相机',
+  'Boundary preview · overhead camera': '俯视边界预览',
+  'Boundary preview · eye-level camera': '平视边界预览',
+  '{0} · {1} mm from screens': '{0} · 距屏幕 {1} mm',
   '{0} · estimated': '{0} · 估算',
   'Eye-level boundary is estimated; the overhead preview is authoritative.':
     '平视边界为估算位置，以俯视预览为准。',
