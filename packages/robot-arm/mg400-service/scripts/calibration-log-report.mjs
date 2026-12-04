@@ -27,15 +27,20 @@
  * Usage:
  *   node scripts/calibration-log-report.mjs <log file> [more logs...]
  *   node scripts/calibration-log-report.mjs --json <log file>
+ *   node scripts/calibration-log-report.mjs --marker-reference=<file.json> <log file>
  */
 import { readFile } from 'node:fs/promises';
+import { compareMarkerReference } from './marker-probe-reference.mjs';
 
 const args = process.argv.slice(2);
 const asJson = args.includes('--json');
+const referencePath = args
+  .find((arg) => arg.startsWith('--marker-reference='))
+  ?.slice('--marker-reference='.length);
 const files = args.filter((argument) => !argument.startsWith('--'));
 if (!files.length) {
   console.error(
-    'Usage: node scripts/calibration-log-report.mjs [--json] <log file>...',
+    'Usage: node scripts/calibration-log-report.mjs [--json] [--marker-reference=<file.json>] <log file>...',
   );
   process.exit(2);
 }
@@ -45,6 +50,7 @@ const SAMPLING_EVENTS = ['movl', 'phone-confirmation'];
 const SAMPLING_MARKER = 'Automatic sampling timing ';
 const REFERENCE_MARKER = 'Reference positioning timing ';
 const ENVELOPE_MARKER = 'Camera-side envelope timing ';
+const SHADOW_MARKER = 'Camera-side marker shadow ';
 
 /** Reads the JSON object that follows a log marker on one line. */
 function payloadAfter(line, marker) {
@@ -61,9 +67,15 @@ function payloadAfter(line, marker) {
 const attempts = new Map();
 const references = new Map();
 const envelopeRows = [];
+const markerShadows = new Map();
 for (const file of files) {
   const text = await readFile(file, 'utf8');
   for (const line of text.split(/\r?\n/)) {
+    if (line.includes(SHADOW_MARKER)) {
+      const shadow = payloadAfter(line, SHADOW_MARKER);
+      if (shadow?.probeRunId) markerShadows.set(shadow.probeRunId, shadow);
+      continue;
+    }
     if (line.includes(SAMPLING_MARKER)) {
       const payload = payloadAfter(line, SAMPLING_MARKER);
       if (!payload?.attemptId || !payload.timing) continue;
@@ -109,6 +121,29 @@ for (const file of files) {
   }
 }
 
+for (const envelope of envelopeRows) {
+  const shadow = markerShadows.get(envelope.probeRunId);
+  if (shadow) envelope.markerShadow = shadow;
+}
+let independentReference;
+if (referencePath !== undefined) {
+  const reference = JSON.parse(await readFile(referencePath, 'utf8'));
+  const matches = [...markerShadows.values()].filter(
+    (shadow) =>
+      shadow.attemptId === reference?.attemptId &&
+      (!reference?.probeRunId || shadow.probeRunId === reference.probeRunId),
+  );
+  independentReference =
+    matches.length === 1
+      ? compareMarkerReference(matches[0], reference)
+      : {
+          status: 'unavailable',
+          reason: matches.length
+            ? 'ambiguous-probe-run'
+            : 'probe-run-not-found',
+        };
+}
+
 const rows = [...attempts.values()].map((attempt) => {
   const samplingMs = SAMPLING_EVENTS.reduce(
     (total, event) => total + (attempt.events[event]?.ms ?? 0),
@@ -139,12 +174,18 @@ if (asJson) {
         sampling: rows,
         reference: referenceRows,
         cameraEnvelope: envelopeRows,
+        independentReference,
       },
       null,
       2,
     ),
   );
   process.exit(0);
+}
+
+if (independentReference) {
+  console.log('Independent marker probe reference');
+  console.log(JSON.stringify(independentReference, null, 2));
 }
 
 const seconds = (ms) => (ms / 1000).toFixed(1);
@@ -268,6 +309,54 @@ if (envelopeRows.length) {
       ([phase, { count, ms }]) => `${phase} ${seconds(ms)}s (${count})`,
     );
     if (phases.length) console.log(`  ${phases.join('  ')}`);
+    if (envelope.modelRequests !== undefined)
+      console.log(`  model requests: ${envelope.modelRequests}`);
+    if (envelope.inwardSearch) {
+      const { moves, initialMarginPct, bestMarginPct } = envelope.inwardSearch;
+      console.log(
+        `  inward search: ${moves} moves, frame margin ${initialMarginPct.toFixed(1)}% to ${bestMarginPct.toFixed(1)}%`,
+      );
+    }
+    if (envelope.projectionSupplementalSamples !== undefined)
+      console.log(
+        `  supplemental samples: ${envelope.viewRecoverySamples ?? 0} for view recovery, ${envelope.projectionSupplementalSamples} for screen projection`,
+      );
+    const shadow = envelope.markerShadow;
+    if (shadow) {
+      console.log(
+        `  marker shadow: ${shadow.status} (${shadow.reason}), ${shadow.stops} stops, ${shadow.holdoutCount} holdouts`,
+      );
+      if (shadow.initialMarkerStop !== undefined || shadow.initialMarkerSkips)
+        console.log(
+          `  initial markers accepted at stop ${shadow.initialMarkerStop ?? '-'}, incomplete initial stops skipped: ${shadow.initialMarkerSkips}`,
+        );
+      if (shadow.independentStops !== undefined)
+        console.log(
+          `  independent tip readings available at ${shadow.independentStops} stops, unavailable at ${shadow.pageRecheckStops}`,
+        );
+      if (shadow.skippedTipStops)
+        console.log(
+          `  independent tip stops skipped for incomplete marker coverage: ${shadow.skippedTipStops}`,
+        );
+      if (shadow.supplementalTipReads !== undefined)
+        console.log(
+          `  supplemental current-pair tip reads attempted: ${shadow.supplementalTipReads}`,
+        );
+      if (shadow.finalTipReads)
+        console.log(
+          `  final background tip reads attempted: ${shadow.finalTipReads}`,
+        );
+      const candidate = shadow.candidateCheckpoint;
+      if (candidate)
+        console.log(
+          `  first candidate: stop ${candidate.stop}, ready at ${seconds(candidate.readyElapsedMs)} s${candidate.readyAfterProbe ? ' (after full probe)' : ''}`,
+        );
+      const checkpoint = shadow.verifiedCheckpoint;
+      if (checkpoint)
+        console.log(
+          `  first local verification: stop ${checkpoint.stop}, ready at ${seconds(checkpoint.readyElapsedMs)} s${checkpoint.readyAfterProbe ? ' (after full probe)' : `, model requests ${checkpoint.readyModelRequests ?? '-'}`}`,
+        );
+    }
     if (!envelope.ok && envelope.failure)
       console.log(`  ! ${envelope.failure}`);
   }
@@ -281,7 +370,7 @@ if (envelopeRows.length) {
     const percentile = (p) => durations[Math.ceil(p * durations.length) - 1];
     console.log(
       `${path}: ${succeeded}/${group.length} succeeded  ` +
-        `P50 ${seconds(percentile(0.5))} s  P95 ${seconds(percentile(0.95))} s`,
+        `P50 ${seconds(percentile(0.5))} s  P90 ${seconds(percentile(0.9))} s  P95 ${seconds(percentile(0.95))} s`,
     );
   }
 }
