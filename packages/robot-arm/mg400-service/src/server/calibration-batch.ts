@@ -8,6 +8,7 @@ import {
   type InstallationTeaching,
   RobotArmError,
   type SharedParkingEvidence,
+  type Vector3,
   calibrationAccepted,
   isRobotArmError,
   semanticJson,
@@ -18,7 +19,8 @@ import type { CalibrationHost } from '@midscene/arm-kit/internal/calibration-ser
 import { insideCameraParkingFootprint } from '@midscene/arm-kit/internal/calibration/camera-avoidance';
 import {
   type CameraProjectionObservation,
-  fitCameraPositionFromScreenProbes,
+  estimateCameraImageProjection,
+  screenLensFitLimits,
 } from '@midscene/arm-kit/internal/calibration/camera-stereo';
 import {
   confirmVisibilityPages,
@@ -30,6 +32,10 @@ import {
   screenPoseMm,
 } from '@midscene/arm-kit/internal/calibration/geometry';
 import { deriveInstallationKeepOuts } from '@midscene/arm-kit/internal/calibration/installation-keep-out';
+import {
+  sameLayout,
+  sameLayoutGeometry,
+} from '@midscene/arm-kit/internal/calibration/phone/session';
 import {
   deriveProbeEnvelopeFromSavedProbe,
   probePlaneMatchesHeight,
@@ -48,22 +54,57 @@ import {
 import { verificationContextKey } from '@midscene/arm-kit/internal/calibration/verification/session-state';
 import type { ReferenceCameraWitness } from '@midscene/arm-kit/internal/calibration/workflow';
 import { prepareModelFrame } from '@midscene/arm-kit/internal/camera/model-frame';
+import type { CameraSession } from '@midscene/arm-kit/internal/camera/session';
 import { controllerRuntime } from '@midscene/arm-kit/internal/controller-runtime';
-import { contactPoint, flangePose } from '@midscene/arm-kit/internal/domain';
 import {
+  contactPoint,
+  distance,
+  flangePose,
+  quaternionDistance,
+} from '@midscene/arm-kit/internal/domain';
+import type { BoundaryPoseObserver } from '@midscene/arm-kit/internal/runtime';
+import { atomicJson } from '@midscene/arm-kit/internal/storage/layout';
+import {
+  type AssistedCalibrationState,
   CALIBRATION_MARKERS,
   type CalibrationBatchPlan,
   type CalibrationBatchSamplingMode,
   type CalibrationBatchState,
   type CalibrationBoundaryPreview,
+  type CalibrationMotionPreview,
+  type CalibrationPageReply,
+  type CalibrationPageUpdate,
   type CalibrationProbeMarkerCoverage,
   type CalibrationProbeStartCheck,
   type CalibrationReferenceGuidance,
   type CalibrationVisionRecovery,
   type ReferenceObservationDebug,
+  type WebPoint,
   type WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
+import {
+  applyHomography,
+  computeHomography,
+  isConvexQuad,
+} from '@midscene/robotics-shared/camera/vision-geometry';
+import type { CameraCorrection } from '@midscene/robotics-shared/contracts';
 import { readCalibrationMarkerCorners } from '@midscene/robotics-vision/camera/calibration-markers';
+import { jpegSize } from '@midscene/robotics-vision/camera/jpeg-size';
+import {
+  type BoundaryMarkerFrames,
+  archiveBoundaryMarkers,
+  readBoundaryMarkerPages,
+} from './boundary-marker-evidence.js';
+import {
+  type PostCalibrationBoundaryDiagnostics,
+  buildPostCalibrationEnvelope,
+  fitVerifiedScreenLensPositions,
+} from './calibration-boundary-fit.js';
+import {
+  type BoundaryAttempt,
+  BoundaryMotionObservations,
+} from './calibration-boundary-observations.js';
+import { screenEntranceCandidates } from './calibration-entrance.js';
 import {
   CalibrationRecoveryMemory,
   createCalibrationRecoveryAdvisor,
@@ -76,6 +117,7 @@ import {
   logReferenceObservation,
 } from './reference-model-log.js';
 import {
+  type ReferenceTrackingTrial,
   markerProbeTipReader,
   readProbeStartTips,
   verifyReferenceObservation,
@@ -88,6 +130,77 @@ import {
 } from './viewpoint-classifier.js';
 
 const terminal = (status: string) => ['completed', 'skipped'].includes(status);
+const RETRY_CLEARANCE_NOTE =
+  'Retry the two-camera clearance check before continuing.';
+const RETRY_LANDING_NOTE =
+  'Landing point unconfirmed. Retry reference positioning.';
+const ENTRANCE_INSET_MM = 5;
+const BOUNDARY_POSE_READ_TIMEOUT_MS = 300;
+
+type BatchMotion = Pick<CalibrationMotionPreview, 'kind' | 'status'> & {
+  from: Vector3;
+  to: Vector3;
+};
+
+function overheadPoint(point: WebPoint, correction: CameraCorrection) {
+  const x = (point.x * 1000) / correction.sourceWidth;
+  const y = (point.y * 1000) / correction.sourceHeight;
+  if (x >= 0 && x <= 1000 && y >= 0 && y <= 1000) return { x, y };
+}
+
+function overheadEntranceEdge(
+  index: number,
+  correction: CameraCorrection,
+): [WebPoint, WebPoint] | undefined {
+  const corners = pageOrderedQuad(correction.points, correction.rotation);
+  if (!corners[index]) return;
+  const from = overheadPoint(corners[index], correction);
+  const to = overheadPoint(corners[(index + 1) % corners.length], correction);
+  if (from && to) return [from, to];
+}
+
+function batchStageForAttempt(
+  attempt: AssistedCalibrationState,
+): CalibrationBatchState['stage'] {
+  if (attempt.referenceTravel === 'approach') return 'transferring';
+  if (attempt.referenceTravel === 'return') return 'sampling';
+  switch (attempt.stage) {
+    case 'locating-reference':
+      return 'locating-reference';
+    case 'collecting':
+      return 'sampling';
+    case 'verifying':
+    case 'verification-failed':
+    case 'boundary-review':
+    case 'reprobing':
+    case 'return-ready':
+    case 'positioning-safe':
+    case 'returning':
+    case 'avoiding-camera':
+      return 'verifying-screen';
+    case 'review':
+      return 'awaiting-acceptance';
+  }
+}
+
+function overheadEntranceCandidates(
+  tip: { x: number; y: number },
+  correction: CameraCorrection,
+) {
+  const quad = pageOrderedQuad(correction.points, correction.rotation);
+  const inset =
+    Math.min(
+      ...quad.map(({ x, y }, i) => {
+        const next = quad[(i + 1) % quad.length];
+        return Math.hypot(x - next.x, y - next.y);
+      }),
+    ) * 0.08;
+  const pixel = {
+    x: (tip.x * correction.sourceWidth) / 1000,
+    y: (tip.y * correction.sourceHeight) / 1000,
+  };
+  return { inset, candidates: screenEntranceCandidates(pixel, quad, inset) };
+}
 const VISION_RECOVERY_WINDOW_MS = 60_000;
 const VISION_RETRY_INTERVAL_MS = 1_000;
 const withoutTimestamp = ({ at: _at, ...rest }: ReferenceObservationDebug) =>
@@ -152,9 +265,21 @@ export class CalibrationBatch {
   private referenceUsingBackup = false;
   private visionRecoveryChoice?: 'extend' | 'manual';
   private referenceGuidance?: CalibrationReferenceGuidance;
+  private motionPreview?: CalibrationMotionPreview;
+  private postponedBoundaryPlan?: {
+    version: string;
+    configuration: string;
+    pose: CartesianPose;
+  };
+  private postponedBoundaryStart?: {
+    batchId: string;
+    pose: CartesianPose;
+    sideCameraId: string;
+    stopRevision: number;
+  };
   private referenceCameraWitnesses?: {
     batchId: string;
-    samples: ReferenceCameraWitness[];
+    samples: (ReferenceCameraWitness & BoundaryAttempt)[];
   };
   /** Set once the eye-level model fails, so later screens skip the search. */
   private referenceModelFailed = false;
@@ -213,6 +338,8 @@ export class CalibrationBatch {
       snapshot.sharedParkingDebug = structuredClone(this.sharedParkingDebug);
     if (snapshot.status === 'running' && this.automaticSharedParking)
       snapshot.automaticSharedParking = true;
+    if (snapshot.status === 'running' && this.motionPreview)
+      snapshot.motionPreview = structuredClone(this.motionPreview);
     const guidance = this.referenceGuidance;
     if (
       guidance &&
@@ -223,6 +350,39 @@ export class CalibrationBatch {
     )
       snapshot.referenceGuidance = structuredClone(guidance);
     return snapshot;
+  }
+  phoneProgress(deviceId: string): CalibrationPageReply['batchProgress'] {
+    const batch = this.state;
+    if (!batch || !['running', 'waiting', 'stopping'].includes(batch.status))
+      return;
+    const index = batch.items.findIndex((item) => item.deviceId === deviceId);
+    if (index < 0) return;
+    const row = batch.items[index];
+    const position = {
+      screenIndex: index + 1,
+      screenCount: batch.items.length,
+    };
+    const allFinished = batch.items.every((item) => terminal(item.status));
+    if (
+      allFinished &&
+      (batch.stage === 'returning' ||
+        batch.stage === 'checking-visibility' ||
+        batch.stage === 'fitting-boundaries')
+    )
+      return { ...position, phase: 'batch-checks' };
+    if (row.status === 'completed' && !allFinished)
+      return { ...position, phase: 'screen-complete' };
+    if (
+      row.status === 'pending' ||
+      (index > batch.currentIndex && !terminal(row.status))
+    )
+      return { ...position, phase: 'queued' };
+    if (index === batch.currentIndex && !terminal(row.status)) {
+      if (batch.stage === 'locating-reference')
+        return { ...position, phase: 'reference' };
+      if (batch.stage === 'transferring')
+        return { ...position, phase: 'transfer' };
+    }
   }
   private restorePendingParking(state: CalibrationBatchState) {
     const { cameraId } = state;
@@ -309,6 +469,77 @@ export class CalibrationBatch {
     );
     return this.writes;
   }
+  private setStage(
+    stage: NonNullable<CalibrationBatchState['stage']>,
+    reset = false,
+  ) {
+    const state = this.state!;
+    if (!reset && state.stage === stage) return;
+    state.stage = stage;
+    state.phaseStartedAt = Date.now();
+  }
+
+  private motionPreviewPublisher(cameraId: string) {
+    let project: ((point: Vector3) => WebPoint | undefined) | undefined;
+    let initialized = false;
+    return (motion?: BatchMotion) => {
+      if (!motion) {
+        this.motionPreview = undefined;
+        return;
+      }
+      const heightChangeMm = motion.to.z - motion.from.z;
+      const horizontalMm = Math.hypot(
+        motion.from.x - motion.to.x,
+        motion.from.y - motion.to.y,
+      );
+      const vertical = horizontalMm <= 0.1 && Math.abs(heightChangeMm) > 0.05;
+      const preview: CalibrationMotionPreview = {
+        kind:
+          vertical && motion.kind === 'sample'
+            ? heightChangeMm > 0
+              ? 'lift'
+              : 'lower'
+            : motion.kind,
+        status: motion.status,
+      };
+      if (vertical && (preview.kind === 'lift' || preview.kind === 'lower'))
+        preview.heightChangeMm = heightChangeMm;
+      if (Math.abs(heightChangeMm) <= 0.5 && horizontalMm > 0.1) {
+        try {
+          if (!initialized) {
+            initialized = true;
+            for (const { target, calibration, screen } of this.entries(
+              cameraId,
+            )) {
+              const correction = this.devices.entries
+                .get(target.id)
+                ?.camera.getCorrection();
+              const world =
+                calibration && screen && calibrationQuad(calibration, screen);
+              if (!correction || !world || !isConvexQuad(world)) continue;
+              const image = pageOrderedQuad(
+                correction.points,
+                correction.rotation,
+              );
+              if (!isConvexQuad(image)) continue;
+              const planeToImage = computeHomography([...world], [...image]);
+              // The drawing is the route on the measured work plane. Height-only
+              // motion has no justified image coordinates in this projection.
+              project = (point) =>
+                overheadPoint(applyHomography(planeToImage, point), correction);
+              break;
+            }
+          }
+          const from = project?.(motion.from);
+          const to = project?.(motion.to);
+          if (from && to) preview.overhead = { from, to };
+        } catch {
+          // Geometric telemetry must never block motion.
+        }
+      }
+      this.motionPreview = preview;
+    };
+  }
   private cameraSetups(cameraId: string) {
     const { calibrationSetups, screenTargets } =
       this.runtime.profileStore.list();
@@ -393,6 +624,7 @@ export class CalibrationBatch {
   private async assertResumeContext() {
     this.assertNoScreenCalibration();
     const state = this.state!;
+    this.confirmedPostponedStart(state);
     this.selection(state.cameraId!, true);
     await this.assertPerspectives(state.cameraId!);
     if (
@@ -425,6 +657,145 @@ export class CalibrationBatch {
           409,
         );
     }
+  }
+
+  private confirmedPostponedStart(state: CalibrationBatchState) {
+    if (!state.postponeBoundary) return;
+    const start = this.postponedBoundaryStart;
+    if (
+      start?.batchId !== state.id ||
+      start.stopRevision !== this.runtime.stopRevision
+    )
+      throw new RobotArmError(
+        'CONFIRMATION_REQUIRED',
+        'Review and confirm a new batch after the robot stops or restarts.',
+        409,
+      );
+    return start;
+  }
+  private boundaryObservationContext(cameraId: string) {
+    const { robotProfileId, toolProfileId } = this.selection(cameraId);
+    const store = this.runtime.profileStore;
+    return semanticJson({
+      cameraId,
+      robotProfileId,
+      toolProfileId,
+      robotRevision: store.getRobot(robotProfileId).geometryRevision,
+      toolRevision: store.getTool(toolProfileId).geometryRevision,
+      screens: this.mappedTargets(cameraId)
+        .map(({ id }) => ({
+          id,
+          mapping: store.calibrationMapping(id)?.mapping.vision.fingerprint,
+          correction: this.devices.entries.get(id)?.camera.getCorrection(),
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    });
+  }
+  private boundaryMotionCollector(
+    state: CalibrationBatchState,
+    signal: AbortSignal,
+  ) {
+    const start = this.postponedBoundaryStart;
+    const cameraId = state.cameraId;
+    if (!state.postponeBoundary || !cameraId || start?.batchId !== state.id)
+      return;
+    const { sideCameraId } = start;
+    const owner = `batch-motion-evidence:${state.id}`;
+    const observations = new BoundaryMotionObservations();
+    let pending: Promise<void> | undefined;
+    let sideCamera: CameraSession | undefined;
+    let pendingPose: Promise<CartesianPose | undefined> | undefined;
+    let closed = false;
+    return {
+      observations,
+      warmUp: () => {
+        if (pending || sideCamera || closed || signal.aborted) return;
+        pending = this.devices.cameras
+          .acquire(sideCameraId, owner)
+          .then(async (camera) => {
+            if (closed || signal.aborted) {
+              await this.devices.cameras.release(sideCameraId, owner);
+              return;
+            }
+            sideCamera = camera;
+          })
+          .catch(() => {
+            pending = undefined;
+          });
+      },
+      observe: async (
+        pose: CartesianPose,
+        operationSignal: AbortSignal,
+        phase: Parameters<BoundaryPoseObserver>[2],
+        attempt?: BoundaryAttempt,
+      ) => {
+        const side = sideCamera;
+        const deviceId = attempt?.deviceId ?? state.items[0]?.deviceId;
+        const overhead = deviceId && this.devices.entries.get(deviceId)?.camera;
+        if (phase === 'touch' || !side || !overhead) return;
+        const current = () =>
+          !closed &&
+          !signal.aborted &&
+          !operationSignal.aborted &&
+          this.state === state &&
+          this.runtime.stopRevision === start.stopRevision &&
+          (!attempt || this.activeAttempt?.id === attempt.attemptId);
+        if (!current()) return;
+        try {
+          const context = this.boundaryObservationContext(cameraId);
+          const { toolProfileId } = this.selection(cameraId);
+          return await observations.capture({
+            phase,
+            attempt,
+            pose,
+            offsetMm: this.runtime.profileStore.getTool(toolProfileId).offsetMm,
+            overhead,
+            side,
+            context,
+            current: () =>
+              current() &&
+              this.boundaryObservationContext(cameraId) === context,
+            readStationaryPose: async () => {
+              if (pendingPose) return;
+              pendingPose = this.runtime
+                .state(toolProfileId, { fresh: true })
+                .then(({ state: arm, recoveryRequired }) => {
+                  if (
+                    arm.connected &&
+                    !recoveryRequired &&
+                    !arm.moving &&
+                    !arm.dragMode &&
+                    !arm.status?.quality.stale &&
+                    !arm.faults.length
+                  )
+                    return arm.pose;
+                })
+                .catch(() => undefined)
+                .finally(() => {
+                  pendingPose = undefined;
+                });
+              return Promise.race([
+                pendingPose,
+                delay(BOUNDARY_POSE_READ_TIMEOUT_MS, undefined, {
+                  signal: operationSignal,
+                  ref: false,
+                }).catch(() => undefined),
+              ]);
+            },
+            signal: operationSignal,
+          });
+        } catch {
+          // Optional evidence must not interrupt the motion already authorized.
+        }
+      },
+      close: async () => {
+        closed = true;
+        if (sideCamera)
+          await this.devices.cameras
+            .release(sideCameraId, owner)
+            .catch(() => undefined);
+      },
+    };
   }
   private async assertPerspectives(cameraId: string) {
     for (const target of this.devices
@@ -624,6 +995,7 @@ export class CalibrationBatch {
       operatorConfirmedParking?: boolean;
       debug?: SharedParkingDebug;
       recheck?: boolean;
+      onBoundaryPose?: BoundaryPoseObserver;
       onVisibility?(
         evidence: NonNullable<
           CalibrationBatchState['sharedParkingFailureVisibility']
@@ -660,12 +1032,17 @@ export class CalibrationBatch {
         409,
       );
     const estimates = this.estimates(state.cameraId!);
-    await this.refineInstallationEnvelope(
-      state.cameraId!,
-      selection,
-      estimates,
-      () => this.check(signal),
+    const allMeasured = state.items.every(
+      ({ status }) => status === 'completed',
     );
+    if (!state.postponeBoundary)
+      await this.refineInstallationEnvelope(
+        state.cameraId!,
+        selection,
+        estimates,
+        () => this.check(signal),
+        !debug && !operatorConfirmedParking && allMeasured ? signal : undefined,
+      );
     const otherScreens = entries.filter(
       ({ calibration }) => calibration?.id !== source.id,
     );
@@ -703,6 +1080,8 @@ export class CalibrationBatch {
     const confirmedCorridor = state.transfer?.corridorConfirmed
       ? state.transfer
       : undefined;
+    const publishMotion =
+      !debug && this.motionPreviewPublisher(state.cameraId!);
     const parked = await this.runtime.parkScreenGroup(
       source,
       source.id,
@@ -756,10 +1135,230 @@ export class CalibrationBatch {
             }
           : undefined,
         clearanceProfileIds: profiles.map(({ id }) => id),
+        onBoundaryPose:
+          state.postponeBoundary &&
+          allMeasured &&
+          !debug &&
+          !recheck &&
+          !operatorConfirmedParking
+            ? options.onBoundaryPose
+            : undefined,
+        ...(publishMotion && {
+          onMotionPreview: (motion) => {
+            if (motion) this.setStage('returning');
+            publishMotion(motion);
+          },
+          onVisibilityCheck: () => {
+            publishMotion();
+            this.setStage('checking-visibility');
+          },
+        }),
+        postponeBoundaryBatchId:
+          state.postponeBoundary &&
+          allMeasured &&
+          !debug &&
+          !recheck &&
+          !operatorConfirmedParking
+            ? state.id
+            : undefined,
       },
     );
     return { parked, profiles, source, guard };
   }
+
+  private async fitPostCalibrationBoundary(
+    batch: CalibrationBatchState,
+    signal: AbortSignal,
+    diagnostics: PostCalibrationBoundaryDiagnostics,
+    motionObservations?: BoundaryMotionObservations,
+  ): Promise<CalibrationBatchState['postCalibrationBoundaryIssue']> {
+    const reject = (
+      issue: NonNullable<CalibrationBatchState['postCalibrationBoundaryIssue']>,
+      reason: string,
+    ) => {
+      diagnostics.reason = reason;
+      return issue;
+    };
+    const start = this.confirmedPostponedStart(batch);
+    if (!start || batch.items.some(({ status }) => status !== 'completed'))
+      return reject('insufficient-evidence', 'incomplete-batch');
+    const cameraId = batch.cameraId!;
+    diagnostics.cameraFit.side.cameraId = start.sideCameraId;
+    const store = this.runtime.profileStore;
+    const { robotProfileId, toolProfileId } = this.selection(cameraId);
+    const scope = { robotProfileId, toolProfileId, cameraId };
+    const previous = store.installationEnvelope(scope);
+    const entries = this.entries(cameraId);
+    const expectedContext = batch.contextVersion;
+    const guard = () => {
+      this.check(signal);
+      const current = store.installationEnvelope(scope);
+      if (
+        this.contextVersion(cameraId) !== expectedContext ||
+        current?.id !== previous?.id ||
+        current?.fingerprint !== previous?.fingerprint
+      )
+        throw new RobotArmError(
+          'STALE_CONTEXT',
+          'The camera settings or screen mapping changed',
+          409,
+        );
+    };
+    if (entries.length !== batch.items.length)
+      return reject('context-changed', 'screen-count-changed');
+    const mappedTargets = new Set(entries.map(({ target }) => target.id));
+    if (
+      store
+        .list()
+        .screenTargets?.some(
+          (target) =>
+            target.cameraId === cameraId &&
+            !target.pending &&
+            !target.archived &&
+            !mappedTargets.has(target.id),
+        )
+    )
+      return reject('context-changed', 'unmapped-screen');
+    const measured = entries.flatMap(
+      ({ target, binding, calibration, screen }) => {
+        const fingerprint = store.calibrationMapping(target.id)?.mapping.vision
+          .fingerprint;
+        const width = screen?.physicalWidthMm;
+        const height = screen?.physicalHeightMm;
+        if (
+          calibration?.geometryFrame !== 'screen' ||
+          !fingerprint ||
+          fingerprint !== binding?.vision.fingerprint ||
+          !width ||
+          !height ||
+          !batch.items.some(
+            (item) =>
+              item.deviceId === target.id &&
+              item.calibrationProfileId === calibration.id,
+          )
+        )
+          return [];
+        const glass = { ...calibration, surface: undefined };
+        const quad = [
+          { x: 0, y: 0 },
+          { x: width, y: 0 },
+          { x: width, y: height },
+          { x: 0, y: height },
+        ].map((corner) => screenContactMm(glass, corner));
+        return [{ id: target.id, fingerprint, quad }];
+      },
+    );
+    diagnostics.measuredScreenCount = measured.length;
+    if (measured.length !== entries.length || measured.length < 2)
+      return reject('insufficient-evidence', 'measured-screen-geometry');
+
+    diagnostics.phase = 'camera-frames';
+    const owner = `batch-boundary:${batch.id}`;
+    const sideSession = await this.devices.cameras
+      .acquire(start.sideCameraId, owner)
+      .catch(() => undefined);
+    if (!sideSession)
+      return reject('camera-unavailable', 'side-camera-acquisition');
+    try {
+      const sideFrame = await sideSession.stream
+        .getFrame({ fresh: true, timeoutMs: 1500 })
+        .catch(() => undefined);
+      this.check(signal);
+      const overheadFrame = this.devices.entries.get(entries[0].target.id)
+        ?.camera.stream.currentFrame;
+      if (!sideFrame?.capture || !overheadFrame?.capture)
+        return reject(
+          'camera-unavailable',
+          !sideFrame?.capture ? 'side-frame-missing' : 'overhead-frame-missing',
+        );
+      if (
+        sideFrame.capture.deviceId !== start.sideCameraId ||
+        overheadFrame.capture.deviceId !== cameraId
+      )
+        return reject('context-changed', 'frame-camera-changed');
+      guard();
+      diagnostics.phase = 'lens-fit';
+      const positions = await this.boundaryLensPositions(scope, entries, {
+        envelope: previous,
+        signal,
+        sideSession,
+        diagnostics,
+        motionObservations,
+      });
+      if (!positions)
+        return reject(
+          'insufficient-evidence',
+          diagnostics.reason ?? 'lens-observations-unavailable',
+        );
+      const bothLensesFitted = Boolean(
+        positions.get(cameraId)?.length &&
+          positions.get(start.sideCameraId)?.length,
+      );
+      if (bothLensesFitted) diagnostics.phase = 'envelope';
+      const tool = store.getTool(toolProfileId);
+      const envelope = buildPostCalibrationEnvelope(
+        {
+          ...scope,
+          id: previous?.id ?? randomUUID(),
+          derivedAt: new Date().toISOString(),
+          robotGeometryRevision:
+            store.getRobot(robotProfileId).geometryRevision,
+          toolGeometryRevision: tool.geometryRevision,
+          screenIds: measured.map(({ id }) => id),
+          screenMappingFingerprints: Object.fromEntries(
+            measured.map(({ id, fingerprint }) => [id, fingerprint]),
+          ),
+        },
+        start.sideCameraId,
+        measured.map(({ quad }) => quad),
+        positions,
+        diagnostics.cameraFit,
+      );
+      if (!envelope)
+        return reject(
+          'insufficient-evidence',
+          diagnostics.reason ??
+            (bothLensesFitted ? 'envelope-unverified' : 'lens-fit-unverified'),
+        );
+      diagnostics.phase = 'perspectives';
+      await this.assertPerspectives(cameraId);
+      diagnostics.phase = 'parking-validation';
+      const { state } = await this.runtime.state(toolProfileId, {
+        fresh: true,
+      });
+      if (
+        this.runtime.current()?.status === 'running' ||
+        !state.connected ||
+        state.moving ||
+        state.dragMode ||
+        state.status?.quality.stale ||
+        state.faults.length ||
+        !state.pose
+      )
+        return reject('context-changed', 'robot-state');
+      if (
+        !(
+          boundaryExcessMm(
+            contactPoint(state.pose, tool.offsetMm),
+            envelope.boundaries,
+          ) <= 0
+        )
+      )
+        return reject('context-changed', 'parking-outside-envelope');
+      guard();
+      diagnostics.phase = 'persistence';
+      await store.saveInstallationEnvelope(envelope, undefined, guard);
+      await this.update(() => {
+        batch.postCalibrationBoundary = 'verified';
+        batch.postCalibrationBoundaryIssue = undefined;
+        batch.postCalibrationBoundaryPendingCamera = undefined;
+      });
+      diagnostics.phase = 'completed';
+    } finally {
+      await this.devices.cameras.release(start.sideCameraId, owner);
+    }
+  }
+
   private async recordSharedParking(
     pose: CartesianPose,
     evidence: SharedParkingEvidence,
@@ -922,20 +1521,221 @@ export class CalibrationBatch {
     await store.saveInstallationTeaching(teaching);
     return store.installationTeaching(input) ?? teaching;
   }
-  private async overheadBoundaryLensPositions(
-    envelope: InstallationEnvelope,
+  private async readSideScreenCorners(
     entries: ReturnType<CalibrationBatch['entries']>,
+    overheadCameraId: string,
+    sideCameraId: string,
+    frameKey: string,
+    signal: AbortSignal,
+    sideSession?: CameraSession,
+    diagnostics?: PostCalibrationBoundaryDiagnostics['cameraFit'],
+    archive?: { directory: string; onFailure(): Promise<void> | undefined },
   ) {
-    const planeZmm = envelope.probe?.planeZmm;
-    const sideCameraId = envelope.cameras.find(
-      ({ role }) => role === 'side',
-    )?.cameraId;
-    if (planeZmm === undefined || !sideCameraId || entries.length < 2)
+    const sideEvidence = diagnostics?.side;
+    const screens = entries.flatMap(({ target }, i) => {
+      const entry = this.devices.entries.get(target.id);
+      const service = entry?.host?.service;
+      const correction = entry?.camera.getCorrection();
+      const setup = service?.setup();
+      const mapping = setup?.mapping;
+      if (entry && service && correction && setup?.phoneConnected && mapping)
+        return [{ entry, service, correction, mapping }];
+      const evidence = sideEvidence?.screens[i];
+      if (evidence) evidence.failure = 'marker-page-unavailable';
+      return [];
+    });
+    const overheadStream = screens[0]?.entry.camera.stream;
+    const sideStream = (
+      sideSession ?? this.devices.entries.get(sideCameraId)?.camera
+    )?.stream;
+    if (screens.length !== entries.length || !overheadStream || !sideStream) {
+      if (sideEvidence)
+        sideEvidence.markerReadIssue = 'marker-pages-unavailable';
+      return;
+    }
+    signal.throwIfAborted();
+    const requests: string[] = [];
+    const observePages = () =>
+      screens.flatMap(({ service, mapping, entry, correction }, i) => {
+        const page = service.markerObservation(requests[i]);
+        return page &&
+          sameLayoutGeometry(mapping.layout, page.layout) &&
+          entry.camera.isBindingCurrent(mapping.vision) &&
+          semanticJson(correction) ===
+            semanticJson(entry.camera.getCorrection())
+          ? [page]
+          : [];
+      });
+
+    const matchFrames = (
+      [overhead, side]: [
+        BoundaryMarkerFrames['overhead'],
+        BoundaryMarkerFrames['side'],
+      ],
+      startedAt: number,
+      pages: CalibrationPageUpdate[],
+    ): BoundaryMarkerFrames | undefined => {
+      const currentPages = observePages();
+      const overheadSize = cameraProbeImage(overhead);
+      const sideSize = cameraProbeImage(side);
+      if (
+        currentPages.length !== pages.length ||
+        currentPages.some(
+          (page, i) =>
+            page.pageId !== pages[i].pageId ||
+            page.browserInstanceId !== pages[i].browserInstanceId ||
+            !sameLayout(page.layout, pages[i].layout),
+        ) ||
+        Math.min(overhead.capturedAt, side.capturedAt) < startedAt ||
+        Math.abs(overhead.capturedAt - side.capturedAt) > 300 ||
+        overhead.capture?.deviceId !== overheadCameraId ||
+        side.capture?.deviceId !== sideCameraId ||
+        !overheadSize ||
+        !sideSize ||
+        semanticJson({ overheadSize, sideSize }) !== frameKey
+      )
+        return;
+      return { overhead, side, overheadSize, sideSize };
+    };
+
+    let pages: CalibrationPageUpdate[];
+    let frames: BoundaryMarkerFrames;
+    let repeatFrames: BoundaryMarkerFrames | undefined;
+    try {
+      if (sideEvidence) sideEvidence.markerReadIssue = 'marker-page-response';
+      for (const { service } of screens)
+        requests.push(service.requestMarkerDisplay());
+      const deadline = performance.now() + 1500;
+      pages = observePages();
+      while (pages.length !== screens.length && performance.now() < deadline) {
+        await delay(50, undefined, { signal });
+        pages = observePages();
+      }
+      if (pages.length !== screens.length) return;
+      if (sideEvidence) sideEvidence.markerReadIssue = 'marker-frame-capture';
+      // Wait for the painted marks to reach both camera streams.
+      await delay(150, undefined, { signal });
+      const startedAt = Date.now();
+      const captured = await Promise.all([
+        overheadStream.getFrame({ fresh: true, timeoutMs: 1000 }),
+        sideStream.getFrame({ fresh: true, timeoutMs: 1000 }),
+      ]);
+      signal.throwIfAborted();
+      const primary = matchFrames(captured, startedAt, pages);
+      if (!primary) {
+        if (sideEvidence)
+          sideEvidence.markerReadIssue = 'marker-frame-mismatch';
+        return;
+      }
+      frames = primary;
+      if (archive) {
+        const after = Math.max(
+          primary.overhead.capturedAt,
+          primary.side.capturedAt,
+        );
+        const pair = await Promise.all([
+          overheadStream.getFrame({ fresh: true, timeoutMs: 250 }),
+          sideStream.getFrame({ fresh: true, timeoutMs: 250 }),
+        ]).catch(() => undefined);
+        signal.throwIfAborted();
+        if (pair) repeatFrames = matchFrames(pair, after + 1, pages);
+      }
+    } finally {
+      requests.forEach((request, i) =>
+        screens[i].service.finishMarkerDisplay(request, true),
+      );
+    }
+
+    if (sideEvidence) sideEvidence.markerReadIssue = 'marker-decode';
+    const decodeSignal = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+    const layouts = screens.map(({ correction }, i) => ({
+      screenId: entries[i].target.id,
+      layout: pages[i].layout,
+      correction,
+    }));
+    const readings = await readBoundaryMarkerPages(
+      frames,
+      layouts,
+      decodeSignal,
+      Boolean(diagnostics || archive),
+    );
+    signal.throwIfAborted();
+    if (archive)
+      void archiveBoundaryMarkers(
+        archive.directory,
+        layouts,
+        frames,
+        readings,
+        repeatFrames,
+      ).catch(() => archive.onFailure());
+    const corners = readings.map(
+      ({ diagnostics: markers, sideCorners, failure }, i) => {
+        const overhead = diagnostics?.overhead.screens[i];
+        const side = sideEvidence?.screens[i];
+        const summary = ({
+          detectedCorners,
+          ...readout
+        }: NonNullable<typeof markers>['overhead'] = {}) => readout;
+        if (overhead) Object.assign(overhead, summary(markers?.overhead));
+        if (side) {
+          side.expectedMarkerCount = layouts[i].layout.markers.length;
+          Object.assign(side, summary(markers?.side));
+          if (sideCorners) side.cornerCount = sideCorners.length;
+          else side.failure ??= failure;
+        }
+        return sideCorners;
+      },
+    );
+    if (corners.every((group) => group !== undefined)) {
+      if (sideEvidence) sideEvidence.markerReadIssue = undefined;
+      return corners;
+    }
+    if (sideEvidence)
+      sideEvidence.markerReadIssue = 'screen-corners-incomplete';
+  }
+
+  private async boundaryLensPositions(
+    scope: Pick<
+      InstallationEnvelope,
+      'robotProfileId' | 'toolProfileId' | 'cameraId'
+    >,
+    entries: ReturnType<CalibrationBatch['entries']>,
+    options: {
+      envelope?: InstallationEnvelope;
+      signal?: AbortSignal;
+      sideSession?: CameraSession;
+      diagnostics?: PostCalibrationBoundaryDiagnostics;
+      motionObservations?: BoundaryMotionObservations;
+    } = {},
+  ) {
+    const {
+      envelope,
+      signal: sideMarkerSignal,
+      sideSession,
+      diagnostics,
+      motionObservations,
+    } = options;
+    const planeZmm = envelope?.probe?.planeZmm;
+    const sideCameraId =
+      sideSession?.camera.id ??
+      envelope?.cameras.find(({ role }) => role === 'side')?.cameraId;
+    if (!sideCameraId || entries.length < 2) {
+      if (diagnostics) diagnostics.reason = 'missing-camera-or-screen-group';
       return null;
+    }
 
     const groups: CameraProjectionObservation[][] = [];
     let frame: { width: number; height: number } | undefined;
-    for (const { target, calibration, screen } of entries) {
+    if (diagnostics) {
+      for (const role of ['overhead', 'side'] as const) {
+        diagnostics.cameraFit[role].screens = entries.map(({ target }) => ({
+          screenId: target.id,
+          cornerCount: 0,
+        }));
+      }
+    }
+    for (const [i, { target, calibration, screen }] of entries.entries()) {
+      const overheadEvidence = diagnostics?.cameraFit.overhead.screens[i];
       const correction = this.devices.entries
         .get(target.id)
         ?.camera.getCorrection();
@@ -954,8 +1754,12 @@ export class CalibrationBatch {
         (frame &&
           (frame.width !== correction.sourceWidth ||
             frame.height !== correction.sourceHeight))
-      )
+      ) {
+        if (diagnostics) diagnostics.reason = 'overhead-screen-geometry';
+        if (overheadEvidence)
+          overheadEvidence.failure = 'invalid-geometry-or-overhead-mapping';
         return null;
+      }
 
       const image = pageOrderedQuad(correction.points, correction.rotation);
       const glass = { ...calibration, surface: undefined };
@@ -973,6 +1777,7 @@ export class CalibrationBatch {
           },
         })),
       );
+      if (overheadEvidence) overheadEvidence.cornerCount = image.length;
       frame ??= {
         width: correction.sourceWidth,
         height: correction.sourceHeight,
@@ -981,63 +1786,278 @@ export class CalibrationBatch {
     if (!frame) return null;
 
     const side = await this.devices.dualCameraScreens.sideCamera(
-      envelope.cameraId,
+      scope.cameraId,
     );
-    if (!side) return;
-    if (side.id !== sideCameraId) return null;
+    if (!side) {
+      if (diagnostics) diagnostics.reason = 'side-camera-unavailable';
+      return;
+    }
+    const incompatible = new Map<string, readonly Vector3[]>([
+      [scope.cameraId, []],
+      [sideCameraId, []],
+    ]);
+    if (side.id !== sideCameraId) {
+      if (diagnostics) diagnostics.reason = 'side-camera-changed';
+      return incompatible;
+    }
     const overheadFrame = this.devices.entries.get(entries[0].target.id)?.camera
       .stream.currentFrame;
     const sideFrame =
+      sideSession?.stream.currentFrame ??
       this.devices.entries.get(sideCameraId)?.camera.stream.currentFrame;
-    if (!overheadFrame?.capture || !sideFrame?.capture) return;
+    if (!overheadFrame?.capture || !sideFrame?.capture) {
+      if (diagnostics)
+        diagnostics.reason = !overheadFrame?.capture
+          ? 'overhead-frame-missing'
+          : 'side-frame-missing';
+      return;
+    }
     const overheadSize = cameraProbeImage(overheadFrame);
     const sideSize = cameraProbeImage(sideFrame);
     if (
       !overheadSize ||
       !sideSize ||
-      overheadFrame.capture.deviceId !== envelope.cameraId ||
+      overheadFrame.capture.deviceId !== scope.cameraId ||
       sideFrame.capture.deviceId !== sideCameraId ||
       overheadSize.width !== frame.width ||
       overheadSize.height !== frame.height
-    )
-      return null;
+    ) {
+      if (diagnostics) diagnostics.reason = 'camera-frame-incompatible';
+      return incompatible;
+    }
     const probe = this.runtime.profileStore
       .installationCameraProbes({
-        robotProfileId: envelope.robotProfileId,
-        toolProfileId: envelope.toolProfileId,
-        cameraId: envelope.cameraId,
+        robotProfileId: scope.robotProfileId,
+        toolProfileId: scope.toolProfileId,
+        cameraId: scope.cameraId,
         sideCameraId,
         overheadSize,
         sideSize,
       })
-      .find(({ planeZmm: saved }) => probePlaneMatchesHeight(planeZmm, saved));
-    if (!probe) return null;
+      .find(
+        ({ planeZmm: saved }) =>
+          planeZmm !== undefined && probePlaneMatchesHeight(planeZmm, saved),
+      );
 
-    const samples = probe.samples.map(({ tip, overhead }) => ({
-      tip,
-      pixel: overhead,
-    }));
-    const positions = fitCameraPositionFromScreenProbes(samples, groups);
-    const highestCorner = Math.max(...groups.flat().map(({ tip }) => tip.z));
-    if (!positions?.every(({ z }) => z > highestCorner)) return null;
+    const frameKey = semanticJson({ overheadSize, sideSize });
     const witnesses = this.referenceCameraWitnesses;
-    if (!witnesses || witnesses.batchId !== this.state?.id) return positions;
-    const frames = semanticJson({ overheadSize, sideSize });
-    const extra = witnesses.samples.flatMap((observation) =>
-      observation.envelopeId === envelope.id &&
-      observation.sideCameraId === sideCameraId &&
-      semanticJson(observation.frames) === frames
-        ? [{ tip: observation.sample.tip, pixel: observation.sample.overhead }]
-        : [],
-    );
-    if (!extra.length) return positions;
-    const extended = fitCameraPositionFromScreenProbes(
-      [...samples, ...extra],
-      groups,
-    );
-    return extended?.every(({ z }) => z > highestCorner)
-      ? [...positions, ...extended]
-      : positions;
+    const referenceWitnesses =
+      witnesses && witnesses.batchId === this.state?.id
+        ? witnesses.samples.filter(
+            (observation) =>
+              (observation.envelopeId === undefined ||
+                observation.envelopeId === envelope?.id) &&
+              observation.sideCameraId === sideCameraId &&
+              semanticJson(observation.frames) === frameKey &&
+              (!motionObservations ||
+                this.state?.items.some(
+                  (row) =>
+                    row.deviceId === observation.deviceId &&
+                    row.status === 'completed' &&
+                    row.runIds.at(-1) === observation.attemptId,
+                )),
+          )
+        : [];
+    const normalMotion = referenceWitnesses.map(({ sample }) => sample);
+    if (diagnostics) {
+      diagnostics.referenceWitnesses = {
+        accepted: normalMotion.length,
+        available:
+          witnesses?.batchId === this.state?.id
+            ? (witnesses?.samples.length ?? 0)
+            : 0,
+      };
+      diagnostics.savedProbeWitnessCount = probe?.samples.length ?? 0;
+    }
+    if (!probe && !normalMotion.length && !motionObservations) {
+      if (diagnostics) diagnostics.reason = 'no-compatible-stylus-witnesses';
+      return planeZmm === undefined ? undefined : incompatible;
+    }
+    const fit = (
+      role: 'overhead' | 'side',
+      screenGroups: CameraProjectionObservation[][],
+    ) => {
+      if (!probe && !normalMotion.length) return [];
+      const record = diagnostics?.cameraFit[role];
+      const primarySource = probe ? 'saved-probe' : 'reference-motion';
+      let positions = fitVerifiedScreenLensPositions(
+        role,
+        probe?.samples ?? normalMotion,
+        screenGroups,
+        probe ? normalMotion : undefined,
+        record && { record, primarySource },
+      );
+      if (!positions.length && probe)
+        positions = fitVerifiedScreenLensPositions(
+          role,
+          normalMotion,
+          screenGroups,
+          undefined,
+          record && { record, primarySource: 'reference-motion' },
+        );
+      if (record) record.lensPositionCount = positions.length;
+      return positions;
+    };
+    const positions = new Map([[scope.cameraId, fit('overhead', groups)]]);
+    if (sideMarkerSignal) {
+      const batchId = motionObservations ? this.state?.id : undefined;
+      const auditStore = this.runtime.auditStore;
+      const auditFile = auditStore?.filePath;
+      const archive = auditFile && batchId ? { auditFile, batchId } : undefined;
+      const archiveDirectory =
+        archive &&
+        join(dirname(archive.auditFile), 'boundary-motion', archive.batchId);
+      const sideCorners = await this.readSideScreenCorners(
+        entries,
+        scope.cameraId,
+        sideCameraId,
+        frameKey,
+        sideMarkerSignal,
+        sideSession,
+        diagnostics?.cameraFit,
+        archive && archiveDirectory
+          ? {
+              directory: archiveDirectory,
+              onFailure: () =>
+                auditStore?.record({
+                  kind: 'calibration',
+                  id: archive.batchId,
+                  outcome: 'failed',
+                  detail: { stage: 'boundary-marker-replay-archive' },
+                }),
+            }
+          : undefined,
+      ).catch(() => undefined);
+      sideMarkerSignal.throwIfAborted();
+      if (sideCorners) {
+        const sideGroups = sideCorners.map((corners, i) =>
+          corners.map((pixel, j) => ({ tip: groups[i][j].tip, pixel })),
+        );
+        positions.set(sideCameraId, fit('side', sideGroups));
+        if (motionObservations && diagnostics) {
+          const needsMoreEvidence =
+            !positions.get(scope.cameraId)?.length ||
+            !positions.get(sideCameraId)?.length;
+          const referenceModel = this.referenceUsingBackup
+            ? (this.referenceBackupModel ?? this.referenceModel)
+            : this.referenceModel;
+          const anchors = [...(probe?.samples ?? []), ...normalMotion];
+          const sideAttempt = diagnostics.cameraFit.side.attempts.at(-1);
+          const failedScreenIndex = sideAttempt?.failedScreenIndex;
+          const failedCorner = sideAttempt?.screenHoldouts?.find(
+            (group) => group.screenIndex === failedScreenIndex,
+          )?.worstCornerIndex;
+          const targetX =
+            failedScreenIndex !== undefined && failedCorner !== undefined
+              ? sideGroups[failedScreenIndex]?.[failedCorner]?.pixel.x
+              : undefined;
+          const trainingCorners =
+            failedScreenIndex === undefined
+              ? []
+              : sideGroups
+                  .filter((_, index) => index !== failedScreenIndex)
+                  .flat();
+          const project =
+            targetX === undefined
+              ? undefined
+              : estimateCameraImageProjection([
+                  ...anchors.map(({ tip, side: pixel }) => ({ tip, pixel })),
+                  ...trainingCorners,
+                ]);
+          const { witnesses: extra, diagnostics: motionDiagnostics } =
+            await motionObservations.read({
+              context: this.boundaryObservationContext(scope.cameraId),
+              frameKey,
+              anchors,
+              sideSelection: project && {
+                project,
+                referencePixels: trainingCorners.map(({ pixel }) => pixel),
+                targetX,
+              },
+              isAccepted: ({ deviceId, attemptId }) =>
+                this.state?.items.some(
+                  (row) =>
+                    row.deviceId === deviceId &&
+                    row.status === 'completed' &&
+                    row.runIds.at(-1) === attemptId,
+                ) === true,
+              model: needsMoreEvidence ? referenceModel : undefined,
+              signal: sideMarkerSignal,
+              archive,
+            });
+          diagnostics.motionWitnesses = motionDiagnostics;
+          if (archive && archiveDirectory) {
+            const replay = {
+              version: 1,
+              batchId: archive.batchId,
+              frameKey,
+              cameraIds: { overhead: scope.cameraId, side: sideCameraId },
+              screenIds: entries.map(({ target }) => target.id),
+              screenGroups: { overhead: groups, side: sideGroups },
+              referenceWitnesses,
+              savedProbeSamples: probe?.samples ?? [],
+              supplementalSamples: extra,
+              limits: screenLensFitLimits,
+            };
+            void atomicJson(
+              join(archiveDirectory, 'fit-inputs.json'),
+              replay,
+            ).catch(() =>
+              auditStore?.record({
+                kind: 'calibration',
+                id: archive.batchId,
+                outcome: 'failed',
+                detail: { stage: 'boundary-fit-replay-archive' },
+              }),
+            );
+          }
+          if (extra.length) {
+            const added = [...normalMotion, ...extra];
+            for (const [role, cameraId, observations] of [
+              ['overhead', scope.cameraId, groups],
+              ['side', sideCameraId, sideGroups],
+            ] as const) {
+              if (positions.get(cameraId)?.length) continue;
+              const fitAddedEvidence = (
+                evidence: typeof added,
+                primarySource:
+                  | 'saved-probe-and-calibration-motion'
+                  | 'reference-and-calibration-motion',
+              ) =>
+                fitVerifiedScreenLensPositions(
+                  role,
+                  evidence,
+                  observations,
+                  undefined,
+                  {
+                    record: diagnostics.cameraFit[role],
+                    primarySource,
+                  },
+                );
+              const withProbe = probe
+                ? fitAddedEvidence(
+                    [...probe.samples, ...added],
+                    'saved-probe-and-calibration-motion',
+                  )
+                : [];
+              const evidence = withProbe.length
+                ? withProbe
+                : fitAddedEvidence(added, 'reference-and-calibration-motion');
+              diagnostics.cameraFit[role].lensPositionCount = evidence.length;
+              positions.set(cameraId, evidence);
+            }
+          }
+        }
+      }
+    }
+    if (
+      diagnostics &&
+      !probe &&
+      !normalMotion.length &&
+      diagnostics.motionWitnesses?.compatible === 0
+    )
+      diagnostics.reason = 'no-compatible-stylus-witnesses';
+    return positions;
   }
   /**
    * Recompute the probe envelope from the measured screen group. Measured
@@ -1048,6 +2068,7 @@ export class CalibrationBatch {
     input: ReturnType<CalibrationBatch['selection']>,
     estimates: ReturnType<CalibrationBatch['estimates']>,
     check?: () => void,
+    sideMarkerSignal?: AbortSignal,
   ) {
     const store = this.runtime.profileStore;
     const scope = {
@@ -1075,23 +2096,59 @@ export class CalibrationBatch {
       return estimate ? [estimate.quad] : [];
     });
     if (!quads.length || quads.length !== entries.length) return;
-    const lensPositions = await this.overheadBoundaryLensPositions(
+    const lensPositions = await this.boundaryLensPositions(scope, entries, {
       envelope,
-      entries,
-    );
+      signal: sideMarkerSignal,
+    });
     const hadVerifiedDirection = envelope.boundaries.some(
       ({ source }) => source === 'derived-camera-position',
     );
     if (lensPositions === undefined && hadVerifiedDirection) return;
+    const waitingForScreenMeasurement =
+      entries.length > 1 &&
+      envelope.cameras.some(({ role }) => role === 'side') &&
+      (entries.some(({ calibration }) => !calibration) ||
+        (this.state?.cameraId === cameraId &&
+          this.state.status === 'running' &&
+          this.state.items.some(({ status }) => !terminal(status))));
+    // Keep the verified preview separate from the provisional motion limits.
+    let previewBoundariesWhileRefining: InstallationEnvelope['previewBoundariesWhileRefining'];
+    if (waitingForScreenMeasurement) {
+      const previous =
+        envelope.previewBoundariesWhileRefining ??
+        (hadVerifiedDirection ? envelope.boundaries : []);
+      const scopedToScreenGroup =
+        envelope.screenIds?.length === entries.length &&
+        entries.every(
+          ({ target, cameraMappingChanged }) =>
+            !cameraMappingChanged &&
+            envelope.screenMappingFingerprints?.[target.id],
+        );
+      const side =
+        scopedToScreenGroup && previous.length
+          ? await this.devices.dualCameraScreens
+              .sideCamera(cameraId)
+              .catch(() => undefined)
+          : undefined;
+      previewBoundariesWhileRefining =
+        side &&
+        envelope.cameras.some(
+          ({ cameraId, role }) => role === 'side' && cameraId === side.id,
+        )
+          ? previous
+          : [];
+    }
     const refined = refineEnvelopeWithQuads({
       envelope,
       quads,
-      cameraPositions: new Map([[cameraId, lensPositions ?? []]]),
+      cameraPositions: lensPositions ?? new Map([[cameraId, []]]),
     });
     if (
       !refined ||
       (envelope.fidelity === refined.fidelity &&
-        envelope.fingerprint === refined.fingerprint)
+        envelope.fingerprint === refined.fingerprint &&
+        semanticJson(envelope.previewBoundariesWhileRefining) ===
+          semanticJson(previewBoundariesWhileRefining))
     )
       return;
     const changesVerifiedBoundary =
@@ -1119,13 +2176,16 @@ export class CalibrationBatch {
       );
       if (!(boundaryExcessMm(tip, refined.boundaries) <= 0)) return;
     }
-    await store.saveInstallationEnvelope(refined, undefined, () => {
+    const updated = { ...refined, previewBoundariesWhileRefining };
+    await store.saveInstallationEnvelope(updated, undefined, () => {
       check?.();
       const current = store.installationEnvelope(scope);
       const currentEntries = this.entries(cameraId);
       if (
         current?.id !== envelope.id ||
         current.fingerprint !== envelope.fingerprint ||
+        semanticJson(current.previewBoundariesWhileRefining) !==
+          semanticJson(envelope.previewBoundariesWhileRefining) ||
         (changesVerifiedBoundary &&
           this.runtime.current()?.status === 'running') ||
         currentEntries.length !== entries.length ||
@@ -1133,7 +2193,8 @@ export class CalibrationBatch {
           const next = currentEntries[index];
           return (
             next.target.id !== target.id ||
-            next.calibration?.id !== calibration?.id
+            next.calibration?.id !== calibration?.id ||
+            next.calibration?.revision !== calibration?.revision
           );
         })
       )
@@ -1144,6 +2205,7 @@ export class CalibrationBatch {
         );
     });
   }
+  /** @deprecated Preview for the legacy pre-calibration camera boundary probe. */
   private async boundaryPreview(
     input: { cameraId: string; robotProfileId: string; toolProfileId: string },
     mappedIds: string[],
@@ -1320,7 +2382,13 @@ export class CalibrationBatch {
   async plan(
     cameraId: string,
     firstScreenId?: string,
+    postponeBoundary = false,
+    options: {
+      reviewed?: CalibrationBatch['postponedBoundaryPlan'];
+      previewOnly?: true;
+    } = {},
   ): Promise<CalibrationBatchPlan> {
+    const { reviewed, previewOnly } = options;
     if (this.task || this.stopping || this.busy)
       throw new RobotArmError(
         'BUSY',
@@ -1331,23 +2399,17 @@ export class CalibrationBatch {
     await this.assertPerspectives(cameraId);
     const entries = this.entries(cameraId);
     const estimates = this.estimates(cameraId);
-    const teaching = await this.ensureInstallationTeaching(
-      cameraId,
-      input,
-      estimates,
-    );
-    /*
-     * Once the screens have measured geometry, replace the probe-stage
-     * standoff with the real group and recheck the camera side using the
-     * measured screens and the saved probe.
-     */
-    await this.refineInstallationEnvelope(cameraId, input, estimates);
     if (!entries.length)
       throw new RobotArmError(
         'MAPPING_REQUIRED',
         'Apply the screen perspective results first',
         409,
       );
+    const teaching = postponeBoundary
+      ? this.runtime.profileStore.installationTeaching(input)
+      : await this.ensureInstallationTeaching(cameraId, input, estimates);
+    if (!postponeBoundary)
+      await this.refineInstallationEnvelope(cameraId, input, estimates);
     const measured = (
       await this.runtime.state(input.toolProfileId, { fresh: true })
     ).state;
@@ -1386,15 +2448,16 @@ export class CalibrationBatch {
       return quad && insideQuad(tip, quad, 0);
     });
     const reference = entries.findIndex(
-      (e) => e.target.id === teaching.referenceDeviceId && !e.calibration,
+      (e) => e.target.id === teaching?.referenceDeviceId && !e.calibration,
     );
     const first = selected >= 0 ? selected : current >= 0 ? current : reference;
     if (first > 0) entries.unshift(...entries.splice(first, 1));
-    const version = createHash('sha256')
+    const configuration = createHash('sha256')
       .update(
         semanticJson([
           cameraId,
-          teaching.id,
+          teaching?.id,
+          postponeBoundary,
           entries.map((e) => [
             e.target,
             e.calibration,
@@ -1406,27 +2469,54 @@ export class CalibrationBatch {
         ]),
       )
       .digest('hex');
+    const version = !postponeBoundary
+      ? configuration
+      : reviewed?.configuration === configuration
+        ? reviewed.version
+        : randomUUID();
+    if (postponeBoundary && !reviewed && !previewOnly)
+      this.postponedBoundaryPlan = {
+        configuration,
+        version,
+        pose: measured.pose,
+      };
     return {
       cameraId,
       version,
       envelopeFingerprint:
         this.runtime.profileStore.installationEnvelope(input)?.fingerprint,
-      boundaryPreview: await this.boundaryPreview(
-        input,
-        entries.map((e) => e.target.id),
-        tip.z,
-        entries[0].calibration
-          ? 'calibration'
-          : estimates.has(entries[0].target.id)
-            ? 'estimate'
-            : undefined,
-      ),
+      ...(postponeBoundary
+        ? { postponeBoundary: true as const }
+        : {
+            boundaryPreview: await this.boundaryPreview(
+              input,
+              entries.map((e) => e.target.id),
+              tip.z,
+              entries[0].calibration
+                ? 'calibration'
+                : estimates.has(entries[0].target.id)
+                  ? 'estimate'
+                  : undefined,
+            ),
+          }),
       screens: entries.map((e, index) => {
         const quad =
           e.calibration && e.screen && calibrationQuad(e.calibration, e.screen);
         const expected = quad
           ? quadCenter(quad)
           : estimates.get(e.target.id)?.center;
+        const previous = entries[index - 1];
+        const previousQuad =
+          previous?.calibration &&
+          previous.screen &&
+          calibrationQuad(previous.calibration, previous.screen);
+        const from =
+          index === 0 ? tip : previousQuad && quadCenter(previousQuad);
+        const entry =
+          postponeBoundary &&
+          quad &&
+          from &&
+          screenEntranceCandidates(from, quad, ENTRANCE_INSET_MM)[0]?.target;
         return {
           screenId: e.target.id,
           name: e.target.name,
@@ -1434,6 +2524,7 @@ export class CalibrationBatch {
           ...(e.cameraMappingChanged ? { cameraMappingChanged: true } : {}),
           startsHere: Boolean(index === 0 && quad && insideQuad(tip, quad, 0)),
           expectedCenterMm: expected,
+          ...(entry && { expectedEntryMm: entry }),
           expectedSource: quad
             ? 'calibration'
             : expected
@@ -1447,6 +2538,9 @@ export class CalibrationBatch {
     cameraId: string;
     planVersion: string;
     firstScreenId?: string;
+    /** Use false only for the deprecated pre-calibration boundary probe. */
+    postponeBoundary?: boolean;
+    routeClearConfirmed?: boolean;
     horizontalConfirmed: boolean;
     compliantSetupConfirmed?: boolean;
     samplingMode?: CalibrationBatchSamplingMode;
@@ -1465,6 +2559,20 @@ export class CalibrationBatch {
     this.starting = true;
     const launchRevision = this.launchRevision;
     try {
+      const postponeBoundary = input.postponeBoundary === true;
+      const reviewed = this.postponedBoundaryPlan;
+      if (postponeBoundary && input.routeClearConfirmed !== true)
+        throw new RobotArmError(
+          'CONFIRMATION_REQUIRED',
+          'Confirm the approach, transfer and return paths for this batch.',
+          409,
+        );
+      if (postponeBoundary && reviewed?.version !== input.planVersion)
+        throw new RobotArmError(
+          'STALE_CONTEXT',
+          'Review the calibration plan again before starting.',
+          409,
+        );
       const { samplingMode = 'standard' } = input;
       if (samplingMode !== 'standard' && samplingMode !== 'slide')
         throw new RobotArmError('INVALID_ARGUMENT', 'Unknown sampling mode');
@@ -1474,7 +2582,12 @@ export class CalibrationBatch {
           'drawLogo must be a boolean',
         );
       this.assertNoScreenCalibration();
-      const plan = await this.plan(input.cameraId, input.firstScreenId);
+      const plan = await this.plan(
+        input.cameraId,
+        input.firstScreenId,
+        postponeBoundary,
+        { reviewed: postponeBoundary ? reviewed : undefined },
+      );
       if (input.planVersion !== plan.version)
         throw new RobotArmError(
           'STALE_CONTEXT',
@@ -1499,6 +2612,12 @@ export class CalibrationBatch {
         input.referenceBackupModel === undefined
           ? undefined
           : requireViewpointModel(input.referenceBackupModel);
+      if (postponeBoundary && !referenceModel)
+        throw new RobotArmError(
+          'VISION_UNAVAILABLE',
+          'Complete the VLM model settings first.',
+          409,
+        );
       if (
         (referenceBackupModel && !referenceModel) ||
         (input.startWithBackup && !referenceBackupModel)
@@ -1508,15 +2627,31 @@ export class CalibrationBatch {
           'Set up the primary and backup vision models before starting.',
           409,
         );
-      if (referenceModel) {
-        if (!(await this.devices.dualCameraScreens.sideCamera(input.cameraId)))
-          throw new RobotArmError(
-            'VISION_UNAVAILABLE',
-            'Set the screen camera to Overhead and assign exactly one Eye-level camera.',
-            409,
-          );
-      }
-      await this.runtime.assertCalibrationMotionReady(selected.toolProfileId);
+      const side = referenceModel
+        ? await this.devices.dualCameraScreens.sideCamera(input.cameraId)
+        : undefined;
+      if (referenceModel && !side)
+        throw new RobotArmError(
+          'VISION_UNAVAILABLE',
+          'Set the screen camera to Overhead and assign exactly one Eye-level camera.',
+          409,
+        );
+      const pose = await this.runtime.assertCalibrationMotionReady(
+        selected.toolProfileId,
+      );
+      if (
+        postponeBoundary &&
+        (!reviewed ||
+          reviewed.version !== plan.version ||
+          distance(reviewed.pose.positionMm, pose.positionMm) > 0.5 ||
+          quaternionDistance(reviewed.pose.orientation, pose.orientation) >
+            Math.PI / 360)
+      )
+        throw new RobotArmError(
+          'STALE_CONTEXT',
+          'The starting pose changed. Review the calibration plan again.',
+          409,
+        );
       const contextVersion = this.contextVersion(input.cameraId);
       const sharedSafePosition = this.savedSharedPosition(input.cameraId);
       this.assertLaunchCurrent(launchRevision);
@@ -1529,6 +2664,8 @@ export class CalibrationBatch {
       this.referenceModelFailed = false;
       this.verifiedReferenceStart = undefined;
       this.referenceGuidance = undefined;
+      this.motionPreview = undefined;
+      const startedAt = Date.now();
       this.state = {
         id: randomUUID(),
         revision: 0,
@@ -1536,8 +2673,15 @@ export class CalibrationBatch {
         robotProfileId: selected.robotProfileId,
         toolProfileId: selected.toolProfileId,
         status: 'running',
+        startedAt,
+        stage: 'preparing',
+        phaseStartedAt: startedAt,
         currentIndex: 0,
         samplingMode,
+        ...(postponeBoundary && {
+          postponeBoundary: true as const,
+          postCalibrationBoundary: 'pending' as const,
+        }),
         automaticReference: referenceModel ? true : undefined,
         compliantSetupConfirmed: samplingMode === 'slide' ? true : undefined,
         usesSharedSafePosition: true,
@@ -1555,7 +2699,33 @@ export class CalibrationBatch {
           runIds: [],
         })),
       };
+      const batchId = this.state.id;
+      this.postponedBoundaryStart =
+        postponeBoundary && side
+          ? {
+              batchId,
+              pose,
+              sideCameraId: side.id,
+              stopRevision: this.stopRevision,
+            }
+          : undefined;
+      this.postponedBoundaryPlan = undefined;
       await this.update(() => {});
+      if (postponeBoundary) {
+        try {
+          this.assertLaunchCurrent(launchRevision);
+          await this.runtime.authorizePostponedBoundaryBatch(batchId, pose);
+        } catch (error) {
+          await this.update(() => {
+            if (this.state?.id !== batchId || this.state.status !== 'running')
+              return;
+            this.state.status = 'failed';
+            this.state.error =
+              error instanceof Error ? error.message : String(error);
+          });
+          throw error;
+        }
+      }
       this.launch(launchRevision);
       return this.read();
     } finally {
@@ -1597,7 +2767,7 @@ export class CalibrationBatch {
     )
       throw new RobotArmError(
         'STALE_CONTEXT',
-        'Refresh the screen selection before checking the probe start.',
+        'Refresh the screen selection before checking the screen entry.',
         409,
       );
     const markerIds = screenId ? this.devices.markerCodes(screenId) : undefined;
@@ -1613,7 +2783,7 @@ export class CalibrationBatch {
     if (!side || side.id !== sideCameraId)
       throw new RobotArmError(
         'STALE_CONTEXT',
-        'Refresh the eye-level preview before checking the probe start.',
+        'Refresh the eye-level preview before checking the screen entry.',
         409,
       );
     const [overhead, eyeLevel] = await Promise.all([
@@ -1660,11 +2830,44 @@ export class CalibrationBatch {
     ]);
     signal.throwIfAborted();
     if (observation.error && !coverage) throw observation.error;
+    const overheadTip = observation.tips?.overheadTip;
+    const frame = overheadTip && jpegSize(overhead.jpeg);
+    const entrances =
+      overheadTip && frame
+        ? this.mappedTargets(cameraId).flatMap((target) => {
+            const correction = this.devices.entries
+              .get(target.id)
+              ?.camera.getCorrection();
+            if (
+              !correction ||
+              correction.sourceWidth !== frame.width ||
+              correction.sourceHeight !== frame.height
+            )
+              return [];
+            const nearest = overheadEntranceCandidates(overheadTip, correction)
+              .candidates[0];
+            return nearest
+              ? [
+                  {
+                    screenId: target.id,
+                    name: target.name,
+                    edgeIndex: nearest.edgeIndex,
+                    edge: nearest.edge,
+                    target: nearest.target,
+                  },
+                ]
+              : [];
+          })
+        : [];
     return {
       capturedAt,
       ...(observation.tips ?? { overheadTip: null, sideTip: null }),
       ...(observation.error && { tipError: observation.error.message }),
       ...(coverage && { markerCoverage: coverage }),
+      ...(frame &&
+        entrances.length && {
+          entrancePreview: { ...frame, screens: entrances },
+        }),
     };
   }
 
@@ -1880,6 +3083,7 @@ export class CalibrationBatch {
   }
   private check(signal: AbortSignal) {
     signal.throwIfAborted();
+    if (this.state) this.confirmedPostponedStart(this.state);
     const attempt = this.activeAttempt;
     if (
       this.runtime.stopRevision !== this.stopRevision &&
@@ -2042,6 +3246,7 @@ export class CalibrationBatch {
   ) {
     const state = this.state!;
     const cameraId = state.cameraId!;
+    const postponedStart = this.confirmedPostponedStart(state);
     const primary = requireViewpointModel(this.referenceModel);
     const backup = this.referenceBackupModel;
     let model = this.referenceUsingBackup && backup ? backup : primary;
@@ -2052,7 +3257,7 @@ export class CalibrationBatch {
     const selection = this.selection(cameraId);
     const store = this.runtime.profileStore;
     const teaching = store.installationTeaching(selection);
-    if (!teaching)
+    if (!teaching && !postponedStart)
       throw new RobotArmError(
         'INSTALLATION_TEACHING_REQUIRED',
         'Save the installation safe start and camera-side boundary.',
@@ -2088,7 +3293,8 @@ export class CalibrationBatch {
         heightMm: entry.screen.physicalHeightMm,
       };
     const startPositions = [
-      teaching.referencePose,
+      postponedStart?.pose,
+      teaching?.referencePose,
       state.sharedSafePosition,
       this.verifiedReferenceStart,
       ...entries.map(({ calibration }) => calibration?.observationPose),
@@ -2099,6 +3305,7 @@ export class CalibrationBatch {
     const estimate =
       !saved && firstFit ? this.estimates(cameraId).get(deviceId) : undefined;
     const estimated =
+      teaching &&
       estimate &&
       firstFit &&
       (() => {
@@ -2115,16 +3322,15 @@ export class CalibrationBatch {
           heightMm: (length(tl, bl) + length(tr, br)) / 2,
         };
       })();
-    const source =
-      saved ??
-      (estimated || {
-        outline: pageOrderedQuad(correction.points, correction.rotation).map(
-          ({ x, y }) => ({
-            x: (1000 * x) / correction.sourceWidth,
-            y: (1000 * y) / correction.sourceHeight,
-          }),
-        ),
-      });
+    const outline = {
+      outline: pageOrderedQuad(correction.points, correction.rotation).map(
+        ({ x, y }) => ({
+          x: (1000 * x) / correction.sourceWidth,
+          y: (1000 * y) / correction.sourceHeight,
+        }),
+      ),
+    };
+    const source = postponedStart ? outline : (saved ?? (estimated || outline));
     const geometryKey = semanticJson(correction);
     const associations = this.devices.dualCameraScreens;
     let views = await associations.read(cameraId);
@@ -2149,12 +3355,47 @@ export class CalibrationBatch {
         { screenId: deviceId, association: observed?.status },
       );
     const sideId = views.sideCamera.id;
+    if (postponedStart && postponedStart.sideCameraId !== sideId)
+      throw new RobotArmError(
+        'STALE_CONTEXT',
+        'The camera settings or screen mapping changed',
+        409,
+      );
     const owner = `batch-reference:${state.id}:${attemptId}`;
     const side = await this.devices.cameras.acquire(sideId, owner);
-    const bootstrap = !saved && !estimated;
+    const bootstrap = Boolean(postponedStart) || (!saved && !estimated);
     let modelRequestCount = 0;
+    const activeVisionRequests = new Map<symbol, number>();
+    const updateVisionRequest = () => {
+      if (!modelRequestCount || this.referenceGuidance !== guidance) return;
+      guidance.visionRequest = {
+        count: modelRequestCount,
+        startedAt: activeVisionRequests.size
+          ? Math.min(...activeVisionRequests.values())
+          : undefined,
+      };
+    };
+    const visionRequestStarted = (request: symbol) => {
+      modelRequestCount++;
+      activeVisionRequests.set(request, Date.now());
+      updateVisionRequest();
+    };
+    const visionRequestFinished = (request: symbol) => {
+      if (activeVisionRequests.delete(request)) updateVisionRequest();
+    };
     let visionReadSucceeded = false;
     const landingSession: ReferenceLandingSession = {};
+    const trackingMode = process.env.MIDSCENE_ARM_REFERENCE_TRACKING;
+    const trackingTrial: ReferenceTrackingTrial | undefined =
+      postponedStart && trackingMode !== 'off'
+        ? {
+            mode: trackingMode === 'single-step' ? 'single-step' : 'shadow',
+            onRecheck: () => {
+              if (!signal.aborted && this.referenceGuidance === guidance)
+                guidance.phase = 'checking-tracking-scene';
+            },
+          }
+        : undefined;
     const recoverVision = async (
       reason: 'timeout' | 'network',
       observationSignal: AbortSignal,
@@ -2226,7 +3467,33 @@ export class CalibrationBatch {
     const inspect: Parameters<CalibrationHost['locateReference']>[2] = async (
       observation,
     ) => {
+      if (
+        trackingTrial?.mode === 'shadow' &&
+        observation.landingCheck?.localTracking &&
+        guidance.phase === 'tracking-landing'
+      )
+        guidance.phase = 'locating-landing';
       const updateDebug = !observation.overheadTipDetail?.only;
+      const previousTip = guidance.overheadTip;
+      const entrance =
+        observation.clearanceCheck && !observation.clearanceLift && previousTip
+          ? overheadEntranceCandidates(previousTip, correction)
+          : undefined;
+      const [nearest, next] = entrance?.candidates ?? [];
+      if (nearest && guidance.entryPreview?.status !== 'selected') {
+        const target = overheadPoint(nearest.target, correction);
+        if (target)
+          guidance.entryPreview = {
+            edgeIndex: nearest.edgeIndex,
+            status: 'candidate',
+            target,
+            edge: overheadEntranceEdge(nearest.edgeIndex, correction),
+          };
+      }
+      const ambiguous =
+        entrance && next && next.distance - nearest.distance <= entrance.inset
+          ? entrance.candidates
+          : [];
       const deadline = guidance.visionRecovery?.deadlineAt;
       const remaining =
         deadline === undefined ? undefined : deadline - Date.now();
@@ -2234,13 +3501,26 @@ export class CalibrationBatch {
         throw modelFailure(new Error('Vision recovery timed out.'));
       const budget =
         remaining === undefined ? undefined : AbortSignal.timeout(remaining);
-      const modelObservation = budget
-        ? {
-            ...observation,
-            signal: AbortSignal.any([observation.signal, budget]),
-          }
-        : observation;
+      const modelObservation = {
+        ...observation,
+        localReferenceTracking: trackingTrial,
+        ...(budget && {
+          signal: AbortSignal.any([observation.signal, budget]),
+        }),
+        ...(ambiguous.length && {
+          entryCandidates: ambiguous.map(({ id, target }) => ({
+            id,
+            overhead: {
+              x: (target.x * 1000) / correction.sourceWidth,
+              y: (target.y * 1000) / correction.sourceHeight,
+            },
+          })),
+        }),
+      };
       let requestedModel = false;
+      let requestNumber = 0;
+      const observationModel = model;
+      const visionRequest = Symbol();
       try {
         const outcome = await logReferenceObservation(
           {
@@ -2251,24 +3531,62 @@ export class CalibrationBatch {
           modelObservation,
           verifyReferenceObservation(
             modelObservation,
-            model,
+            observationModel,
             observed.region,
             fetch,
             (trace) => this.logReferenceModel(deviceId, trace),
             landingSession,
             () => {
-              modelRequestCount++;
+              visionRequestStarted(visionRequest);
+              requestNumber = modelRequestCount;
               requestedModel = true;
+            },
+            (text) => {
+              if (
+                modelObservation.signal.aborted ||
+                this.referenceGuidance !== guidance ||
+                this.activeAttempt?.id !== attemptId ||
+                requestNumber < (guidance.modelSummary?.request ?? 0)
+              )
+                return;
+              guidance.modelSummary = {
+                at: new Date().toISOString(),
+                model: observationModel.modelName,
+                request: requestNumber,
+                text: text.replaceAll(
+                  observationModel.apiKey.trim(),
+                  '[REDACTED]',
+                ),
+              };
             },
           ),
         );
+        visionRequestFinished(visionRequest);
         budget?.throwIfAborted();
         if (updateDebug) {
           visionReadSucceeded = requestedModel;
+          const currentTip = outcome.overheadTip;
+          const sameEntranceArea =
+            entrance &&
+            previousTip &&
+            currentTip &&
+            Math.hypot(
+              ((currentTip.x - previousTip.x) * correction.sourceWidth) / 1000,
+              ((currentTip.y - previousTip.y) * correction.sourceHeight) / 1000,
+            ) <= entrance.inset;
+          guidance.entryAssessment = sameEntranceArea
+            ? outcome.entryAssessment?.flatMap(({ id, status }) => {
+                const candidate = ambiguous.find((entry) => entry.id === id);
+                return candidate
+                  ? [{ edgeIndex: candidate.edgeIndex, status }]
+                  : [];
+              })
+            : undefined;
           await this.recordReferenceDebug(guidance, outcome.debug, observation);
         }
         return outcome;
       } catch (error) {
+        if (trackingTrial) trackingTrial.anchor = undefined;
         if (budget?.aborted && !observation.signal.aborted)
           throw modelFailure(budget.reason);
         if (updateDebug && !signal.aborted) {
@@ -2289,6 +3607,8 @@ export class CalibrationBatch {
           );
         }
         throw error;
+      } finally {
+        visionRequestFinished(visionRequest);
       }
     };
     try {
@@ -2311,7 +3631,44 @@ export class CalibrationBatch {
         // operator placed it and the eye-level search starts from there.
         {
           bootstrap,
+          localReferenceTracking: Boolean(trackingTrial),
+          onEntry: ({ edgeIndex, target: pagePoint }) => {
+            if (this.referenceGuidance !== guidance || signal.aborted) return;
+            try {
+              const page = [
+                { x: 0, y: 0 },
+                { x: 1000, y: 0 },
+                { x: 1000, y: 1000 },
+                { x: 0, y: 1000 },
+              ];
+              const image = pageOrderedQuad(
+                correction.points,
+                correction.rotation,
+              );
+              const pixel = applyHomography(
+                computeHomography(page, [...image]),
+                pagePoint,
+              );
+              const target = overheadPoint(pixel, correction);
+              if (target)
+                guidance.entryPreview = {
+                  edgeIndex,
+                  status: 'selected',
+                  target,
+                  edge: overheadEntranceEdge(edgeIndex, correction),
+                };
+            } catch {
+              guidance.entryPreview = undefined;
+            }
+          },
           onVisionFailure: recoverVision,
+          preferredEntryEdge: () =>
+            guidance.entryAssessment?.find(({ status }) => status === 'visible')
+              ?.edgeIndex,
+          blockedEntryEdges: () =>
+            guidance.entryAssessment?.flatMap(({ status, edgeIndex }) =>
+              status === 'blocked' ? [edgeIndex] : [],
+            ) ?? [],
           onVisionReadSucceeded: () => {
             if (!visionReadSucceeded) return;
             guidance.visionRecovery = undefined;
@@ -2339,9 +3696,13 @@ export class CalibrationBatch {
                 batchId: state.id,
                 samples: [],
               };
-            const { samples } = this.referenceCameraWitnesses;
-            samples.push(witness);
+            const samples = this.referenceCameraWitnesses.samples.filter(
+              (sample) =>
+                sample.deviceId !== deviceId || sample.attemptId === attemptId,
+            );
+            samples.push({ ...witness, deviceId, attemptId });
             if (samples.length > 16) samples.shift();
+            this.referenceCameraWitnesses.samples = samples;
           },
           onProbeProjection: (diagnostic) => {
             guidance.probeProjection = diagnostic;
@@ -2361,10 +3722,16 @@ export class CalibrationBatch {
               return;
             guidance.probeSupplement = progress;
           },
-          readMarkerProbeTips: (frames, tipSignal) =>
-            markerProbeTipReader(model, () => {
-              modelRequestCount++;
-            })(frames, tipSignal),
+          readMarkerProbeTips: async (frames, tipSignal) => {
+            const visionRequest = Symbol();
+            try {
+              return await markerProbeTipReader(model, () => {
+                visionRequestStarted(visionRequest);
+              })(frames, tipSignal);
+            } finally {
+              visionRequestFinished(visionRequest);
+            }
+          },
           onMarkerProbeShadow: (summary) => {
             if (
               signal.aborted ||
@@ -2452,9 +3819,13 @@ export class CalibrationBatch {
       if (bootstrap && this.activeAttempt?.id === attemptId)
         this.activeAttempt.bootstrapPlacement = true;
       guidance.phase = 'manual-placement';
+      const needsClearanceRetry =
+        clearanceUnknown || (state.postponeBoundary && !landingUnknown);
       let note =
         'Automatic reference positioning is unavailable. Place the stylus above the screen by hand, then confirm the placement.';
-      if (clearanceUnknown)
+      if (state.postponeBoundary)
+        note = needsClearanceRetry ? RETRY_CLEARANCE_NOTE : RETRY_LANDING_NOTE;
+      else if (clearanceUnknown)
         note =
           'Travel clearance is uncertain. Retry at this pose, or confirm clearance after inspecting all screens and the travel area.';
       else if (landingUnknown)
@@ -2464,7 +3835,7 @@ export class CalibrationBatch {
         const fallback = this.state!.items[this.state!.currentIndex];
         fallback.status = 'awaiting-placement';
         fallback.note = note;
-        fallback.placementFallback = clearanceUnknown
+        fallback.placementFallback = needsClearanceRetry
           ? 'clearance'
           : 'reference';
         this.state!.status = 'waiting';
@@ -2513,6 +3884,7 @@ export class CalibrationBatch {
     operatorConfirmedParking: boolean,
   ): Promise<CalibrationProfile | undefined> {
     const state = this.state!;
+    const motionCollector = this.boundaryMotionCollector(state, signal);
     let last: CalibrationProfile | undefined;
     let sharedParkingVisibility: CalibrationBatchState['sharedParkingFailureVisibility'];
     try {
@@ -2527,11 +3899,13 @@ export class CalibrationBatch {
           this.check(signal);
           this.referenceGuidance = undefined;
           await this.update(() => {
+            this.setStage('preparing', true);
             state.status = 'running';
             row.status = 'preparing';
             row.attempts++;
             row.markerProbeShadow = undefined;
             row.calibrationProfileId = undefined;
+            row.placementFallback = undefined;
             row.progress = undefined;
             row.note = undefined;
             row.error = undefined;
@@ -2591,12 +3965,13 @@ export class CalibrationBatch {
             const estimates = this.estimates(state.cameraId!);
             // A completed screen supplies a glass-plane reference for the
             // entire group. Publish it before the next attempt pins its limits.
-            await this.refineInstallationEnvelope(
-              state.cameraId!,
-              selection,
-              estimates,
-              () => this.check(signal),
-            );
+            if (!state.postponeBoundary)
+              await this.refineInstallationEnvelope(
+                state.cameraId!,
+                selection,
+                estimates,
+                () => this.check(signal),
+              );
             this.check(signal);
             let session = await host.service.create({
               batch: true,
@@ -2605,6 +3980,34 @@ export class CalibrationBatch {
             });
             attemptId = session.id;
             this.activeAttempt = { host, id: attemptId };
+            if (state.postponeBoundary) {
+              host.service.setBoundaryPostponedBatch(state.id);
+              if (motionCollector) {
+                motionCollector.warmUp();
+                const attempt = {
+                  deviceId: row.deviceId,
+                  attemptId: session.id,
+                };
+                host.service.setBatchBoundaryPose(
+                  (pose, operationSignal, phase) =>
+                    motionCollector.observe(
+                      pose,
+                      operationSignal,
+                      phase,
+                      attempt,
+                    ),
+                );
+              }
+              const publishMotion = this.motionPreviewPublisher(
+                state.cameraId!,
+              );
+              host.service.setBatchMotionPreview?.((motion) => {
+                if (signal.aborted || this.activeAttempt?.id !== attemptId)
+                  return;
+                if (motion?.kind === 'sample') this.setStage('sampling');
+                publishMotion(motion);
+              });
+            }
             const readAttempt = () => {
               const status = host.service.status();
               if (!status || status.id !== attemptId)
@@ -2618,23 +4021,26 @@ export class CalibrationBatch {
             host.service.setBatchTravelHeight(state.transfer?.travelTipZMm);
             if (state.usesSharedSafePosition)
               host.service.setBatchParking(state.id);
-            /*
-             * A screen next to a calibrated one already has a geometric
-             * reference, so the batch moves straight to it. Keep the eye-level
-             * search as a fallback for the first screen: from a neighbouring
-             * screen's parking pose its own tool hides this screen's markers.
-             */
+            // The first measured screen anchors subsequent transfers. From a
+            // neighbouring screen the arm can obscure the next screen's markers.
             const estimate = estimates.get(row.deviceId);
+            const previousMeasured = state.postponeBoundary
+              ? state.items
+                  .slice(0, state.currentIndex)
+                  .reverse()
+                  .find(({ status }) => status === 'completed')
+              : undefined;
             if (
               state.automaticReference &&
               !this.referenceModelFailed &&
-              !estimate
+              (state.postponeBoundary ? !previousMeasured : !estimate)
             ) {
               const guidance: CalibrationReferenceGuidance = {
                 screenId: row.deviceId,
                 phase: 'preparing',
               };
               this.referenceGuidance = guidance;
+              this.setStage('locating-reference');
               /*
                * The operator placed the stylus for this screen, so the current
                * pose is this batch's verified start. Without this the visual
@@ -2659,7 +4065,45 @@ export class CalibrationBatch {
                 guidance.phase = 'failed';
                 throw error;
               }
-            } else if (!session.referencePosition) {
+            } else if (!session.referencePosition && previousMeasured) {
+              const source = this.entries(state.cameraId!).find(
+                ({ target, calibration }) =>
+                  target.id === previousMeasured.deviceId &&
+                  calibration?.id === previousMeasured.calibrationProfileId,
+              )?.calibration;
+              if (!estimate || !source)
+                throw new RobotArmError(
+                  'VISION_UNAVAILABLE',
+                  'The measured screen geometry could not locate the next screen. Check its overhead mapping and retry.',
+                  409,
+                );
+              const store = this.runtime.profileStore;
+              const tool = store.getTool(selection.toolProfileId);
+              const pose = await this.runtime.assertCalibrationMotionReady(
+                selection.toolProfileId,
+              );
+              this.check(signal);
+              const z = Math.max(
+                contactPoint(pose, tool.offsetMm).z,
+                source.origin.z + 30,
+                knownScreenTravelHeight(store.list(), selection),
+                state.transfer?.travelTipZMm ?? Number.NEGATIVE_INFINITY,
+              );
+              host.service.setBatchReference(
+                flangePose(
+                  { ...estimate.center, z },
+                  pose.orientation,
+                  tool.offsetMm,
+                ),
+                { geometricTransfer: true },
+              );
+              session = readAttempt();
+              this.referenceGuidance = {
+                screenId: row.deviceId,
+                phase: 'checking-transfer',
+              };
+              this.setStage('transferring');
+            } else if (!session.referencePosition && !state.postponeBoundary) {
               const source = this.entries(state.cameraId!).find(
                 (e) => e.calibration,
               )?.calibration;
@@ -2692,13 +4136,17 @@ export class CalibrationBatch {
                     screenId: row.deviceId,
                     phase: 'checking-transfer',
                   };
+                if (this.referenceGuidance?.phase === 'checking-transfer')
+                  this.setStage('transferring');
               }
             }
             while (!session.referencePosition) {
               if (row.status !== 'awaiting-placement')
                 await this.update(() => {
                   row.status = 'awaiting-placement';
-                  row.note = `Place the stylus 2–5 cm above "${row.name}" and confirm its page mapping`;
+                  row.note = state.postponeBoundary
+                    ? RETRY_CLEARANCE_NOTE
+                    : `Place the stylus 2–5 cm above "${row.name}" and confirm its page mapping`;
                   state.status = 'waiting';
                 });
               await this.wait(signal);
@@ -2718,12 +4166,14 @@ export class CalibrationBatch {
             if (this.referenceGuidance?.phase === 'manual-placement')
               this.referenceGuidance = undefined;
             await this.update(() => {
+              if (state.stage !== 'transferring') this.setStage('sampling');
               state.status = 'running';
               row.status = 'preparing';
               row.runIds.push(session.id);
               row.note = undefined;
               row.qualityWarnings = undefined;
             });
+            motionCollector?.warmUp();
             this.attachRecoveryAdvisor(host, row.deviceId);
             await host.service.command(
               session.id,
@@ -2738,6 +4188,8 @@ export class CalibrationBatch {
               this.check(signal);
               if (this.choice) break;
               const current = readAttempt();
+              const stage = batchStageForAttempt(current);
+              if (stage) this.setStage(stage);
               if (
                 this.referenceGuidance?.phase === 'checking-transfer' &&
                 (current.capture?.index ?? 0) > 0 &&
@@ -2940,6 +4392,14 @@ export class CalibrationBatch {
               }
             }
           } finally {
+            this.motionPreview = undefined;
+            if (state.postponeBoundary && attemptId) {
+              host.service.setBatchMotionPreview?.();
+              host.service.setBatchBoundaryPose();
+              host.service.setBoundaryPostponedBatch();
+              if (row.status !== 'completed')
+                motionCollector?.observations.discardAttempt(attemptId);
+            }
             this.activeAttempt = undefined;
           }
           if (this.choice === 'retry') retry = true;
@@ -2955,6 +4415,7 @@ export class CalibrationBatch {
         state.items.some((item) => item.status === 'completed')
       ) {
         await this.update(() => {
+          this.setStage('returning');
           state.status = 'running';
           this.automaticSharedParking = !operatorConfirmedParking;
         });
@@ -2962,6 +4423,7 @@ export class CalibrationBatch {
           await this.findSharedParking(state, signal, {
             last,
             operatorConfirmedParking,
+            onBoundaryPose: motionCollector?.observe,
             onVisibility: (evidence) => {
               sharedParkingVisibility = evidence;
             },
@@ -2976,8 +4438,75 @@ export class CalibrationBatch {
         if (profiles.some((profile) => profile.id === source.id))
           last = store.getCalibration(source.id);
       }
+      let boundaryIssue: CalibrationBatchState['postCalibrationBoundaryIssue'];
+      let pendingBoundaryCamera: CalibrationBatchState['postCalibrationBoundaryPendingCamera'];
+      if (state.postponeBoundary) {
+        this.setStage('fitting-boundaries');
+        const fitStarted = performance.now();
+        const diagnostics: PostCalibrationBoundaryDiagnostics = {
+          phase: 'screen-group',
+          expectedScreenCount: state.items.length,
+          cameraFit: {
+            overhead: { cameraId: state.cameraId, screens: [], attempts: [] },
+            side: { screens: [], attempts: [] },
+          },
+        };
+        try {
+          boundaryIssue = await this.fitPostCalibrationBoundary(
+            state,
+            signal,
+            diagnostics,
+            motionCollector?.observations,
+          );
+          if (boundaryIssue === 'insufficient-evidence') {
+            const needsReview = (role: 'overhead' | 'side') => {
+              const result = diagnostics.cameraFit[role].boundaryResult;
+              return result !== undefined && result !== 'verified';
+            };
+            if (needsReview('overhead') !== needsReview('side'))
+              pendingBoundaryCamera = needsReview('side') ? 'side' : 'overhead';
+          }
+        } catch (error) {
+          const code = isRobotArmError(error) ? error.code : undefined;
+          diagnostics.reason ??= code ?? 'boundary-fit-exception';
+          this.check(signal);
+          boundaryIssue =
+            code &&
+            ['STALE_CONTEXT', 'MAPPING_REQUIRED', 'INVALID_MAPPING'].includes(
+              code,
+            )
+              ? 'context-changed'
+              : 'insufficient-evidence';
+        } finally {
+          const stopped =
+            signal.aborted || this.runtime.stopRevision !== this.stopRevision;
+          void this.runtime.auditStore?.record({
+            kind: 'calibration',
+            id: state.id,
+            outcome:
+              state.postCalibrationBoundary === 'verified'
+                ? 'completed'
+                : stopped
+                  ? 'stopped'
+                  : 'failed',
+            detail: {
+              stage: 'post-calibration-boundary-fit',
+              issue: boundaryIssue,
+              durationMs: Math.round(performance.now() - fitStarted),
+              lensReprojectionUnit: '0-1000-per-full-frame-axis',
+              markerReprojectionUnit: 'image-pixels',
+              lensFitLimits: screenLensFitLimits,
+              ...diagnostics,
+            },
+          });
+        }
+      }
       this.check(signal);
       await this.update(() => {
+        if (state.postCalibrationBoundary !== 'verified') {
+          state.postCalibrationBoundaryIssue = boundaryIssue;
+          state.postCalibrationBoundaryPendingCamera = pendingBoundaryCamera;
+        }
         const failed = state.items.findIndex(
           (item) => item.status === 'failed',
         );
@@ -3067,6 +4596,8 @@ export class CalibrationBatch {
       });
       return undefined;
     } finally {
+      await motionCollector?.close();
+      this.motionPreview = undefined;
       this.automaticSharedParking = false;
       for (const item of state.items) {
         const service = this.devices.entries.get(item.deviceId)?.host?.service;
@@ -3292,6 +4823,7 @@ export class CalibrationBatch {
         }
         if (
           assertedClearance &&
+          !state.postponeBoundary &&
           action === 'retry' &&
           !parkingOnly &&
           row.placementFallback === 'clearance' &&
@@ -3370,6 +4902,14 @@ export class CalibrationBatch {
           } else if (row.status === 'awaiting-mapping')
             await this.devices.markerCalibration.resumeBoundPage(host);
           else if (row.status === 'awaiting-placement') {
+            if (state.postponeBoundary)
+              throw new RobotArmError(
+                'VISION_UNAVAILABLE',
+                row.placementFallback === 'reference'
+                  ? RETRY_LANDING_NOTE
+                  : RETRY_CLEARANCE_NOTE,
+                409,
+              );
             if ((await this.runtime.state()).state.dragMode)
               await this.runtime.exitDragMode();
             const selection = this.selection(this.state!.cameraId!);

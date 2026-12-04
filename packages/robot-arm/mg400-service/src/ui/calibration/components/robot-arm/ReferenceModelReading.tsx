@@ -1,4 +1,5 @@
 import type {
+  CalibrationBatchState,
   CalibrationProbeProgress,
   CalibrationProbeProjectionDiagnostic,
   CalibrationProbeSupplementProgress,
@@ -24,6 +25,8 @@ const phaseLabels: Record<CalibrationReferencePhase, string> = {
   moving: 'Moving the stylus into alignment with the target screen',
   'locating-tip': 'Locating the stylus tip again from overhead',
   'locating-landing': 'Estimating the landing point from both cameras',
+  'tracking-landing': 'Tracking the stylus in both camera views',
+  'checking-tracking-scene': 'Rechecking the scene with both cameras',
   'rechecking-landing': 'Rechecking the landing point without moving',
   'checking-hover': 'Checking the gap above the target screen',
   'checking-transfer': 'Verifying the transfer to the next screen',
@@ -46,6 +49,15 @@ function probeProgressTitle(progress: CalibrationProbeProgress) {
     case 'verified':
       return t('Camera-side envelope verified');
   }
+}
+
+export function referenceGuidanceLabel({
+  phase,
+  probeProgress,
+}: CalibrationReferenceGuidance) {
+  return phase === 'probing-camera-sides' && probeProgress
+    ? probeProgressTitle(probeProgress)
+    : t(phaseLabels[phase]);
 }
 
 const clearanceLabels: Record<ReferenceTravelClearance, string> = {
@@ -217,9 +229,13 @@ function VisionRecoveryCountdown({ deadlineAt }: { deadlineAt: number }) {
 export function ReferenceGuidanceProgress({
   guidance,
   screens,
+  postponedRetry,
+  showRecoveryCountdown = true,
 }: {
   guidance: CalibrationReferenceGuidance;
   screens: ProjectionScreens;
+  postponedRetry?: CalibrationBatchState['items'][number]['placementFallback'];
+  showRecoveryCountdown?: boolean;
 }) {
   const {
     phase,
@@ -230,10 +246,16 @@ export function ReferenceGuidanceProgress({
     usingBackupModel,
     visionRecovery,
   } = guidance;
-  const phaseTitle =
-    phase === 'probing-camera-sides' && probeProgress
-      ? probeProgressTitle(probeProgress)
-      : t(phaseLabels[phase]);
+  // Geometric transfer has its own progress line and does not wait for a model.
+  if (phase === 'checking-transfer') return null;
+  const waitingForRetry = phase === 'manual-placement' && postponedRetry;
+  const phaseTitle = waitingForRetry
+    ? t(
+        postponedRetry === 'reference'
+          ? 'Landing unconfirmed'
+          : 'Travel clearance unconfirmed',
+      )
+    : referenceGuidanceLabel(guidance);
   const showSupplementBudget =
     !probeSupplement?.completed &&
     (phase === 'probing-camera-sides' || phase === 'failed');
@@ -257,7 +279,6 @@ export function ReferenceGuidanceProgress({
   const showVerifiedProbe =
     probeProgress?.stage === 'verified' &&
     phase !== 'probing-camera-sides' &&
-    phase !== 'checking-transfer' &&
     !isTerminal;
   const needsAttention =
     visionRecovery?.status === 'waiting' ||
@@ -273,7 +294,9 @@ export function ReferenceGuidanceProgress({
         : phase === 'ready'
           ? 'Reference recorded'
           : phase === 'manual-placement'
-            ? 'Manual confirmation needed'
+            ? waitingForRetry
+              ? 'Waiting'
+              : 'Manual confirmation needed'
             : phase === 'failed'
               ? 'Stopped'
               : 'Locating reference';
@@ -286,11 +309,14 @@ export function ReferenceGuidanceProgress({
     guidance.overheadTip !== undefined;
   const clearance = reading?.travelClearance;
   const landing = reading?.landing;
-  const observationText = reading && eyeLevelObservationText(reading);
+  const observationText =
+    reading && !landing?.localTracking && eyeLevelObservationText(reading);
   let status = 'Waiting for a two-camera check';
   if (clearance) status = clearanceLabels[clearance];
   else if (landing?.issue || (landing && !landing.point))
     status = 'Landing point unconfirmed';
+  else if (landing?.localTracking)
+    status = 'Stylus tracked in both camera views';
   else if (landing?.degraded)
     status = 'Landing point estimated with limited precision';
   else if (landing && reading?.visibleGapAboveTarget === undefined)
@@ -342,9 +368,11 @@ export function ReferenceGuidanceProgress({
                     [visionRecovery.attempt],
                   )}
                 </span>
-                <VisionRecoveryCountdown
-                  deadlineAt={visionRecovery.deadlineAt}
-                />
+                {showRecoveryCountdown && (
+                  <VisionRecoveryCountdown
+                    deadlineAt={visionRecovery.deadlineAt}
+                  />
+                )}
               </div>
             )}
           </>
@@ -403,6 +431,20 @@ export function ReferenceGuidanceProgress({
             <strong>{t(status)}</strong>
           </div>
         )}
+        {guidance.entryAssessment?.map(({ edgeIndex, status }) => (
+          <span key={edgeIndex} className="guided-reference-evidence">
+            {t('Candidate entry {0} · {1}', [
+              edgeIndex + 1,
+              t(
+                status === 'visible'
+                  ? 'Entry appears visible'
+                  : status === 'blocked'
+                    ? 'Entry appears obstructed'
+                    : 'Entry unclear',
+              ),
+            ])}
+          </span>
+        ))}
         {!visionRecovery &&
           !reading &&
           !overheadTipChecked &&

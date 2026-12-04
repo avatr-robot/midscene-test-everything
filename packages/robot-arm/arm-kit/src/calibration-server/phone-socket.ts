@@ -1,7 +1,10 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import { CALIBRATION_PHONE_POLICY } from '../assisted-contracts.js';
+import {
+  CALIBRATION_PHONE_POLICY,
+  type CalibrationPageReply,
+} from '../assisted-contracts.js';
 import type { CalibrationWorkflow } from '../calibration/workflow.js';
 import { RobotArmError } from '../contracts.js';
 
@@ -22,6 +25,7 @@ export class PhoneSocketServer {
       ): void;
       subscribe?: CalibrationWorkflow['subscribe'];
     },
+    private readonly batchProgress?: () => CalibrationPageReply['batchProgress'],
   ) {}
   upgrade(req: IncomingMessage, stream: Duplex, head: Buffer) {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -45,7 +49,11 @@ export class PhoneSocketServer {
       const publish = () => {
         if (socket !== this.active || socket.readyState !== WebSocket.OPEN)
           return;
-        const view = JSON.stringify(this.service.phoneView());
+        const phone = this.service.phoneView();
+        const batchProgress = this.batchProgress?.();
+        const view = JSON.stringify(
+          batchProgress ? { ...phone, batchProgress } : phone,
+        );
         if (view !== previous) {
           socket.send(view);
           previous = view;

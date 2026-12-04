@@ -732,6 +732,8 @@ export interface InstallationEnvelope {
   toolGeometryRevision: number;
   /** Half-planes in bench millimetres; each normal points at its camera. */
   boundaries: CameraKeepOut[];
+  /** Last verified preview while screen measurements are pending. Empty hides the lines. */
+  previewBoundariesWhileRefining?: CameraKeepOut[];
   cameras: InstallationCameraSide[];
   /**
    * How the screen group was known when this envelope was derived: `probe`

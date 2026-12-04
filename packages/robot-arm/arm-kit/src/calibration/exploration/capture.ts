@@ -37,6 +37,11 @@ const fail = (message: string): never => {
   throw new RobotArmError('AUTOMATIC_CAPTURE_FAILED', message, 409);
 };
 
+const MAX_BOUNDARY_LIFTS = 2;
+const MAX_BOUNDARY_LIFT_OFFERS = 4;
+const BOUNDARY_LIFT_XY_SPACING_MM = 8;
+const BOUNDARY_LIFT_Z_SPACING_MM = 4;
+
 /** Phone challenges bracket every descent and every stationary pose sample. */
 export class AutomaticCapture {
   readonly points: CapturedCalibrationPoint[] = [];
@@ -50,6 +55,8 @@ export class AutomaticCapture {
   private observation?: StationaryPhoneObservation;
   private readonly recentObservations: PhoneProbeEvidence[] = [];
   private readonly recentCoarseObservations: PhoneProbeEvidence[] = [];
+  private readonly boundaryLifts: Vector3[] = [];
+  private acceptedBoundaryLifts = 0;
   get coarsePhoneObservations() {
     return this.recentCoarseObservations;
   }
@@ -182,6 +189,9 @@ export class AutomaticCapture {
       directTravel?: ApplicationContext['directTravel'];
       checkpoint?: FastSamplingCheckpoint;
       onTiming?(event: string, elapsedMs: number): void;
+      onBoundaryLift?(
+        pose: CartesianPose,
+      ): boolean | undefined | Promise<boolean | undefined>;
     },
   ) {
     this.reference = structuredClone(home);
@@ -195,6 +205,7 @@ export class AutomaticCapture {
     this.recentCoarseObservations.length = 0;
     let requestedTipZMm = contactPoint(home, this.offset).z;
     let measuredTipZMm: number | undefined;
+    let stationaryPose: CartesianPose | undefined;
     let motionTiming: AutomaticCaptureMotionTiming | undefined;
     this.target = {
       id: randomUUID(),
@@ -304,6 +315,7 @@ export class AutomaticCapture {
       check: () => this.check(host),
       currentPose: () => host.read(),
       move: async (pose, _ctx, speed, acceleration) => {
+        stationaryPose = undefined;
         motionTiming = undefined;
         const actual = await this.move(host, pose, {
           speed,
@@ -316,6 +328,7 @@ export class AutomaticCapture {
         requestedTipZMm = contactPoint(pose, this.offset).z;
         const measured =
           actual ?? (this.mode === 'standard' ? undefined : await host.read());
+        stationaryPose = measured;
         measuredTipZMm = measured
           ? contactPoint(measured, this.offset).z
           : undefined;
@@ -431,6 +444,31 @@ export class AutomaticCapture {
             }
             this.observation = undefined;
             this.changed();
+          }
+          if (
+            purpose === 'release' &&
+            snapshot?.pointerCount === 0 &&
+            config.onBoundaryLift &&
+            stationaryPose &&
+            this.acceptedBoundaryLifts < MAX_BOUNDARY_LIFTS &&
+            this.boundaryLifts.length < MAX_BOUNDARY_LIFT_OFFERS
+          ) {
+            const tip = contactPoint(stationaryPose, this.offset);
+            if (
+              this.boundaryLifts.every(
+                ({ x, y, z }) =>
+                  Math.hypot(tip.x - x, tip.y - y) >=
+                    BOUNDARY_LIFT_XY_SPACING_MM ||
+                  Math.abs(tip.z - z) >= BOUNDARY_LIFT_Z_SPACING_MM,
+              )
+            ) {
+              this.check(host);
+              this.boundaryLifts.push(tip);
+              // Capture the unloaded tip while the normal motion loop is stopped.
+              if (await config.onBoundaryLift(stationaryPose))
+                this.acceptedBoundaryLifts++;
+              this.check(host);
+            }
           }
         },
       },

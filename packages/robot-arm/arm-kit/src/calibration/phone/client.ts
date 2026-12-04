@@ -59,8 +59,9 @@ export function mountCalibrationPhonePage(
     lift: 'Recorded. The robot is lifting automatically.',
     returnReady:
       'Check the safe position on the computer and keep the work area clear.',
-    returning: 'Preparing boundary verification. Keep the workspace clear.',
-    safe: 'Automatically verifying hover and contact boundaries. Keep the workspace clear.',
+    returning:
+      'Preparing to verify touch at the screen edges. Keep the workspace clear.',
+    safe: 'Checking hover and touch at the screen edges. Keep the workspace clear.',
     verify: 'Do not touch the screen.',
     boundaryReview:
       'Sampling complete. Review the measurements on the computer before starting boundary verification.',
@@ -658,8 +659,8 @@ export function mountCalibrationPhonePage(
       'reference-required': 'Reference position required',
       'capture-failed': 'Sampling failed',
       'return-ready': 'Confirm the safe position',
-      returning: 'Preparing boundary verification',
-      safety: 'Checking screen boundaries',
+      returning: 'Preparing to verify screen edges',
+      safety: 'Checking touch at screen edges',
       verify: 'Verifying touches',
       review:
         next.reviewStage === 'boundary-review'
@@ -743,8 +744,24 @@ export function mountCalibrationPhonePage(
       next.error === 'No touch within the fast local recovery range'
         ? label('recoveryFailed')
         : next.error;
+    const batch = next.batchProgress;
+    const batchMessages = {
+      queued: 'Waiting for this screen. Keep the page open.',
+      reference:
+        'The cameras are locating this screen. Leave the phone in place.',
+      transfer: 'Switching to this screen. Leave the phone in place.',
+      'screen-complete':
+        'This screen is complete. Keep the page open for the batch checks.',
+      'batch-checks':
+        'The batch is finishing. Keep the page open until the computer confirms completion.',
+    };
+    const batchMessage =
+      !next.visibilityProbe && !next.imagingRequest && batch
+        ? batchMessages[batch.phase]
+        : undefined;
     message.textContent =
       error ||
+      batchMessage ||
       label(
         capture?.phase === 'captured'
           ? 'recorded'
@@ -770,7 +787,9 @@ export function mountCalibrationPhonePage(
             : 'Grid point';
     connection.textContent = capture
       ? `${samplingStage} ${capture.index} / ${capture.total}`
-      : '';
+      : batchMessage && batch
+        ? `Screen ${batch.screenIndex} / ${batch.screenCount}`
+        : '';
     errorDetail.textContent = '';
     if (next.view === 'capture-failed' || next.view === 'interrupted') {
       message.textContent =

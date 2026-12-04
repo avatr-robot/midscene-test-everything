@@ -30,6 +30,56 @@ export interface StereoCameraModel {
   inlierCount: number;
 }
 
+interface CameraSampleDistribution {
+  sampleCount: number;
+  xSpanMm: number;
+  ySpanMm: number;
+  zSpanMm: number;
+  middleHeightSpanMm: number;
+  minorXYVarianceMm2: number;
+}
+
+type ScreenHoldoutFailure =
+  | 'screen-holdout-projection'
+  | 'screen-holdout-error'
+  | 'screen-holdout-lens-centre';
+
+interface ScreenHoldoutDiagnostics {
+  screenIndex: number;
+  trainingCoverage: CameraSampleDistribution;
+  /** Errors in full-frame 0–1000 coordinates, in input corner order. */
+  cornerErrors?: (number | null)[];
+  maxError: number | null;
+  worstCornerIndex?: number;
+  failure?: ScreenHoldoutFailure;
+}
+
+export interface ScreenLensFitDiagnostics {
+  probeSampleCount?: number;
+  screenCornerCounts?: number[];
+  invalidProbeCount?: number;
+  invalidScreenIndexes?: number[];
+  stylusDistribution?: CameraSampleDistribution;
+  coverage?: CameraSampleDistribution;
+  fitRms?: number | null;
+  holdoutRms?: number | null;
+  holdoutMax?: number | null;
+  failedFold?: number;
+  screenHoldouts?: ScreenHoldoutDiagnostics[];
+  failedScreenIndex?: number;
+  failure?:
+    | 'invalid-observations'
+    | 'sample-count'
+    | 'height-coverage'
+    | 'xy-coverage'
+    | 'projection'
+    | 'fit-error'
+    | 'fold-projection'
+    | 'fold-error'
+    | 'lens-centre'
+    | ScreenHoldoutFailure;
+}
+
 const MIN_SAMPLES = 12;
 const MIN_HEIGHT_SPAN_MM = 10;
 const MIN_XY_VARIANCE_MM2 = 16;
@@ -40,6 +90,14 @@ const MAX_FIT_RMS = 7;
 const MAX_HOLDOUT_ERROR = 15;
 const MIN_RAY_ANGLE_DEG = 3;
 const MAX_POINT_REPROJECTION_ERROR = 8;
+
+export const screenLensFitLimits = {
+  minSampleCount: MIN_SAMPLES,
+  minMiddleHeightSpanMm: MIN_HEIGHT_SPAN_MM,
+  minMinorXYVarianceMm2: MIN_XY_VARIANCE_MM2,
+  maxRms: MAX_FIT_RMS,
+  maxHoldoutError: MAX_HOLDOUT_ERROR,
+} as const;
 
 function imagePoint({ x, y }: ScreenPoint) {
   return (
@@ -105,26 +163,70 @@ function leastSquares(rows: readonly number[][], values: readonly number[]) {
   );
 }
 
-function hasXYCoverage(points: readonly ScreenPoint[]) {
+function minorXYVariance(points: readonly ScreenPoint[]) {
   const cx = mean(points.map(({ x }) => x));
   const cy = mean(points.map(({ y }) => y));
   const xx = mean(points.map(({ x }) => (x - cx) ** 2));
   const yy = mean(points.map(({ y }) => (y - cy) ** 2));
   const xy = mean(points.map(({ x, y }) => (x - cx) * (y - cy)));
-  return (xx + yy - Math.hypot(xx - yy, 2 * xy)) / 2 >= MIN_XY_VARIANCE_MM2;
+  return (xx + yy - Math.hypot(xx - yy, 2 * xy)) / 2;
 }
 
-function coverage(samples: readonly { tip: Vector3 }[]) {
-  if (samples.length < MIN_SAMPLES) return false;
-  const heights = samples.map(({ tip }) => tip.z).sort((a, b) => a - b);
+function middleHeightSpan(points: readonly Vector3[]) {
+  const heights = points.map(({ z }) => z).sort((a, b) => a - b);
   const quartile = Math.floor(heights.length / 4);
   // A few lifted observations over one otherwise flat sweep give a weak fit.
-  if (
-    heights[heights.length - quartile - 1] - heights[quartile] <
-    MIN_HEIGHT_SPAN_MM
-  )
-    return false;
-  return hasXYCoverage(samples.map(({ tip }) => tip));
+  return heights[heights.length - quartile - 1] - heights[quartile];
+}
+
+function sampleDistribution(
+  points: readonly Vector3[],
+  middleHeightSpanMm = middleHeightSpan(points),
+  minorXYVarianceMm2 = minorXYVariance(points),
+): CameraSampleDistribution {
+  const span = (axis: keyof Vector3) => {
+    const values = points.map((point) => point[axis]);
+    return Math.max(...values) - Math.min(...values);
+  };
+  return {
+    sampleCount: points.length,
+    xSpanMm: span('x'),
+    ySpanMm: span('y'),
+    zSpanMm: span('z'),
+    middleHeightSpanMm,
+    minorXYVarianceMm2,
+  };
+}
+
+function coverage(
+  samples: readonly { tip: Vector3 }[],
+  diagnostics?: ScreenLensFitDiagnostics,
+) {
+  if (samples.length < MIN_SAMPLES && !diagnostics) return false;
+  const points = samples.map(({ tip }) => tip);
+  const middleHeightSpanMm = middleHeightSpan(points);
+  if (middleHeightSpanMm < MIN_HEIGHT_SPAN_MM && !diagnostics) return false;
+  const minorXYVarianceMm2 = minorXYVariance(points);
+  if (diagnostics) {
+    diagnostics.coverage = sampleDistribution(
+      points,
+      middleHeightSpanMm,
+      minorXYVarianceMm2,
+    );
+    diagnostics.failure =
+      samples.length < MIN_SAMPLES
+        ? 'sample-count'
+        : middleHeightSpanMm < MIN_HEIGHT_SPAN_MM
+          ? 'height-coverage'
+          : minorXYVarianceMm2 >= MIN_XY_VARIANCE_MM2
+            ? undefined
+            : 'xy-coverage';
+  }
+  return (
+    samples.length >= MIN_SAMPLES &&
+    middleHeightSpanMm >= MIN_HEIGHT_SPAN_MM &&
+    minorXYVarianceMm2 >= MIN_XY_VARIANCE_MM2
+  );
 }
 
 function project(
@@ -230,34 +332,76 @@ function projectionCentre(projection: Projection): Vector3 | undefined {
   }
 }
 
-function fitCamera(
+/** Approximate image positions for ranking optional observations. Fit uses measured pixels. */
+export function estimateCameraImageProjection(
   samples: readonly CameraProjectionObservation[],
-): StereoCameraFit | undefined {
+) {
+  if (
+    samples.length < MIN_SAMPLES ||
+    !samples.every(validProjectionObservation)
+  )
+    return;
   const projection = fitProjection(samples);
   if (!projection) return;
+  return (tip: Vector3) => {
+    const estimated = project(projection, tip);
+    return estimated && imagePoint(estimated) ? estimated : undefined;
+  };
+}
+
+function fitCamera(
+  samples: readonly CameraProjectionObservation[],
+  diagnostics?: ScreenLensFitDiagnostics,
+): StereoCameraFit | undefined {
+  const projection = fitProjection(samples);
+  if (!projection) {
+    if (diagnostics) diagnostics.failure = 'projection';
+    return;
+  }
   const rmsError = rms(
     samples.map(({ tip, pixel }) => projectionError(projection, tip, pixel)),
   );
-  if (!(rmsError <= MAX_FIT_RMS)) return;
+  if (diagnostics)
+    diagnostics.fitRms = Number.isFinite(rmsError) ? rmsError : null;
+  if (!(rmsError <= MAX_FIT_RMS)) {
+    if (diagnostics) diagnostics.failure = 'fit-error';
+    return;
+  }
   const holdoutErrors: number[] = [];
   for (let fold = 0; fold < 3; fold++) {
     const validation = fitProjection(
       samples.filter((_, index) => index % 3 !== fold),
     );
-    if (!validation) return;
+    if (!validation) {
+      if (diagnostics) {
+        diagnostics.failure = 'fold-projection';
+        diagnostics.failedFold = fold;
+      }
+      return;
+    }
     for (const [index, { tip, pixel }] of samples.entries()) {
       if (index % 3 === fold)
         holdoutErrors.push(projectionError(validation, tip, pixel));
     }
   }
   const holdoutRmsError = rms(holdoutErrors);
+  if (diagnostics) {
+    const holdoutMax = Math.max(...holdoutErrors);
+    diagnostics.holdoutRms = Number.isFinite(holdoutRmsError)
+      ? holdoutRmsError
+      : null;
+    diagnostics.holdoutMax = Number.isFinite(holdoutMax) ? holdoutMax : null;
+  }
   if (
     !(holdoutRmsError <= MAX_FIT_RMS) ||
     holdoutErrors.some((error) => error > MAX_HOLDOUT_ERROR)
-  )
+  ) {
+    if (diagnostics) diagnostics.failure = 'fold-error';
     return;
+  }
   const position = projectionCentre(projection);
   if (position) return { projection, position, rmsError, holdoutRmsError };
+  if (diagnostics) diagnostics.failure = 'lens-centre';
 }
 
 function validScreenCorners(corners: readonly CameraProjectionObservation[]) {
@@ -268,47 +412,99 @@ function validScreenCorners(corners: readonly CameraProjectionObservation[]) {
   return world.size === 4 && image.size === 4;
 }
 
+function fitScreenHoldout(
+  training: readonly CameraProjectionObservation[],
+  heldOut: readonly CameraProjectionObservation[],
+  diagnostics?: ScreenHoldoutDiagnostics,
+): { centre: Vector3 } | { failure: ScreenHoldoutFailure } {
+  // Estimate the projection without the held-out corners. All training and
+  // held-out points must still project in front of the lens.
+  const projection = fitProjection(training);
+  if (!projection) return { failure: 'screen-holdout-projection' };
+  const errors = heldOut.map(({ tip, pixel }) =>
+    projectionError(projection, tip, pixel),
+  );
+  const maxError = Math.max(...errors);
+  if (diagnostics) {
+    diagnostics.cornerErrors = errors.map((error) =>
+      Number.isFinite(error) ? error : null,
+    );
+    diagnostics.maxError = Number.isFinite(maxError) ? maxError : null;
+    const worstCornerIndex = errors.indexOf(maxError);
+    if (worstCornerIndex >= 0) diagnostics.worstCornerIndex = worstCornerIndex;
+  }
+  if (!(maxError <= MAX_HOLDOUT_ERROR))
+    return { failure: 'screen-holdout-error' };
+  const centre = projectionCentre(projection);
+  return centre ? { centre } : { failure: 'screen-holdout-lens-centre' };
+}
+
 /** Fit a lens centre with the full geometry and with each screen left out in turn. */
 export function fitCameraPositionFromScreenProbes(
   probeSamples: readonly CameraProjectionObservation[],
   screenSamples: readonly (readonly CameraProjectionObservation[])[],
+  diagnostics?: ScreenLensFitDiagnostics,
 ): readonly Vector3[] | undefined {
+  if (diagnostics) {
+    diagnostics.probeSampleCount = probeSamples.length;
+    diagnostics.screenCornerCounts = screenSamples.map(
+      (corners) => corners.length,
+    );
+    const validProbes = probeSamples.filter(validProjectionObservation);
+    diagnostics.invalidProbeCount = probeSamples.length - validProbes.length;
+    if (validProbes.length)
+      diagnostics.stylusDistribution = sampleDistribution(
+        validProbes.map(({ tip }) => tip),
+      );
+    diagnostics.invalidScreenIndexes = screenSamples.flatMap(
+      (corners, index) => (validScreenCorners(corners) ? [] : [index]),
+    );
+  }
   if (
     !probeSamples.length ||
     !probeSamples.every(validProjectionObservation) ||
     screenSamples.length < 2 ||
     !screenSamples.every(validScreenCorners)
-  )
+  ) {
+    if (diagnostics) diagnostics.failure = 'invalid-observations';
     return;
+  }
   const observations = [...probeSamples, ...screenSamples.flat()].sort(
     compareSamplePosition,
   );
-  if (!coverage(observations)) return;
-  const fit = fitCamera(observations);
+  if (!coverage(observations, diagnostics)) return;
+  const fit = fitCamera(observations, diagnostics);
   if (!fit) return;
   const centres = [fit.position];
+  if (diagnostics) {
+    diagnostics.failedScreenIndex = undefined;
+    diagnostics.screenHoldouts = [];
+  }
   for (const [index, heldOut] of screenSamples.entries()) {
     const training = [
       ...probeSamples,
       ...screenSamples.filter((_, i) => i !== index).flat(),
     ].sort(compareSamplePosition);
-    // Validate the omitted screen as a group using the projection that never
-    // saw its corners. It still has to place all training and held-out points
-    // in front of the lens, even when the omitted screen reduces Z coverage.
-    const projection = fitProjection(training);
-    if (
-      !projection ||
-      !heldOut.every(
-        ({ tip, pixel }) =>
-          projectionError(projection, tip, pixel) <= MAX_HOLDOUT_ERROR,
-      )
-    )
-      return;
-    const centre = projectionCentre(projection);
-    if (!centre) return;
-    centres.push(centre);
+    const readout: ScreenHoldoutDiagnostics | undefined = diagnostics && {
+      screenIndex: index,
+      trainingCoverage: sampleDistribution(training.map(({ tip }) => tip)),
+      maxError: null,
+    };
+    const result = fitScreenHoldout(training, heldOut, readout);
+    if (diagnostics && readout) {
+      if ('failure' in result) {
+        readout.failure = result.failure;
+        if (diagnostics.failedScreenIndex === undefined) {
+          diagnostics.failure = result.failure;
+          diagnostics.failedScreenIndex = index;
+        }
+      }
+      diagnostics.screenHoldouts?.push(readout);
+    }
+    if ('centre' in result) centres.push(result.centre);
+    else if (!diagnostics) return;
   }
-  return centres;
+  if (centres.length === screenSamples.length + 1) return centres;
 }
 
 /** Fit a fixed camera pair from visible stylus observations at several heights. */
@@ -370,7 +566,7 @@ export function stereoCameraMatchesLive(
   return (
     positions.length >= MIN_LIVE_SAMPLES &&
     spanMm >= MIN_LIVE_XY_SPAN_MM &&
-    hasXYCoverage(positions) &&
+    minorXYVariance(positions) >= MIN_XY_VARIANCE_MM2 &&
     observations.every(
       ({ tip, overhead, side }) =>
         projectionError(model.overhead.projection, tip, overhead) <=

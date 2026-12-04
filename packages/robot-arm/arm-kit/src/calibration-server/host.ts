@@ -11,6 +11,7 @@ import {
   type AssistedCalibrationInput,
   CALIBRATION_PHONE_POLICY,
   type CalibrationPageLayout,
+  type CalibrationPageReply,
   type CalibrationPageUpdate,
   type ReferenceLandingMarker,
   type SideScreenRegion,
@@ -95,6 +96,7 @@ export interface CalibrationHostOptions {
   markerCodes?: readonly number[];
   basePath?: string;
   phoneLinks?: () => { name: string; url: string }[];
+  phoneBatchProgress?: () => CalibrationPageReply['batchProgress'];
   onImagingPattern?: (request?: string) => Promise<void>;
   probeScreenCorrections?: AssistedCalibrationOptions['probeScreenCorrections'];
 }
@@ -189,7 +191,10 @@ export class CalibrationHost {
       },
     });
     options.camera.referenceFrame = this.referenceFrame;
-    this.phoneSocket = new PhoneSocketServer(this.service);
+    this.phoneSocket = new PhoneSocketServer(
+      this.service,
+      options.phoneBatchProgress,
+    );
     this.control = createCalibrationHandler({
       service: this.service,
       basePath: this.basePath,

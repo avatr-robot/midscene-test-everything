@@ -310,7 +310,13 @@ export function estimateLandingMotion(
       ? step
       : undefined;
   };
-  return { ...fit, prediction, toward, weakDirection };
+  return {
+    ...fit,
+    prediction,
+    toward,
+    weakDirection,
+    independentFitCount: independentFits.length,
+  };
 }
 
 export function axesSupportLanding(

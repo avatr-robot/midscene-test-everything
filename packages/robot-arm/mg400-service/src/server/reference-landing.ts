@@ -1,3 +1,5 @@
+import type { ReferenceEntryTrackingHint } from '@midscene/arm-kit/internal/calibration/reference-entry-projection';
+import type { ReferenceLocalTrackingHint } from '@midscene/arm-kit/internal/calibration/visual-reference';
 import {
   REFERENCE_LANDING_CENTER_RADIUS,
   type ReferenceLandingAxisConstraint,
@@ -25,6 +27,8 @@ export interface ReferenceLandingCheck {
   confirmHover: boolean;
   markers: readonly ReferenceLandingMarker[];
   prediction?: ReferenceLandingPrediction;
+  localTracking?: ReferenceLocalTrackingHint;
+  entryTracking?: ReferenceEntryTrackingHint;
   focus?: Partial<
     Record<ReferenceLandingAxisConstraint['view'], ReferenceLandingView>
   >;
@@ -408,10 +412,13 @@ interface CachedScreenMapping {
   side: SideMarkerFit;
   overheadMarkers: readonly ReferenceLandingMarker[];
   sideCorners: ReadonlyMap<number, WebPoint[]>;
+  upgradeFromEpoch?: number;
 }
 
 interface CachedHeadMapping {
   markers: readonly ReferenceLandingMarker[];
+  /** Decoded eye-level corners from the degraded mapping, excluding model points. */
+  sideCorners?: ReadonlyMap<number, WebPoint[]>;
 }
 
 /**
@@ -425,6 +432,7 @@ const HEAD_MAPPING_DRIFT = 12;
 function checkCachedHead(
   cached: CachedHeadMapping,
   markers: readonly ReferenceLandingMarker[],
+  maxDrift = HEAD_MAPPING_DRIFT,
 ) {
   const overhead: WebPoint[] = [];
   for (const marker of markers) {
@@ -432,7 +440,7 @@ function checkCachedHead(
     if (!previous) continue;
     if (
       pointDistance(previous.page, marker.page) > 0.01 ||
-      pointDistance(previous.overhead, marker.overhead) > HEAD_MAPPING_DRIFT
+      pointDistance(previous.overhead, marker.overhead) > maxDrift
     )
       return 'moved';
     overhead.push(marker.overhead);
@@ -450,29 +458,16 @@ export function referenceLandingMarkerIds(
   return Array.from(ids, (id) => ({ id }));
 }
 
-function checkCachedScreen(
-  cached: CachedScreenMapping,
-  markers: readonly ReferenceLandingMarker[],
+function checkCachedSide(
+  cached: ReadonlyMap<number, WebPoint[]>,
   detected: Awaited<ReturnType<typeof readSideLandingMarkers>>,
 ) {
-  const overhead: WebPoint[] = [];
-  for (const marker of markers) {
-    const previous = cached.overheadMarkers.find(({ id }) => id === marker.id);
-    if (!previous) continue;
-    if (
-      pointDistance(previous.page, marker.page) > 0.01 ||
-      pointDistance(previous.overhead, marker.overhead) >
-        MAX_CACHED_MARKER_DRIFT
-    )
-      return 'moved';
-    overhead.push(marker.overhead);
-  }
-
   const side: WebPoint[] = [];
   for (const [id, corners] of detected.corners ?? []) {
-    const previous = cached.sideCorners.get(id);
+    const previous = cached.get(id);
     if (!previous) continue;
     if (
+      corners.length !== previous.length ||
       corners.some(
         (point, index) =>
           pointDistance(point, previous[index]) > MAX_CACHED_MARKER_DRIFT,
@@ -482,12 +477,47 @@ function checkCachedScreen(
     const center = detected.points.get(id);
     if (center) side.push(center);
   }
-  return hasMarkerArea(overhead) &&
-    side.some((a) =>
-      side.some((b) => pointDistance(a, b) >= MIN_CACHED_SIDE_SPAN),
-    )
+  return side.some((a) =>
+    side.some((b) => pointDistance(a, b) >= MIN_CACHED_SIDE_SPAN),
+  )
     ? 'verified'
     : 'insufficient';
+}
+
+function checkCachedScreen(
+  cached: CachedScreenMapping,
+  markers: readonly ReferenceLandingMarker[],
+  detected: Awaited<ReturnType<typeof readSideLandingMarkers>>,
+) {
+  const overhead = checkCachedHead(
+    { markers: cached.overheadMarkers },
+    markers,
+    MAX_CACHED_MARKER_DRIFT,
+  );
+  const side = checkCachedSide(cached.sideCorners, detected);
+  if (overhead === 'moved' || side === 'moved') return 'moved';
+  return overhead === 'verified' && side === 'verified'
+    ? 'verified'
+    : 'insufficient';
+}
+
+function measureOverheadMapping(markers: readonly ReferenceLandingMarker[]) {
+  if (markers.length < 4) return;
+  const image = markers.map(({ overhead }) => overhead);
+  const page = markers.map(({ page }) => page);
+  const projection = fitProjection(image, page);
+  if (!projection) return;
+  return {
+    image,
+    page,
+    markers: markers.map(({ id }, start) => ({
+      id,
+      start,
+      count: 1,
+      noise: 1,
+    })),
+    projection,
+  };
 }
 
 function fitSideMarkers(pairs: MarkerPairs): SideMarkerFit | undefined {
@@ -723,6 +753,147 @@ function markerNoiseShift(
     }
   }
   return worst;
+}
+
+/** Reconstruct a full measured mapping from an already confirmed replay frame. */
+export function seedReferenceLocalMapping(
+  check: ReferenceLandingCheck,
+  detected: Awaited<ReturnType<typeof readSideLandingMarkers>>,
+  mappingEpoch: number,
+): ReferenceLandingSession | undefined {
+  try {
+    const paired = markerPairs(check.markers, detected, undefined);
+    const side = paired && fitSideMarkers(paired);
+    const overhead = measureOverheadMapping(check.markers);
+    if (!overhead || side?.mode !== 'marker-corners' || !detected.corners)
+      return;
+    return {
+      epoch: mappingEpoch,
+      screen: {
+        overhead,
+        side,
+        overheadMarkers: check.markers,
+        sideCorners: detected.corners,
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function referenceLocalMappingStatus(
+  check: ReferenceLandingCheck,
+  detected: Awaited<ReturnType<typeof readSideLandingMarkers>>,
+  session: ReferenceLandingSession | undefined,
+  mappingEpoch: number,
+) {
+  const cached = session?.screen;
+  if (!session || !cached || cached.side.mode !== 'marker-corners')
+    return 'unavailable';
+  if (session.epoch !== mappingEpoch) return 'moved';
+  return checkCachedScreen(cached, check.markers, detected);
+}
+
+/** Use directly measured shafts against a separately revalidated camera mapping. */
+export function measureLocalReferenceLanding(
+  prediction: ReferenceLandingPrediction,
+  axes: Required<LandingAxes>,
+  session: ReferenceLandingSession,
+): ReferenceLandingDebug | undefined {
+  const cached = session.screen;
+  if (!cached || session.epoch !== prediction.mappingEpoch) return;
+  try {
+    const overhead = cached.overhead.projection;
+    const side = cached.side.projection;
+    const a = pageLine(overhead.toPage, axes.overhead);
+    const b = pageLine(side.toPage, axes.side);
+    if (!a || !b) return;
+    const sine = Math.abs(
+      a.direction.x * b.direction.y - a.direction.y * b.direction.x,
+    );
+    if (sine < Math.sin((NARROW_TWO_VIEW_DEG * Math.PI) / 180)) return;
+    const point = intersectLines(a, b, MIN_INTERSECTION_SINE);
+    if (
+      !point ||
+      !isNearPage(point) ||
+      pointDistance(point, prediction.point) >
+        Math.min(prediction.radius, CENTER_LANDING_JITTER)
+    )
+      return;
+    const overheadLanding = applyHomography(overhead.toImage, point);
+    const sideLanding = applyHomography(side.toImage, point);
+    if (
+      !isForward(axes.overhead, overheadLanding) ||
+      !isForward(axes.side, sideLanding)
+    )
+      return;
+    const first = axisConstraint(
+      'overhead',
+      overhead,
+      axes.overhead,
+      a,
+      axes.overhead.noise,
+      point,
+    );
+    const second = axisConstraint(
+      'side',
+      side,
+      axes.side,
+      b,
+      axes.side.noise,
+      point,
+    );
+    if (!first || !second) return;
+    const axisShift = maxAxisShift(
+      point,
+      disturbedAxes(axes.overhead, axes.overhead.noise).map((axis) =>
+        pageLine(overhead.toPage, axis),
+      ),
+      disturbedAxes(axes.side, axes.side.noise).map((axis) =>
+        pageLine(side.toPage, axis),
+      ),
+    );
+    const overheadShift = markerNoiseShift(
+      cached.overhead,
+      axes.overhead,
+      b,
+      point,
+    ).shift;
+    const sideShift = markerNoiseShift(cached.side, axes.side, a, point).shift;
+    if (axisShift === null || overheadShift === null || sideShift === null)
+      return;
+    const measurementRadius = Math.max(
+      4,
+      axisShift + overheadShift + sideShift,
+    );
+    if (
+      measurementRadius > CENTER_LANDING_JITTER ||
+      pointDistance(point, PAGE_CENTER) <=
+        REFERENCE_LANDING_CENTER_RADIUS + measurementRadius
+    )
+      return;
+    return {
+      point,
+      localTracking: true,
+      mappingEpoch: prediction.mappingEpoch,
+      axes: [first, second],
+      measurementRadius,
+      overhead: {
+        tip: axes.overhead.tip,
+        shaft: axes.overhead.shaft,
+        landing: overheadLanding,
+        center: applyHomography(overhead.toImage, PAGE_CENTER),
+      },
+      side: {
+        tip: axes.side.tip,
+        shaft: axes.side.shaft,
+        landing: sideLanding,
+        center: applyHomography(side.toImage, PAGE_CENTER),
+      },
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 type LandingRejectReason = NonNullable<
@@ -962,24 +1133,7 @@ export function readReferenceLanding(
     return { ...views, issue: 'unstable-intersection' };
   };
   try {
-    const overheadSamples: MarkerSamples = {
-      image: check.markers.map(({ overhead }) => overhead),
-      page: check.markers.map(({ page }) => page),
-      markers: check.markers.map(({ id }, start) => ({
-        id,
-        start,
-        count: 1,
-        noise: 1,
-      })),
-    };
-    const freshOverhead =
-      overheadSamples.image.length >= 4
-        ? fitProjection(overheadSamples.image, overheadSamples.page)
-        : undefined;
-    let overheadFit = freshOverhead && {
-      ...overheadSamples,
-      projection: freshOverhead,
-    };
+    let overheadFit = measureOverheadMapping(check.markers);
     let sideFit = pairs && fitSideMarkers(pairs);
     if (session) {
       const cached = session.screen;
@@ -988,21 +1142,35 @@ export function readReferenceLanding(
       if (state === 'moved') session.screen = undefined;
       if (cached && state === 'verified') {
         views.mappingEpoch = session.epoch;
+        if (views.recoveryClear)
+          views.mappingUpgradeFromEpoch = cached.upgradeFromEpoch;
         if (!overheadFit || sideFit?.mode !== 'marker-corners') {
           overheadFit = cached.overhead;
           sideFit = cached.side;
           diagnostics.reusedScreenMapping = true;
         }
       } else if (overheadFit && sideFit?.mode === 'marker-corners') {
+        const head = session.head;
+        const upgradeFromEpoch =
+          !cached &&
+          head?.sideCorners &&
+          checkCachedHead(head, check.markers, MAX_CACHED_MARKER_DRIFT) ===
+            'verified' &&
+          checkCachedSide(head.sideCorners, detected) === 'verified'
+            ? session.epoch
+            : undefined;
         session.epoch = (session.epoch ?? 0) + 1;
         session.screen = {
           overhead: overheadFit,
           side: sideFit,
           overheadMarkers: check.markers,
           sideCorners: detected.corners ?? new Map(),
+          upgradeFromEpoch,
         };
         session.head = { markers: check.markers };
         views.mappingEpoch = session.epoch;
+        if (views.recoveryClear)
+          views.mappingUpgradeFromEpoch = upgradeFromEpoch;
       } else if (overheadFit) {
         /*
          * Without four eye-level markers there is no side homography, but the
@@ -1014,7 +1182,10 @@ export function readReferenceLanding(
         const headState =
           session.head && checkCachedHead(session.head, check.markers);
         if (headState !== 'verified') {
-          session.head = { markers: check.markers };
+          session.head = {
+            markers: check.markers,
+            sideCorners: detected.corners,
+          };
           session.epoch = (session.epoch ?? 0) + 1;
         }
         views.mappingEpoch = session.epoch ??= 1;

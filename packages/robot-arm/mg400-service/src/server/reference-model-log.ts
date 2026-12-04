@@ -114,9 +114,21 @@ export async function logReferenceObservation<
   };
   try {
     const outcome = await inspection;
+    if (outcome.debug.localTracking)
+      writeTrace(
+        `[reference-local] attempt=${attemptId} ${JSON.stringify(outcome.debug.localTracking)}`,
+      );
+    if (outcome.debug.entryTracking)
+      writeTrace(
+        `[reference-entry-local] attempt=${attemptId} capturedAt=${capturedAt} ${JSON.stringify(outcome.debug.entryTracking)}`,
+      );
     void save(outcome.debug, outcome.detailFrame);
     return outcome;
   } catch (error) {
+    if (landingCheck?.entryTracking)
+      writeTrace(
+        `[reference-entry-local] attempt=${attemptId} capturedAt=${capturedAt} ${JSON.stringify({ mode: 'shadow', result: 'fallback', reason: 'model-observation-failed' })}`,
+      );
     void save(
       isRobotArmError(error) ? error.details?.referenceObservation : undefined,
       undefined,

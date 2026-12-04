@@ -24,7 +24,12 @@ import {
 import { screenContactMm, screenPoseMm } from './calibration/geometry.js';
 import { savedCalibrationReference } from './calibration/reference-position.js';
 import { contactDepthMm, surfaceClearanceMm } from './calibration/surface.js';
-import { moveToTaughtPosition } from './calibration/taught-position.js';
+import {
+  type BatchMotionPreviewCallback,
+  moveToTaughtPosition,
+  reportBatchMotionPreview,
+  reportBatchMotionSegment,
+} from './calibration/taught-position.js';
 import {
   type CameraAvoidanceState,
   PARKING_ORIENTATION_TOLERANCE_RAD,
@@ -35,6 +40,7 @@ import {
 } from './calibration/verification/camera-avoidance.js';
 import { applyCalibrationCommand } from './calibration/verification/commands.js';
 import { recentVerifiedParking } from './calibration/verification/parking-history.js';
+import { minimumClearanceTipZ } from './calibration/verification/safe-position.js';
 import {
   calibrationSessionStatus,
   emptyBoundaryVerification,
@@ -116,6 +122,8 @@ import { executeContactPlan } from './screen-interaction/contact-executor.js';
 import {
   type ContactStage,
   releaseStageOptions,
+  scaleAcceleration,
+  scaleSpeed,
   stageOptions,
   validateContactPolicy,
 } from './screen-interaction/motion-policy.js';
@@ -162,6 +170,27 @@ export interface DeviceMotionTransfer {
   route?: PreparedTransferRoute;
   phase: (phase: 'moving' | 'arrived') => void;
 }
+
+export type BoundaryPoseObserver = (
+  pose: CartesianPose,
+  signal: AbortSignal,
+  phase: 'transfer' | 'parking' | 'lift' | 'touch',
+) => boolean | undefined | Promise<boolean | undefined>;
+
+async function observeBoundaryPose(
+  observer: BoundaryPoseObserver | undefined,
+  pose: CartesianPose,
+  signal: AbortSignal,
+  phase: Parameters<BoundaryPoseObserver>[2],
+) {
+  if (!observer || signal.aborted) return;
+  try {
+    await observer(structuredClone(pose), signal, phase);
+  } catch {
+    // Optional camera evidence must not interrupt the motion sequence.
+  }
+}
+
 /**
  * How long a jog keeps running without a renewal. The UI renews far more often;
  * this only bounds how far the arm can travel if a release never arrives.
@@ -222,6 +251,15 @@ export class RobotArmRuntime extends RobotKernel {
     return this.adapter.allowsOutlineFrame(capturedAt);
   }
   private stopGeneration = 0;
+  private postponedBoundaryAuthorization?: {
+    batchId: string;
+    binding: Pick<
+      CalibrationBatchState,
+      'cameraId' | 'robotProfileId' | 'toolProfileId'
+    >;
+    stopRevision: number;
+    referencePose: CartesianPose;
+  };
   get stopRevision() {
     return this.stopGeneration;
   }
@@ -233,10 +271,78 @@ export class RobotArmRuntime extends RobotKernel {
         409,
       );
   }
+  authorizePostponedBoundaryBatch(
+    batchId: string,
+    referencePose: CartesianPose,
+  ): void {
+    const batch = this.activePostponedBoundaryBatch(batchId);
+    const current = this.postponedBoundaryAuthorization;
+    if (current?.batchId === batch.id) {
+      this.assertStopRevision(current.stopRevision);
+      return;
+    }
+    assertPose(referencePose);
+    this.postponedBoundaryAuthorization = {
+      batchId: batch.id,
+      binding: {
+        cameraId: batch.cameraId,
+        robotProfileId: batch.robotProfileId,
+        toolProfileId: batch.toolProfileId,
+      },
+      stopRevision: this.stopRevision,
+      referencePose: structuredClone(referencePose),
+    };
+  }
+
+  private activePostponedBoundaryBatch(batchId: string) {
+    const batch = this.profileStore.list().calibrationBatch;
+    if (
+      batch?.id !== batchId ||
+      batch.postponeBoundary !== true ||
+      (batch.status !== 'running' && batch.status !== 'waiting') ||
+      !batch.cameraId ||
+      !batch.robotProfileId ||
+      !batch.toolProfileId
+    )
+      throw new RobotArmError(
+        'CONFIRMATION_REQUIRED',
+        'Confirm the movement paths for this calibration batch before postponing camera boundary measurement.',
+        409,
+      );
+    return batch;
+  }
+
+  private requirePostponedBoundaryBatch(
+    batchId: string,
+    binding: Pick<ProfileBinding, 'robotProfileId' | 'toolProfileId'>,
+    cameraId: string | undefined,
+  ) {
+    const batch = this.activePostponedBoundaryBatch(batchId);
+    const authorization = this.postponedBoundaryAuthorization;
+    if (
+      authorization?.batchId !== batchId ||
+      authorization.binding.cameraId !== batch.cameraId ||
+      authorization.binding.robotProfileId !== batch.robotProfileId ||
+      authorization.binding.toolProfileId !== batch.toolProfileId ||
+      batch.cameraId !== cameraId ||
+      batch.robotProfileId !== binding.robotProfileId ||
+      batch.toolProfileId !== binding.toolProfileId
+    )
+      throw new RobotArmError(
+        'CONFIRMATION_REQUIRED',
+        'The movement-path confirmation does not match this calibration batch and equipment.',
+        409,
+      );
+    this.assertStopRevision(authorization.stopRevision);
+    return { batch, referencePose: authorization.referencePose };
+  }
+
   /** Uncalibrated probing still owns the normal motion lease and driver checks. */
   async collectAutomaticPoints<T>(
     input: Pick<ProfileBinding, 'robotProfileId' | 'toolProfileId'> & {
       cameraId?: string;
+      postponeBoundaryBatchId?: string;
+      onBoundaryPose?: BoundaryPoseObserver;
       onPayloadRecheck?: (waiting: boolean) => void;
     },
     work: (
@@ -247,6 +353,13 @@ export class RobotArmRuntime extends RobotKernel {
   ): Promise<T> {
     if (this.aiTaskRequestId)
       throw new RobotArmError('BUSY', 'An AI task owns the workstation', 409);
+    const postponedBatchId = input.postponeBoundaryBatchId;
+    if (postponedBatchId)
+      this.requirePostponedBoundaryBatch(
+        postponedBatchId,
+        input,
+        input.cameraId,
+      );
     const robot = this.profileStore.getRobot(input.robotProfileId);
     const tool = this.profileStore.getTool(input.toolProfileId);
     if (calibrationSessionId) {
@@ -310,6 +423,12 @@ export class RobotArmRuntime extends RobotKernel {
     let pinnedEnvelope: ReturnType<RobotArmRuntime['envelopeLimits']>;
     let limitsLocked = false;
     const check = () => {
+      if (postponedBatchId)
+        this.requirePostponedBoundaryBatch(
+          postponedBatchId,
+          input,
+          input.cameraId,
+        );
       if (
         teachingInput &&
         this.profileStore.installationTeaching(teachingInput)?.id !==
@@ -367,7 +486,7 @@ export class RobotArmRuntime extends RobotKernel {
       if (envelope) return envelope.boundaries;
       if (initialTeaching && hasTaughtBoundary(initialTeaching))
         return teachingBoundaries(initialTeaching);
-      if (!probing)
+      if (!probing && !postponedBatchId)
         throw new RobotArmError(
           'CAMERA_ENVELOPE_REQUIRED',
           'Measure the camera-side envelope before moving the robot.',
@@ -569,6 +688,19 @@ export class RobotArmRuntime extends RobotKernel {
               ? 0
               : Math.round(performance.now() - adapterCompletedAt),
           });
+          if (
+            postponedBatchId &&
+            input.onBoundaryPose &&
+            travel?.direction === 'approach'
+          ) {
+            await observeBoundaryPose(
+              input.onBoundaryPose,
+              actual,
+              signal,
+              travel.leg === 'lift' ? 'lift' : 'transfer',
+            );
+            check();
+          }
           return actual;
         },
       };
@@ -4216,10 +4348,53 @@ export class RobotArmRuntime extends RobotKernel {
       contextVersion?: string;
       recheck?: { savedVerifiedPose?: CartesianPose };
       clearanceProfileIds?: readonly string[];
+      postponeBoundaryBatchId?: string;
+      onBoundaryPose?: BoundaryPoseObserver;
+      onMotionPreview?: BatchMotionPreviewCallback;
+      onVisibilityCheck?: () => void;
     } = {},
   ): Promise<{ pose: CartesianPose; visibility: SharedParkingEvidence }> {
-    const { operatorConfirmed, debug, contextVersion, recheck } = options;
-    this.assertMotionLimit(binding);
+    const {
+      operatorConfirmed,
+      debug,
+      contextVersion,
+      recheck,
+      postponeBoundaryBatchId,
+      onBoundaryPose,
+      onMotionPreview,
+      onVisibilityCheck,
+    } = options;
+    const activeBatch = this.profileStore.list().calibrationBatch;
+    const postponed = postponeBoundaryBatchId
+      ? this.requirePostponedBoundaryBatch(
+          postponeBoundaryBatchId,
+          binding,
+          activeBatch?.cameraId,
+        )
+      : undefined;
+    if (!postponed) this.assertMotionLimit(binding);
+    if (
+      postponed &&
+      (operatorConfirmed ||
+        debug ||
+        recheck ||
+        !parking.complete ||
+        parking.estimatedObstacles?.length ||
+        !postponed.batch.items.some(
+          (item) => item.calibrationProfileId === calibrationId,
+        ) ||
+        postponed.batch.items.some(
+          (item) =>
+            item.status !== 'completed' ||
+            !item.calibrationProfileId ||
+            !options.clearanceProfileIds?.includes(item.calibrationProfileId),
+        ))
+    )
+      throw new RobotArmError(
+        'CALIBRATION_INVALID',
+        'Returning to the confirmed starting point requires fitted screens from the entire current batch.',
+        409,
+      );
     const mode = recheck ? 'history-recheck' : debug ? 'debug' : 'automatic';
     const profile = this.profileStore.getCalibration(calibrationId);
     const screens = options.clearanceProfileIds?.map((id) => {
@@ -4236,18 +4411,29 @@ export class RobotArmRuntime extends RobotKernel {
       ctx.minimumTravelTipZMm ?? Number.NEGATIVE_INFINITY,
       minimumParkingTipZMm,
     );
-    if (
-      !calibrationAccepted(
-        profile,
-        this.profileStore.list().calibrationBatch?.id,
-      )
-    )
+    if (!calibrationAccepted(profile, activeBatch?.id))
       throw new RobotArmError(
         'CALIBRATION_INVALID',
         'A verified screen from the current batch is required for shared parking.',
         409,
       );
     this.validateCalibration(profile, binding, ctx, false);
+    if (postponed) {
+      for (const { geometry, screen } of screens ?? []) {
+        if (!calibrationAccepted(geometry, postponed.batch.id))
+          throw new RobotArmError(
+            'CALIBRATION_INVALID',
+            'A screen changed before returning to the confirmed starting point.',
+            409,
+          );
+        this.validateCalibration(
+          geometry,
+          { ...binding, screenProfileId: screen.id },
+          { ...ctx, screen },
+          false,
+        );
+      }
+    }
     if (!operatorConfirmed) await confirmPages();
     guard();
     const teaching = ctx.installationTeaching;
@@ -4279,7 +4465,11 @@ export class RobotArmRuntime extends RobotKernel {
         y: point.y,
       };
     });
-    const input = { ...binding, cameraId: teaching?.cameraId };
+    const input = {
+      ...binding,
+      cameraId: postponed?.batch.cameraId ?? teaching?.cameraId,
+      postponeBoundaryBatchId,
+    };
     return this.collectAutomaticPoints(input, async (host) => {
       const check = () => {
         guard();
@@ -4293,6 +4483,177 @@ export class RobotArmRuntime extends RobotKernel {
         screenReferences,
         auto: { batchParking: parking },
       };
+      const auditId = this.operation?.requestId ?? randomUUID();
+      const verifyCameraVisibility = async (pose: CartesianPose) => {
+        check();
+        try {
+          onVisibilityCheck?.();
+        } catch {
+          // Preview updates must not affect the visibility check.
+        }
+        const detail = {
+          stage: 'shared-parking-visibility',
+          pose,
+          mode,
+          contextVersion,
+        };
+        try {
+          const evidence = await verifyVisibility(host.signal, async () => {
+            check();
+            const current = await host.read();
+            if (
+              distance(current.positionMm, pose.positionMm) > 0.1 ||
+              quaternionDistance(current.orientation, pose.orientation) > 0.001
+            )
+              throw new RobotArmError(
+                'VISIBILITY_POSE_CHANGED',
+                'The robot moved during screen visibility verification. Retry from a stable pose.',
+                409,
+                { expected: pose, measured: current },
+              );
+          });
+          check();
+          this.audit('calibration', auditId, 'completed', {
+            ...detail,
+            evidence,
+          });
+          return evidence;
+        } catch (error) {
+          this.audit('calibration', auditId, 'failed', detail, error);
+          throw error;
+        }
+      };
+      if (postponed) {
+        check();
+        const actual = await host.read();
+        const offset = ctx.tool.offsetMm;
+        const actualTip = contactPoint(actual, offset);
+        const referenceTip = contactPoint(postponed.referencePose, offset);
+        const clearancePlanes = [
+          { geometry: profile, clearanceMm: ctx.screen.safeHeightMm },
+          ...(screenClearances ?? []),
+        ];
+        const referenceAtCurrentOrientation = flangePose(
+          referenceTip,
+          actual.orientation,
+          offset,
+        );
+        const travelZ = Math.max(
+          actualTip.z,
+          referenceTip.z,
+          (ctx.minimumTravelTipZMm ?? Number.NEGATIVE_INFINITY) + 0.5,
+          (parking.corridorTravelTipZMm ?? Number.NEGATIVE_INFINITY) + 0.5,
+          ...clearancePlanes.flatMap((plane) => [
+            minimumClearanceTipZ(plane, actual, offset),
+            minimumClearanceTipZ(plane, referenceAtCurrentOrientation, offset),
+          ]),
+        );
+        const lift = flangePose(
+          { ...actualTip, z: travelZ },
+          actual.orientation,
+          offset,
+        );
+        const target = flangePose(
+          { ...referenceTip, z: travelZ },
+          actual.orientation,
+          offset,
+        );
+        assertParkingCorridor(actualTip, parking.corridor);
+        assertBatchParking(state, ctx, target);
+        assertParkingScreenClearances(state, ctx, lift);
+        assertParkingScreenClearances(state, ctx, target);
+        const route = [
+          { leg: 'lift' as const, from: actual, pose: lift },
+          { leg: 'traverse' as const, from: lift, pose: target },
+        ].filter(
+          ({ from, pose }) => distance(pose.positionMm, from.positionMm) > 1e-6,
+        );
+        const motion = {
+          speed: scaleSpeed(ctx.screen.actionSpeed, 0.1),
+          acceleration: scaleAcceleration(ctx.screen.actionAcceleration, 0.1),
+        };
+        const [first] = route;
+        try {
+          if (first)
+            reportBatchMotionSegment(
+              onMotionPreview,
+              first.leg === 'lift' ? 'lift' : 'return',
+              'preflight',
+              first.from,
+              first.pose,
+              offset,
+            );
+          await host.preflight(
+            sampleTransferRoute([actual, ...route.map(({ pose }) => pose)]),
+            motion,
+          );
+          for (const [index, { leg, from, pose }] of route.entries()) {
+            reportBatchMotionSegment(
+              onMotionPreview,
+              leg === 'lift' ? 'lift' : 'return',
+              'moving',
+              from,
+              pose,
+              offset,
+            );
+            await host.move(pose, {
+              ...motion,
+              beforeSubmit: check,
+              sharedParkingTravel: index === 0 ? { rank: 1, leg } : undefined,
+            });
+            reportBatchMotionPreview(onMotionPreview);
+            const stopped = await this.motionExecutor.stable(
+              pose,
+              5000,
+              check,
+              (ms) => this.hold(ms),
+            );
+            if (onBoundaryPose && leg === 'lift' && index + 1 < route.length) {
+              await observeBoundaryPose(
+                onBoundaryPose,
+                stopped,
+                host.signal,
+                'lift',
+              );
+              check();
+            }
+          }
+        } finally {
+          reportBatchMotionPreview(onMotionPreview);
+        }
+        check();
+        const pose = route.length
+          ? await host.read()
+          : await this.motionExecutor.stable(actual, 5000, check, (ms) =>
+              this.hold(ms),
+            );
+        assertBatchParking(state, ctx, pose);
+        assertParkingScreenClearances(state, ctx, pose);
+        if (onBoundaryPose)
+          await observeBoundaryPose(
+            onBoundaryPose,
+            pose,
+            host.signal,
+            'parking',
+          );
+        const visibility = await verifyCameraVisibility(pose);
+        if (!visibility.clear) {
+          const screens = visibility.screens
+            .filter((screen) => screen.clear !== true)
+            .map(({ id, assessment, reason }) => ({ id, assessment, reason }));
+          throw new RobotArmError(
+            screens.some(
+              ({ assessment }) => assessment === 'insufficient-evidence',
+            )
+              ? 'VISIBILITY_INSUFFICIENT_EVIDENCE'
+              : 'CAMERA_VIEW_OBSTRUCTED',
+            'The camera could not verify every screen from the confirmed starting point.',
+            409,
+            { screens },
+          );
+        }
+        return { pose, visibility };
+      }
       if (operatorConfirmed) {
         check();
         const pose = await host.read();
@@ -4320,7 +4681,6 @@ export class RobotArmRuntime extends RobotKernel {
           visibility: { operatorConfirmedAt: new Date().toISOString() },
         };
       }
-      const auditId = this.operation?.requestId ?? randomUUID();
       if (recheck) {
         check();
         if (teaching && contextVersion) {
@@ -4412,41 +4772,7 @@ export class RobotArmRuntime extends RobotKernel {
             this.motionExecutor
               .stable(pose, 5000, check, (ms) => this.hold(ms))
               .then(() => undefined),
-          verifyCameraVisibility: async (pose) => {
-            check();
-            const detail = {
-              stage: 'shared-parking-visibility',
-              pose,
-              mode,
-              contextVersion,
-            };
-            try {
-              const evidence = await verifyVisibility(host.signal, async () => {
-                check();
-                const current = await host.read();
-                if (
-                  distance(current.positionMm, pose.positionMm) > 0.1 ||
-                  quaternionDistance(current.orientation, pose.orientation) >
-                    0.001
-                )
-                  throw new RobotArmError(
-                    'VISIBILITY_POSE_CHANGED',
-                    'The robot moved during screen visibility verification. Retry from a stable pose.',
-                    409,
-                    { expected: pose, measured: current },
-                  );
-              });
-              check();
-              this.audit('calibration', auditId, 'completed', {
-                ...detail,
-                evidence,
-              });
-              return evidence;
-            } catch (error) {
-              this.audit('calibration', auditId, 'failed', detail, error);
-              throw error;
-            }
-          },
+          verifyCameraVisibility,
         },
         state,
         ctx,

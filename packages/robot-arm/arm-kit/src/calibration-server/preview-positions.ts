@@ -237,7 +237,7 @@ export function projectPreviewPositions(
       const overlay = projectBoundary(h, boundary, bench[0], false);
       return overlay ? [overlay] : [];
     });
-    const primary = overlays[0];
+    const primary = overlays.find(({ role }) => role !== 'side');
     // Readers from before the two-camera strip still expect the taught A/B
     // points to carry the legacy line, not the synthetic samples.
     const taughtStart = point(poses.cameraBoundary);
@@ -500,12 +500,9 @@ export function calibrationPreviewPositions(
       ? store.getCalibration(binding.calibrationProfileId)
       : undefined;
   const parkingConfirmed = calibrationAccepted(saved);
-  const calibration =
-    candidate ??
-    (calibrationAccepted(saved, saved?.pendingParkingBatchId)
-      ? saved
-      : undefined);
-  const screen = calibration && store.getScreen(calibration.screenProfileId);
+  const accepted = calibrationAccepted(saved, saved?.pendingParkingBatchId)
+    ? saved
+    : undefined;
   const savedTeaching = store.installationTeaching(setup);
   const teaching = savedTeaching?.invalidatedReason ? undefined : savedTeaching;
   // A measured envelope supersedes teaching for this camera installation.
@@ -514,23 +511,47 @@ export function calibrationPreviewPositions(
     toolProfileId: setup.toolProfileId,
     cameraId: setup.cameraId,
   });
+  const requiresLensFit =
+    envelope &&
+    (envelope.previewBoundariesWhileRefining !== undefined ||
+      ((envelope.screenIds?.length ?? 0) > 1 &&
+        envelope.cameras.some(({ role }) => role === 'side')));
+  const displayBoundaries =
+    envelope?.previewBoundariesWhileRefining ??
+    (envelope?.fidelity === 'calibrated' ? envelope.boundaries : []);
+  const verifiedBoundaries = displayBoundaries.filter(
+    ({ source }) => source === 'derived-camera-position',
+  );
   const envelopeBoundaries = envelope
-    ? envelope.fidelity === 'calibrated'
-      ? previewBoundaries(envelope.boundaries, camera.camera.id)
-      : []
+    ? previewBoundaries(
+        requiresLensFit ? verifiedBoundaries : displayBoundaries,
+        camera.camera.id,
+      )
     : undefined;
-  const fit =
-    calibration &&
-    screen &&
-    calibration.geometryStatus === 'valid' &&
-    calibration.robotProfileId === robot.id &&
-    calibration.toolProfileId === tool.id &&
-    calibration.robotGeometryRevision === robot.geometryRevision &&
-    calibration.toolGeometryRevision === tool.geometryRevision &&
-    screen.geometryRevision === calibration.screenGeometryRevision
-      ? { calibration, screen, offsetMm: tool.offsetMm }
-      : undefined;
-  const positions = (poses: PreviewPoses, boundaries: PreviewBoundary[]) => {
+  const fitFor = (
+    profile: CalibrationProfile | undefined,
+  ): PreviewFit | undefined => {
+    const target = profile && store.getScreen(profile.screenProfileId);
+    if (
+      profile &&
+      target &&
+      profile.geometryStatus === 'valid' &&
+      profile.robotProfileId === robot.id &&
+      profile.toolProfileId === tool.id &&
+      profile.robotGeometryRevision === robot.geometryRevision &&
+      profile.toolGeometryRevision === tool.geometryRevision &&
+      target.geometryRevision === profile.screenGeometryRevision
+    )
+      return { calibration: profile, screen: target, offsetMm: tool.offsetMm };
+  };
+  const fit = fitFor(candidate ?? accepted);
+  const verifiedBoundaryPreviewKey = verifiedBoundaries.length
+    ? envelope?.fingerprint
+    : undefined;
+  const positions = (
+    poses: PreviewPoses,
+    boundaries: PreviewBoundary[],
+  ): CalibrationPreviewPositions | undefined => {
     if (options.side) {
       // The visibility rectangle has no matching screen corners. The probe
       // homography maps a different height, so neither can place this limit
@@ -538,13 +559,32 @@ export function calibrationPreviewPositions(
       if (envelope) return;
       return sidePreviewPositions(options.side, boundaries, fit);
     }
+    const useSavedProjection = verifiedBoundaryPreviewKey && candidate;
     const projected = projectPreviewPositions(
       correction,
-      poses,
+      requiresLensFit
+        ? { reference: poses.reference, safe: poses.safe }
+        : poses,
       fit,
-      boundaries,
+      useSavedProjection ? [] : boundaries,
     );
-    if (envelope?.fidelity !== 'probe') return projected;
+    const verifiedProjection = useSavedProjection
+      ? projectPreviewPositions(correction, {}, fitFor(accepted), boundaries)
+      : projected;
+    const preview = verifiedBoundaryPreviewKey
+      ? {
+          ...projected,
+          verifiedBoundaryPreviewKey,
+          cameraBoundaryLine: verifiedProjection?.cameraBoundaryLine,
+          boundaries: verifiedProjection?.boundaries,
+        }
+      : projected;
+    if (requiresLensFit)
+      return preview?.boundaries?.length
+        ? preview
+        : { ...preview, boundaryPreviewDeferred: true };
+    if (envelope?.fidelity !== 'probe' || verifiedBoundaryPreviewKey)
+      return preview;
     const overlays = probeOverheadBoundaries(correction, envelope);
     const primary = overlays[0];
     if (!primary) return projected;

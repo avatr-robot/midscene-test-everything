@@ -307,6 +307,17 @@ export interface DebugLogoDrawingStatus {
 }
 export interface CalibrationPageReply {
   logo?: CalibrationLogoStatus;
+  /** Batch status for this phone. Independent of its optical and touch views. */
+  batchProgress?: {
+    screenIndex: number;
+    screenCount: number;
+    phase:
+      | 'queued'
+      | 'reference'
+      | 'transfer'
+      | 'screen-complete'
+      | 'batch-checks';
+  };
   /** Briefly identify the phone selected in Playground. */
   selectionHint?: true;
   visibilityProbe?: {
@@ -393,6 +404,10 @@ export interface CalibrationPreviewPositions {
    * `cameraBoundaryLine` stays for readers that predate the two-camera strip.
    */
   boundaries?: CalibrationBoundaryOverlay[];
+  /** Identity of the valid saved envelope used for the verified lines. */
+  verifiedBoundaryPreviewKey?: string;
+  /** The automatic multi-screen preview is waiting for a verified envelope. */
+  boundaryPreviewDeferred?: true;
   /** Image horizon of the projected plane. Only its allowed side is visible. */
   visiblePlane?: Pick<CalibrationBoundaryOverlay, 'start' | 'end' | 'allowed'>;
   safe?: WebPoint;
@@ -782,6 +797,12 @@ export interface ReferenceLandingDebug {
   point?: WebPoint;
   /** Identity of the live screen mapping shared by observations in this search. */
   mappingEpoch?: number;
+  /** Previous epoch if matching markers confirmed a side projection upgrade at a stationary screen. */
+  mappingUpgradeFromEpoch?: number;
+  /** Current frame geometry used only to steer one intermediate move. */
+  localTracking?: true;
+  /** Latest controller submission time for this tracking pair. */
+  localTrackingValidUntil?: number;
   /** Present when the current images confirmed a range estimated from motion. */
   predictionRadius?: number;
   /** Page-space measurement radius for a directly observed intersection. */
@@ -848,10 +869,43 @@ export interface ReferenceLandingDebug {
   };
 }
 
-/**
- * A model reading during the reference search. The eye-level booleans
- * mirror the model prompt so the operator can see what it saw and decided.
- */
+export interface ReferenceLocalTrackingDebug {
+  mode: 'shadow' | 'single-step';
+  result: 'candidate' | 'fallback' | 'returned';
+  elapsedMs: number;
+  reason?: string;
+  point?: WebPoint;
+  modelPoint?: WebPoint;
+  difference?: number;
+}
+
+export interface ReferenceEntryTrackingViewDebug {
+  reason?:
+    | 'image-edge'
+    | 'endpoint-unconfirmed'
+    | 'shaft-unconfirmed'
+    | 'scene-changed';
+  local?: { tip: WebPoint; body: WebPoint };
+  model?: { tip: WebPoint; body: WebPoint };
+  /** Distances in normalized full-frame coordinates. */
+  difference?: { tip: number; body: number };
+}
+
+export interface ReferenceEntryTrackingDebug {
+  mode: 'shadow';
+  result: 'candidate' | 'fallback';
+  elapsedMs: number;
+  reason?: string;
+  views?: Record<'overhead' | 'side', ReferenceEntryTrackingViewDebug>;
+  modelStatus?:
+    | 'compared'
+    | 'clear'
+    | 'axis-unconfirmed'
+    | 'unclear-view'
+    | 'mapping-changed';
+}
+
+/** Evidence from the current reference frame, including the model verdict when available. */
 export interface ReferenceObservationDebug {
   /** Screen whose reference the reading belongs to. */
   screenId?: string;
@@ -861,6 +915,7 @@ export interface ReferenceObservationDebug {
   targetVisible?: boolean;
   tipVisible?: boolean;
   viewClear?: boolean;
+  obstructionVisible?: boolean;
   visibleGapAboveTarget?: boolean;
   /** The tip is clearly above every phone screen and can travel sideways. */
   aboveScreens?: boolean;
@@ -873,6 +928,8 @@ export interface ReferenceObservationDebug {
   /** Model-reported stylus tip in the overhead frame, 0–1000 image coordinates. */
   overheadTip?: { x: number; y: number };
   landing?: ReferenceLandingDebug;
+  localTracking?: ReferenceLocalTrackingDebug;
+  entryTracking?: ReferenceEntryTrackingDebug;
   /** Technical reason when the call or the response could not be used. */
   error?: string;
 }
@@ -887,6 +944,8 @@ export type CalibrationReferencePhase =
   | 'moving'
   | 'locating-tip'
   | 'locating-landing'
+  | 'tracking-landing'
+  | 'checking-tracking-scene'
   | 'rechecking-landing'
   | 'checking-hover'
   | 'verifying-position'
@@ -948,6 +1007,47 @@ export interface CalibrationReferenceGuidance {
   overheadTip?: WebPoint | null;
   /** Retained while subsequent moves use overhead-only observations. */
   eyeLevel?: ReferenceObservationDebug;
+  /** Advisory reading about the annotated entrances in the clearance images. */
+  entryAssessment?: {
+    edgeIndex: number;
+    status: 'visible' | 'blocked' | 'unknown';
+  }[];
+  /** A candidate or selected entrance in the full overhead image, normalized to 0–1000. */
+  entryPreview?: {
+    edgeIndex: number;
+    status: 'candidate' | 'selected';
+    target: WebPoint;
+    edge?: [WebPoint, WebPoint];
+  };
+  visionRequest?: { count: number; startedAt?: number };
+  /** Operator-facing summary returned alongside the structured vision reading. */
+  modelSummary?: {
+    text: string;
+    model: string;
+    at: string;
+    request?: number;
+  };
+}
+
+export type CalibrationBatchStage =
+  | 'preparing'
+  | 'locating-reference'
+  | 'transferring'
+  | 'sampling'
+  | 'verifying-screen'
+  | 'awaiting-acceptance'
+  | 'returning'
+  | 'checking-visibility'
+  | 'fitting-boundaries';
+
+/** Current command preview. Image points use full-frame 0–1000 coordinates. */
+export interface CalibrationMotionPreview {
+  kind: 'lift' | 'traverse' | 'lower' | 'approach' | 'sample' | 'return';
+  status: 'preflight' | 'moving';
+  /** Signed planned tip height change in robot coordinates. */
+  heightChangeMm?: number;
+  /** XY projection on the measured screen plane. */
+  overhead?: { from: WebPoint; to: WebPoint };
 }
 
 export interface CalibrationBatchState {
@@ -965,6 +1065,18 @@ export interface CalibrationBatchState {
   toolProfileId?: string;
   samplingMode?: CalibrationBatchSamplingMode;
   automaticReference?: true;
+  /** The operator confirmed the approach, transfer and return paths for this batch. */
+  postponeBoundary?: true;
+  postCalibrationBoundary?: 'pending' | 'verified';
+  postCalibrationBoundaryIssue?:
+    | 'insufficient-evidence'
+    | 'context-changed'
+    | 'camera-unavailable';
+  postCalibrationBoundaryPendingCamera?: 'overhead' | 'side';
+  startedAt?: number;
+  phaseStartedAt?: number;
+  stage?: CalibrationBatchStage;
+  motionPreview?: CalibrationMotionPreview;
   compliantSetupConfirmed?: true;
   usesSharedSafePosition?: true;
   /** Live while the batch searches for the shared Safe Position automatically. */
@@ -1059,6 +1171,18 @@ export interface CalibrationProbeStartCheck {
   overheadTip: WebPoint | null;
   sideTip: WebPoint | null;
   tipError?: string;
+  /** Candidate screen entries in the uncalibrated overhead image, never motion coordinates. */
+  entrancePreview?: {
+    width: number;
+    height: number;
+    screens: {
+      screenId: string;
+      name: string;
+      edgeIndex: number;
+      edge: [WebPoint, WebPoint];
+      target: WebPoint;
+    }[];
+  };
   markerCoverage?: {
     /** Expected marker IDs in clockwise order from the page's top left. */
     fitIds: readonly number[];
@@ -1067,6 +1191,7 @@ export interface CalibrationProbeStartCheck {
   };
 }
 
+/** @deprecated Preview for the legacy pre-calibration camera boundary probe. */
 export interface CalibrationBoundaryPreview {
   path:
     | 'screen-geometry'
@@ -1083,8 +1208,11 @@ export interface CalibrationBoundaryPreview {
 export interface CalibrationBatchPlan {
   cameraId: string;
   version: string;
+  postponeBoundary?: true;
+  motionBlockedReason?: string;
   /** Saved boundary version used to refresh the camera preview. */
   envelopeFingerprint?: string;
+  /** @deprecated Available only in the legacy pre-calibration boundary plan. */
   boundaryPreview?: CalibrationBoundaryPreview;
   screens: {
     screenId: string;
@@ -1092,6 +1220,7 @@ export interface CalibrationBatchPlan {
     calibrated: boolean;
     cameraMappingChanged?: boolean;
     startsHere: boolean;
+    expectedEntryMm?: WebPoint;
     expectedCenterMm?: WebPoint;
     expectedSource?: 'calibration' | 'estimate';
   }[];

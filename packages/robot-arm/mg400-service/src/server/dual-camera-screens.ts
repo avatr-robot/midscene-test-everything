@@ -157,11 +157,17 @@ export class DualCameraScreens {
     } else {
       let planOrder: string[] = [];
       try {
-        planOrder = (await this.devices.batch.plan(overheadId)).screens.map(
-          (screen) => screen.screenId,
+        const plan = await this.devices.batch.plan(
+          overheadId,
+          undefined,
+          true,
+          {
+            previewOnly: true,
+          },
         );
+        planOrder = plan.screens.map((screen) => screen.screenId);
       } catch {
-        // Installation teaching is not required for camera-only focus setup.
+        // Fall back to camera screen order if a batch plan is unavailable.
       }
       ordered = eyeLevelFocusOrder(screens, planOrder);
     }

@@ -70,7 +70,7 @@ import {
   scale,
   within,
 } from '../domain.js';
-import type { RobotArmRuntime } from '../runtime.js';
+import type { BoundaryPoseObserver, RobotArmRuntime } from '../runtime.js';
 import {
   MIN_PROBE_REUSE_SAMPLES,
   type ProbeObservation,
@@ -118,15 +118,27 @@ import { knownScreenTravelHeight, pageOrderedQuad } from './screen-position.js';
 import { CalibrationSetup, calibrationGeometryKey } from './setup.js';
 import { SAMPLED_SURFACE_LIMIT_MM } from './surface.js';
 import {
+  type BatchMotionPreviewCallback,
   insideTaughtTravelSpace,
   moveToTaughtPosition,
+  reportBatchMotionPreview,
+  reportBatchMotionSegment,
 } from './taught-position.js';
 import { assertSafeObservation } from './verification/safe-position.js';
 import {
+  type ReferenceEntryTrackingHint,
+  type ReferenceLocalTrackingHint,
   type ReferenceQuality,
+  type ScreenEntryAdvice,
+  type VisualEntryProjection,
   type VisualReferenceStep,
   findVisualReference,
 } from './visual-reference.js';
+
+export type {
+  BatchMotionPreview,
+  BatchMotionPreviewCallback,
+} from './taught-position.js';
 
 const log = getDebug('robot-arm:web-calibration', { console: true });
 const debug = getDebug('robot-arm:web-calibration');
@@ -276,6 +288,8 @@ export interface ReferenceLandingCheck {
   >;
   /** Physical screen size, used to bound the uncompensated hover parallax. */
   screenMm?: { widthMm: number; heightMm: number };
+  localTracking?: ReferenceLocalTrackingHint;
+  entryTracking?: ReferenceEntryTrackingHint;
 }
 
 export interface ReferenceInspection {
@@ -317,6 +331,12 @@ export interface ReferenceInspection {
 
 export interface ReferencePositioningOptions {
   bootstrap?: boolean;
+  /** Enable the server's shadow or verified single-step local observation. */
+  localReferenceTracking?: boolean;
+  /** Optional page-edge advisory for the postponed batch: top, right, bottom, left. */
+  preferredEntryEdge?: () => number | undefined;
+  blockedEntryEdges?: () => readonly number[];
+  onEntry?: ScreenEntryAdvice['onEntry'];
   readModelRequestCount?: () => number;
   onMarkerProbeShadow?: (summary: CalibrationMarkerProbeShadowSummary) => void;
   onPhase?: (phase: CalibrationReferencePhase) => void;
@@ -338,11 +358,49 @@ export interface ReferencePositioningOptions {
 }
 
 export interface ReferenceCameraWitness {
-  envelopeId: string;
+  /** Present when the reference already has a compatible camera envelope. */
+  envelopeId?: string;
   sideCameraId: string;
   frames: NonNullable<ReferenceInspection['cameraFrames']>;
   sample: StereoCameraSample;
+  pose?: CartesianPose;
+  capture?: {
+    attemptId: string;
+    at: number;
+    category: 'reference-clearance' | 'reference-landing';
+  };
 }
+
+type ReferenceWitnessPose = ReferenceCameraWitness & { pose: CartesianPose };
+
+const REFERENCE_WITNESS_LIMIT = 8;
+
+function distributedReferenceWitnesses(candidates: ReferenceWitnessPose[]) {
+  if (candidates.length <= REFERENCE_WITNESS_LIMIT) return candidates;
+  const tip = (item: ReferenceWitnessPose) => item.sample.tip;
+  const selected = candidates.slice(0, 1);
+  const remaining = candidates.slice(1);
+  while (selected.length < REFERENCE_WITNESS_LIMIT) {
+    const separation = (item: ReferenceWitnessPose) => {
+      const { x, y, z } = tip(item);
+      return Math.min(
+        ...selected.map((other) => {
+          const reference = tip(other);
+          return Math.hypot(
+            x - reference.x,
+            y - reference.y,
+            2 * (z - reference.z),
+          );
+        }),
+      );
+    };
+    remaining.sort((a, b) => separation(b) - separation(a));
+    selected.push(remaining.shift()!);
+  }
+  return candidates.filter((item) => selected.includes(item));
+}
+
+export type { BoundaryPoseObserver } from '../runtime.js';
 
 /** Coordinates an explicit calibration task; setup and phone requests have independent lifetimes. */
 export class CalibrationWorkflow {
@@ -455,6 +513,10 @@ export class CalibrationWorkflow {
     this.receivingTarget = undefined;
     this.batchTravelTipZMm = undefined;
     this.batchParking = undefined;
+    this.setBatchMotionPreview();
+    this.setBatchBoundaryPose();
+    this.boundaryPostponedBatchId = undefined;
+    this.geometricTransferAttempt = undefined;
     this.phoneHome = false;
     this.changed();
   }
@@ -1564,6 +1626,8 @@ export class CalibrationWorkflow {
     }
   }
   private batchAttempt?: string;
+  private boundaryPostponedBatchId?: string;
+  private geometricTransferAttempt?: string;
   private fixedFirstProbe = false;
   async create(
     options: {
@@ -1591,6 +1655,7 @@ export class CalibrationWorkflow {
       this.beginTask(mapping);
       this.state!.drawLogo = options.drawLogo;
       this.batchAttempt = options.batch ? this.state!.id : undefined;
+      this.boundaryPostponedBatchId = undefined;
       this.fixedFirstProbe = false;
       const teaching = this.runtime.profileStore.installationTeaching(
         this.input!,
@@ -1638,6 +1703,7 @@ export class CalibrationWorkflow {
     this.input = this.configuration.inputSnapshot();
     this.geometryKey = this.currentGeometryKey();
     this.measurements = undefined;
+    this.geometricTransferAttempt = undefined;
     this.fittedGeometry = undefined;
     this.automaticEvidence = undefined;
     this.persistedCalibrationId = undefined;
@@ -2373,6 +2439,7 @@ export class CalibrationWorkflow {
     const input = this.input!;
     if (
       s.bootstrap !== true &&
+      !this.usesGeometricBatchTransfer(s) &&
       this.runtime.profileStore.getTool(input.toolProfileId).contactFrame ===
         'flange' &&
       (!s.teachingId ||
@@ -2953,6 +3020,7 @@ export class CalibrationWorkflow {
         else s.cameraBoundaryPosition = pose;
         s.stage = 'ready';
       } else {
+        this.geometricTransferAttempt = undefined;
         s.referencePosition = pose;
         s.stage = 'ready';
       }
@@ -3520,8 +3588,39 @@ export class CalibrationWorkflow {
     this.measurements = measurements;
     if (checkpoint && this.phone.connected())
       measurements.receive(this.phone.update!);
+    const postponeBoundaryBatchId = this.boundaryPostponedBatchId;
+    const geometricTransfer = this.usesGeometricBatchTransfer(s);
+    const onMotionPreview = this.batchMotionPreview;
+    const boundaryPose = this.batchBoundaryPose;
+    const onBoundaryPose: BoundaryPoseObserver | undefined =
+      postponeBoundaryBatchId && boundaryPose?.attemptId === s.id
+        ? async (pose, signal, phase) => {
+            if (
+              signal.aborted ||
+              this.state !== s ||
+              s.stage !== 'collecting' ||
+              this.boundaryPostponedBatchId !== postponeBoundaryBatchId ||
+              this.batchBoundaryPose !== boundaryPose
+            )
+              return;
+            try {
+              return await boundaryPose.observe(
+                structuredClone(pose),
+                signal,
+                phase,
+              );
+            } catch (error) {
+              if (!signal.aborted)
+                debug(
+                  `Boundary pose evidence unavailable: ${errorText(error)}`,
+                );
+            }
+          }
+        : undefined;
     const collectionInput = {
       ...input,
+      postponeBoundaryBatchId,
+      onBoundaryPose: geometricTransfer ? onBoundaryPose : undefined,
       onPayloadRecheck: (waiting: boolean) => {
         s.recheckingPayload = waiting || undefined;
         this.changed();
@@ -3563,7 +3662,10 @@ export class CalibrationWorkflow {
             {
               attemptId: s.id,
               direction: reason,
-              allowDirect: allowDirectTravel,
+              allowDirect:
+                allowDirectTravel ||
+                (geometricTransfer && reason === 'approach'),
+              onMotionPreview,
             },
           );
         } catch (error) {
@@ -3577,9 +3679,26 @@ export class CalibrationWorkflow {
           this.changed();
         }
       };
-      if (teaching && !checkpoint?.direction.length)
-        await travelToReference('approach');
+      if (!checkpoint?.direction.length) {
+        if (geometricTransfer || (teaching && !postponeBoundaryBatchId))
+          await travelToReference('approach');
+        else if (postponeBoundaryBatchId) {
+          const current = await host.read();
+          if (
+            distance(current.positionMm, reference.positionMm) >
+              REFERENCE_POSITION_TOLERANCE_MM ||
+            quaternionDistance(current.orientation, reference.orientation) >
+              REFERENCE_ORIENTATION_TOLERANCE_RAD
+          )
+            throw new RobotArmError(
+              'NOT_READY',
+              'The robot moved after the reference positioning check.',
+              409,
+            );
+        }
+      }
       let lastMoveConfirmed = false;
+      let samplingPose: CartesianPose | undefined;
       const checkCollecting = () => {
         host.check();
         if (s.stage !== 'collecting')
@@ -3602,11 +3721,47 @@ export class CalibrationWorkflow {
           {
             ...host,
             check: checkCollecting,
+            read: async () => {
+              samplingPose = await host.read();
+              return samplingPose;
+            },
+            preflight: async (poses, options) => {
+              const [target] = poses;
+              if (!samplingPose || !target || !onMotionPreview)
+                return host.preflight(poses, options);
+              reportBatchMotionSegment(
+                onMotionPreview,
+                'sample',
+                'preflight',
+                samplingPose,
+                target,
+                tool.offsetMm,
+              );
+              try {
+                await host.preflight(poses, options);
+              } finally {
+                reportBatchMotionPreview(onMotionPreview);
+              }
+            },
             move: async (pose, options) => {
               lastMoveConfirmed = false;
-              const actual = await host.move(pose, options);
-              lastMoveConfirmed = true;
-              return actual;
+              if (samplingPose)
+                reportBatchMotionSegment(
+                  onMotionPreview,
+                  'sample',
+                  'moving',
+                  samplingPose,
+                  pose,
+                  tool.offsetMm,
+                );
+              try {
+                const actual = await host.move(pose, options);
+                samplingPose = actual;
+                lastMoveConfirmed = true;
+                return actual;
+              } finally {
+                reportBatchMotionPreview(onMotionPreview);
+              }
             },
           },
           reference,
@@ -3629,8 +3784,14 @@ export class CalibrationWorkflow {
                 ? contactPoint(teaching.referencePose, tool.offsetMm).z
                 : Number.NEGATIVE_INFINITY,
               this.batchTravelTipZMm ?? Number.NEGATIVE_INFINITY,
+              postponeBoundaryBatchId
+                ? contactPoint(reference, tool.offsetMm).z
+                : Number.NEGATIVE_INFINITY,
             ),
             onTiming: trackTiming,
+            onBoundaryLift: onBoundaryPose
+              ? (pose) => onBoundaryPose(pose, host.signal, 'lift')
+              : undefined,
             screen: {
               ...input.motion!,
               id: s.id,
@@ -3979,6 +4140,7 @@ export class CalibrationWorkflow {
       markerWaitMs: number;
       timing: ReadonlyMap<string, { count: number; ms: number }>;
       steps: readonly VisualReferenceStep[];
+      entryProjections: readonly VisualEntryProjection[];
       /** How much the recorded reference pose is worth, when one was recorded. */
       quality?: ReferenceQuality;
       /** Set when the search threw; a slow failure and a slow success differ. */
@@ -4010,6 +4172,9 @@ export class CalibrationWorkflow {
             { count: entry.count, ms: Math.round(entry.ms) },
           ]),
         ),
+        ...(reading.entryProjections.length && {
+          entryProjections: reading.entryProjections,
+        }),
         servo: {
           errorSpace: bootstrap ? 'page' : 'overhead-image',
           steps: reading.steps.length,
@@ -4028,6 +4193,8 @@ export class CalibrationWorkflow {
           error: step.error,
           rangeError: step.rangeError,
           evidence: step.evidence,
+          distanceMm: step.distanceMm,
+          adaptiveStage: step.adaptiveStage,
         })),
       })}`,
     );
@@ -4375,7 +4542,6 @@ export class CalibrationWorkflow {
     options: ReferencePositioningOptions = {},
   ) {
     const { onPhase } = options;
-    const bootstrap = options.bootstrap === true;
     const s = this.require(id);
     if (
       s.stage !== 'ready' ||
@@ -4391,7 +4557,14 @@ export class CalibrationWorkflow {
         409,
       );
 
-    const input = this.input!;
+    const postponeBoundaryBatchId = batch
+      ? this.boundaryPostponedBatchId
+      : undefined;
+    const bootstrap = options.bootstrap === true || !!postponeBoundaryBatchId;
+    const onMotionPreview = postponeBoundaryBatchId
+      ? this.batchMotionPreview
+      : undefined;
+    const input = { ...this.input!, postponeBoundaryBatchId };
     const store = this.runtime.profileStore;
     const tool = store.getTool(input.toolProfileId);
     if (
@@ -4497,7 +4670,11 @@ export class CalibrationWorkflow {
     const referenceStarted = performance.now();
     const referenceTiming = new Map<string, { count: number; ms: number }>();
     const referenceSteps: VisualReferenceStep[] = [];
-    const referenceCameraWitnesses: ReferenceCameraWitness[] = [];
+    const entryProjections: VisualEntryProjection[] = [];
+    const witnessPosesByEnvelope = new Map<
+      string | undefined,
+      ReferenceWitnessPose[]
+    >();
     let markerWaitMs = 0;
     let referenceFailure: { code: string; message: string } | undefined;
     let referenceQuality: ReferenceQuality | undefined;
@@ -4564,22 +4741,27 @@ export class CalibrationWorkflow {
               409,
             );
         };
-        let witnessEnvelopeId: string | undefined;
-        const witnessPoses: CartesianPose[] = [];
+        let witnessEnvelopeId = bootstrap
+          ? undefined
+          : store.installationEnvelope(input)?.id;
+        let samplingCameraEnvelope = false;
         const collectCameraWitness = async (
           inspection: ReferenceInspection,
           pose: CartesianPose | undefined,
         ) => {
           const sideCameraId = options.sideCameraId;
           const frames = inspection.cameraFrames;
+          const witnessPoses =
+            witnessPosesByEnvelope.get(witnessEnvelopeId) ?? [];
           if (
             !options.onReferenceCameraWitness ||
-            !witnessEnvelopeId ||
+            samplingCameraEnvelope ||
             !sideCameraId ||
             !frames ||
             !pose ||
-            witnessPoses.length >= 8 ||
-            witnessPoses.some((samplePose) => near(pose, samplePose))
+            (!postponeBoundaryBatchId &&
+              witnessPoses.length >= REFERENCE_WITNESS_LIMIT) ||
+            witnessPoses.some((sample) => near(pose, sample.pose))
           )
             return;
 
@@ -4607,17 +4789,35 @@ export class CalibrationWorkflow {
           } catch {
             return;
           }
-          witnessPoses.push(actual);
-          referenceCameraWitnesses.push({
-            envelopeId: witnessEnvelopeId,
+          const capturedAt = inspection.timing?.capturedAt;
+          const witness: ReferenceWitnessPose = {
+            pose: actual,
+            ...(witnessEnvelopeId && { envelopeId: witnessEnvelopeId }),
             sideCameraId,
             frames,
+            capture:
+              capturedAt === undefined
+                ? undefined
+                : {
+                    attemptId: s.id,
+                    at: capturedAt,
+                    category: probe
+                      ? 'reference-clearance'
+                      : 'reference-landing',
+                  },
             sample: {
               tip: contactPoint(actual, tool.offsetMm),
               overhead,
               side,
             },
-          });
+          };
+          const candidates = [...witnessPoses, witness];
+          witnessPosesByEnvelope.set(
+            witnessEnvelopeId,
+            postponeBoundaryBatchId
+              ? distributedReferenceWitnesses(candidates)
+              : candidates,
+          );
         };
         const inspect = async (
           centered: boolean,
@@ -4627,7 +4827,14 @@ export class CalibrationWorkflow {
         ) => {
           assertMarkers();
           const recoverVision = options.onVisionFailure;
-          const observationPose = recoverVision ? await host.read() : undefined;
+          const observationPose = recoverVision
+            ? await host.read()
+            : !tipOnly &&
+                !samplingCameraEnvelope &&
+                options.onReferenceCameraWitness &&
+                options.sideCameraId
+              ? await host.read().catch(() => undefined)
+              : undefined;
           assertMarkers();
           const started = performance.now();
           const observeCurrent = () =>
@@ -4695,10 +4902,12 @@ export class CalibrationWorkflow {
             timeReference('capture', inspection.timing.captureMs);
             timeReference('verify', inspection.timing.verifyMs);
           }
-          await collectCameraWitness(inspection, observationPose);
+          if (!inspection.landing?.localTracking)
+            await collectCameraWitness(inspection, observationPose);
           checkCameras = inspection.check;
           assertMarkers();
-          options.onVisionReadSucceeded?.();
+          if (!inspection.landing?.localTracking)
+            options.onVisionReadSucceeded?.();
           return inspection;
         };
         const start = await this.runtime.assertCalibrationMotionReady(
@@ -4765,11 +4974,13 @@ export class CalibrationWorkflow {
             beforeSubmit: () => {
               assertMarkers();
               checkCameras?.();
+              options?.beforeSubmit?.();
             },
             maximumPositionErrorMm: REFERENCE_POSITION_TOLERANCE_MM,
           });
         let searchStart = start;
         let measuredApproach: ReturnType<typeof probeReferenceApproach>;
+        let screenEntry: ScreenEntryAdvice | undefined;
         if (bootstrap) {
           const currentReading = <T extends Pick<ReferenceInspection, 'check'>>(
             view: T,
@@ -4943,16 +5154,37 @@ export class CalibrationWorkflow {
                 409,
               );
             await assertSearchPose();
-            await preflight([target], travelOptions);
-            onPhase?.('lifting');
-            const actual = await moveForEnvelope(target, {
-              ...travelOptions,
-              referenceTravel: {
-                attemptId: s.id,
-                direction: 'approach',
-                leg: 'lift',
-              },
-            });
+            let actual: CartesianPose | undefined;
+            try {
+              reportBatchMotionSegment(
+                onMotionPreview,
+                'lift',
+                'preflight',
+                before,
+                target,
+                tool.offsetMm,
+              );
+              await preflight([target], travelOptions);
+              onPhase?.('lifting');
+              reportBatchMotionSegment(
+                onMotionPreview,
+                'lift',
+                'moving',
+                before,
+                target,
+                tool.offsetMm,
+              );
+              actual = await moveForEnvelope(target, {
+                ...travelOptions,
+                referenceTravel: {
+                  attemptId: s.id,
+                  direction: 'approach',
+                  leg: 'lift',
+                },
+              });
+            } finally {
+              reportBatchMotionPreview(onMotionPreview);
+            }
             if (!actual)
               throw new RobotArmError(
                 'NOT_READY',
@@ -5130,8 +5362,13 @@ export class CalibrationWorkflow {
             phase = next;
             phaseStarted = now;
           };
-          let path: 'stored-envelope' | 'fixed-camera' | 'full-probe' =
-            'full-probe';
+          let path:
+            | 'stored-envelope'
+            | 'fixed-camera'
+            | 'full-probe'
+            | 'postponed' = postponeBoundaryBatchId
+            ? 'postponed'
+            : 'full-probe';
           let failure: string | undefined;
           let probeReason: unknown;
           let vendorCode: unknown;
@@ -5152,7 +5389,7 @@ export class CalibrationWorkflow {
           let clearanceReused = false;
           let clearanceReferenceRetained = false;
           let measuredEnvelope: InstallationEnvelope | undefined;
-          const measureBoundary = this.runtime.withProbeWindow(async () => {
+          const measureBoundary = async () => {
             if (
               savedProbe?.screenIds?.length &&
               savedProbe.screenIds.every(
@@ -5511,6 +5748,7 @@ export class CalibrationWorkflow {
               let preferComparison = clearanceReferenceRetained;
               setPhase('probe');
               onPhase?.('probing-camera-sides');
+              samplingCameraEnvelope = true;
               const probe = await this.probeCameraEnvelope({
                 probeStart,
                 startMarkerAudit: (audit) => {
@@ -5606,6 +5844,7 @@ export class CalibrationWorkflow {
                 },
                 measure: measureEnvelope,
               });
+              samplingCameraEnvelope = false;
               attempts = probe.attempts;
               rejectedPreflights = probe.rejectedPreflights;
               supplementalSamples = probe.supplementalSamples;
@@ -5625,9 +5864,21 @@ export class CalibrationWorkflow {
                 options.sideCameraId,
               );
             }
-          });
+          };
           try {
-            await measureBoundary;
+            if (postponeBoundaryBatchId) {
+              setPhase('clearance');
+              const clearance = await prepareClearance();
+              await assertSearchPose();
+              clearance.check();
+              screenEntry = {
+                preferredEdge: options.preferredEntryEdge?.(),
+                blockedEdges: options.blockedEntryEdges?.(),
+                onEntry: options.onEntry,
+              };
+              measuredEnvelope = savedProbe;
+              envelopeReuseCheck = 'postponed';
+            } else await this.runtime.withProbeWindow(measureBoundary);
           } catch (error) {
             const armError = isRobotArmError(error) ? error : undefined;
             const code = armError?.code ?? 'UNEXPECTED_FAILURE';
@@ -5667,7 +5918,12 @@ export class CalibrationWorkflow {
                     { count, ms: Math.round(ms) },
                   ]),
                 ),
-                moves: timings.get('move')?.count ?? 0,
+                moves: postponeBoundaryBatchId
+                  ? 0
+                  : (timings.get('move')?.count ?? 0),
+                ...(postponeBoundaryBatchId && {
+                  clearanceLifts: timings.get('move')?.count ?? 0,
+                }),
                 attempts,
                 rejectedPreflights,
                 supplementalSamples,
@@ -5707,7 +5963,7 @@ export class CalibrationWorkflow {
             }
           }
           witnessEnvelopeId = measuredEnvelope?.id;
-          searchStart = await host.read();
+          if (!postponeBoundaryBatchId) searchStart = await host.read();
         }
         let expected = target;
         if ('outline' in saved) {
@@ -5718,6 +5974,8 @@ export class CalibrationWorkflow {
               searchStart.orientation,
               tool.offsetMm,
             ).positionMm,
+            project: (pose: CartesianPose) =>
+              approach.project(contactPoint(pose, tool.offsetMm)),
             canSee: (pose: CartesianPose) => {
               const tip = contactPoint(pose, tool.offsetMm);
               const images = approach.project(tip);
@@ -5738,6 +5996,8 @@ export class CalibrationWorkflow {
             ...(bootstrap
               ? {
                   coarseApproach,
+                  screenEntry,
+                  localReferenceTracking: options.localReferenceTracking,
                   observeLanding: async (check: ReferenceLandingCheck) => {
                     const { detail, confirmHover } = check;
                     onPhase?.(
@@ -5745,7 +6005,9 @@ export class CalibrationWorkflow {
                         ? 'rechecking-landing'
                         : confirmHover
                           ? 'checking-hover'
-                          : 'locating-landing',
+                          : check.localTracking
+                            ? 'tracking-landing'
+                            : 'locating-landing',
                     );
                     const view = await inspect(
                       confirmHover,
@@ -5783,8 +6045,10 @@ export class CalibrationWorkflow {
                       capturedAt,
                       hovering: view.hovering === true,
                       mappingEpoch: landing?.mappingEpoch,
+                      mappingUpgradeFromEpoch: landing?.mappingUpgradeFromEpoch,
                       predictionRadius: landing?.predictionRadius,
                       measurementRadius: landing?.measurementRadius,
+                      degraded: landing?.degraded,
                       sigma: landing?.sigma,
                       biasBound: landing?.biasBound,
                       evidence: landing?.evidence,
@@ -5800,6 +6064,9 @@ export class CalibrationWorkflow {
                         : undefined,
                       axes: landing?.axes,
                       recoveryClear: landing?.recoveryClear,
+                      localTracking: landing?.localTracking,
+                      localTrackingValidUntil: landing?.localTrackingValidUntil,
+                      viewUnclear: landing?.issue === 'unclear-view',
                       images: {
                         overhead: landing?.overhead,
                         side: landing?.side,
@@ -5842,6 +6109,11 @@ export class CalibrationWorkflow {
                   },
                 }),
             onStep: (step) => referenceSteps.push(step),
+            adaptiveApproach: Boolean(postponeBoundaryBatchId),
+            ...(postponeBoundaryBatchId && {
+              onEntryProjection: (projection: VisualEntryProjection) =>
+                entryProjections.push(projection),
+            }),
             canMove: (pose) =>
               (!workspace || within(pose.positionMm, workspace)) &&
               (bootstrap ||
@@ -5850,30 +6122,74 @@ export class CalibrationWorkflow {
                   teaching!,
                   minimumReferenceZ,
                 )),
-            move: async (pose, from) => {
+            move: async (pose, from, beforeSubmit, adaptive) => {
               const options = {
                 speed: motion.actionSpeed,
                 acceleration: motion.actionAcceleration,
               };
               assertMarkers();
-              if (!near(await host.read(), from))
+              const current = await host.read();
+              if (!near(current, from))
                 throw new RobotArmError(
                   'NOT_READY',
                   'The robot moved after the reference positioning check.',
                   409,
                 );
-              await host.preflight([pose], options);
-              onPhase?.('moving');
-              const started = performance.now();
-              const actual = await move(pose, options);
-              if (!actual)
-                throw new RobotArmError(
-                  'NOT_READY',
-                  'The robot did not settle at the screen reference.',
-                  409,
+              try {
+                if (adaptive) checkCameras?.();
+                reportBatchMotionSegment(
+                  onMotionPreview,
+                  'approach',
+                  'preflight',
+                  current,
+                  pose,
+                  tool.offsetMm,
                 );
-              timeReference('horizontalMove', performance.now() - started);
-              return actual;
+                try {
+                  await host.preflight([pose], options);
+                } catch (error) {
+                  // Only a definite geometric rejection from this read-only
+                  // preflight can fall back to the shorter move.
+                  if (
+                    adaptive &&
+                    isRobotArmError(error) &&
+                    (error.code === 'UNREACHABLE_TARGET' ||
+                      error.code === 'OUT_OF_RANGE' ||
+                      error.code === 'CAMERA_BOUNDARY_EXCEEDED')
+                  )
+                    throw new RobotArmError(
+                      error.code,
+                      error.message,
+                      error.status,
+                      {
+                        ...error.details,
+                        referenceAdaptivePreflightRejected: true,
+                      },
+                    );
+                  throw error;
+                }
+                onPhase?.('moving');
+                reportBatchMotionSegment(
+                  onMotionPreview,
+                  'approach',
+                  'moving',
+                  current,
+                  pose,
+                  tool.offsetMm,
+                );
+                const started = performance.now();
+                const actual = await move(pose, { ...options, beforeSubmit });
+                if (!actual)
+                  throw new RobotArmError(
+                    'NOT_READY',
+                    'The robot did not settle at the screen reference.',
+                    409,
+                  );
+                timeReference('horizontalMove', performance.now() - started);
+                return actual;
+              } finally {
+                reportBatchMotionPreview(onMotionPreview);
+              }
             },
           });
         } else if (target && center) {
@@ -5943,9 +6259,11 @@ export class CalibrationWorkflow {
       if (signal.aborted) cancel();
       const actual = await task;
       check();
+      this.geometricTransferAttempt = undefined;
       s.referencePosition = actual;
-      for (const witness of referenceCameraWitnesses)
-        options.onReferenceCameraWitness?.(witness);
+      for (const witnesses of witnessPosesByEnvelope.values())
+        for (const witness of witnesses)
+          options.onReferenceCameraWitness?.(witness);
       s.bootstrap = bootstrap || undefined;
       this.fixedFirstProbe = 'outline' in saved;
       aligned = true;
@@ -5966,6 +6284,7 @@ export class CalibrationWorkflow {
         markerWaitMs,
         timing: referenceTiming,
         steps: referenceSteps,
+        entryProjections,
         quality: referenceQuality,
         failure: referenceFailure,
       });
@@ -5976,7 +6295,7 @@ export class CalibrationWorkflow {
   }
   setBatchReference(
     pose: CartesianPose,
-    options: { bootstrap?: boolean } = {},
+    options: { bootstrap?: boolean; geometricTransfer?: true } = {},
   ) {
     const state = this.require();
     if (state.stage !== 'ready' || this.capture)
@@ -5985,9 +6304,24 @@ export class CalibrationWorkflow {
         'Finish the current operation before confirming placement',
         409,
       );
+    if (
+      options.geometricTransfer &&
+      (!this.boundaryPostponedBatchId || this.batchAttempt !== state.id)
+    )
+      throw new RobotArmError(
+        'INVALID_STAGE',
+        'Geometric transfer requires a current batch with postponed camera boundaries.',
+        409,
+      );
     assertPose(pose);
+    this.geometricTransferAttempt = options.geometricTransfer
+      ? state.id
+      : undefined;
     state.referencePosition = structuredClone(pose);
-    if (options.bootstrap && this.batchAttempt === state.id) {
+    if (options.geometricTransfer) {
+      state.bootstrap = undefined;
+      this.fixedFirstProbe = false;
+    } else if (options.bootstrap && this.batchAttempt === state.id) {
       state.bootstrap = true;
       this.fixedFirstProbe = true;
     }
@@ -5995,8 +6329,46 @@ export class CalibrationWorkflow {
   }
   private batchTravelTipZMm?: number;
   private batchParking?: string;
+  private batchMotionPreview?: BatchMotionPreviewCallback;
+  private batchBoundaryPose?: {
+    attemptId: string;
+    observe: BoundaryPoseObserver;
+  };
+  setBatchMotionPreview(callback?: BatchMotionPreviewCallback) {
+    if (callback === this.batchMotionPreview) return;
+    reportBatchMotionPreview(this.batchMotionPreview);
+    this.batchMotionPreview = callback;
+  }
+  setBatchBoundaryPose(observe?: BoundaryPoseObserver) {
+    this.batchBoundaryPose =
+      observe && this.state && this.batchAttempt === this.state.id
+        ? { attemptId: this.state.id, observe }
+        : undefined;
+  }
   setBatchParking(batchId?: string) {
     this.batchParking = batchId;
+  }
+
+  /** Set by the batch owner after this attempt has been created. */
+  setBoundaryPostponedBatch(batchId?: string) {
+    if (
+      batchId !== undefined &&
+      (!this.batchAttempt || this.batchAttempt !== this.state?.id)
+    )
+      throw new RobotArmError(
+        'INVALID_STAGE',
+        'A current batch attempt is required to postpone camera boundary calibration.',
+        409,
+      );
+    if (batchId !== this.boundaryPostponedBatchId)
+      this.geometricTransferAttempt = undefined;
+    this.boundaryPostponedBatchId = batchId;
+  }
+  private usesGeometricBatchTransfer(state: SessionState) {
+    return (
+      this.boundaryPostponedBatchId !== undefined &&
+      this.geometricTransferAttempt === state.id
+    );
   }
   private visibilityVerifier() {
     if (this.batchParking) return undefined;

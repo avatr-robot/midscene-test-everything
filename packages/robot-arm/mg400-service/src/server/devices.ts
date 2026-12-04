@@ -457,6 +457,7 @@ export class PlaygroundDevices {
         },
         basePath: `/api/devices/${encodeURIComponent(id)}/calibration`,
         phoneLinks: () => this.phoneLinks(token),
+        phoneBatchProgress: () => this.batch.phoneProgress(id),
       });
       try {
         await host.prepare();
