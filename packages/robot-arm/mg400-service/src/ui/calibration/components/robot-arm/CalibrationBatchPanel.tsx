@@ -2,12 +2,15 @@ import type {
   CalibrationBatchCommand,
   CalibrationBatchPlan,
   CalibrationBatchState,
+  CalibrationBoundaryPreview,
+  CalibrationMarkerProbeShadowSummary,
   CalibrationQualityReading,
   CalibrationReferenceGuidance,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
 import {
   Alert,
+  App,
   Button,
   Checkbox,
   Modal,
@@ -29,7 +32,10 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { focusEyeLevelCamera } from '../../../cameras';
-import { loadVlmModelSettings } from '../../../components/robot-arm/vlm-model-settings';
+import {
+  loadBackupVlmModelSettings,
+  loadVlmModelSettings,
+} from '../../../components/robot-arm/vlm-model-settings';
 import type { BatchClient as RobotArmApi } from '../../batch-client';
 import { calibrationErrorText, t } from '../../i18n';
 import { batchAnnouncements, speakCalibration } from '../../voice/calibration';
@@ -37,6 +43,122 @@ import { CalibrationQualityWarnings } from './CalibrationQualityWarnings';
 
 const active = (batch: CalibrationBatchState | null | undefined) =>
   Boolean(batch && ['running', 'waiting', 'stopping'].includes(batch.status));
+const boundaryPaths: Record<CalibrationBoundaryPreview['path'], string> = {
+  'screen-geometry': 'First screen will use existing screen geometry',
+  'stored-envelope': 'Saved boundary check planned for the first screen',
+  'fixed-camera':
+    'Camera geometry check and boundary recalculation planned for the first screen',
+  'full-probe': 'Full boundary probe planned for the first screen',
+  'missing-camera': 'Assign an eye-level camera to check the boundary',
+};
+function BoundaryPreview({
+  plan,
+  error,
+}: { plan?: CalibrationBatchPlan; error?: string }) {
+  const preview = plan?.boundaryPreview;
+  const firstScreen = plan?.screens[0];
+  let summary: string;
+  let detail: ReactNode;
+  if (error) {
+    summary = t('Boundary preview unavailable');
+    detail = calibrationErrorText(error);
+  } else if (preview && firstScreen) {
+    summary = t(boundaryPaths[preview.path]);
+    detail = (
+      <>
+        <div>{t('First screen · {0}', [firstScreen.name])}</div>
+        {preview.storedBoundaryReason && (
+          <div>{t(preview.storedBoundaryReason)}</div>
+        )}
+        <div>{t(preview.reason)}</div>
+        {preview.markerProbeCheck === 'pending' && (
+          <div>
+            {t(
+              'The full probe will also check the page markers in both camera views.',
+            )}
+          </div>
+        )}
+        {preview.probeHeights && (
+          <div>
+            {t('Current tip Z {0} mm · Saved probe Z {1} mm', [
+              preview.probeHeights.currentTipZmm.toFixed(1),
+              preview.probeHeights.savedPlanesZmm
+                .map((z) => z.toFixed(1))
+                .join(' / '),
+            ])}
+          </div>
+        )}
+      </>
+    );
+  } else {
+    return null;
+  }
+  return (
+    <details
+      key={firstScreen?.screenId}
+      className={`robot-boundary-preview${error || preview?.path === 'missing-camera' ? ' needs-attention' : ''}`}
+    >
+      <summary>{summary}</summary>
+      <div>{detail}</div>
+    </details>
+  );
+}
+const markerProbeReasons: Record<string, string> = {
+  'incomplete-screen-mappings': 'The full screen group has not been mapped',
+  'capture-changed':
+    'The two-camera capture settings or tool orientation changed',
+  'marker-read-failed': 'Page marker detection failed',
+  'last-marker-frame-unchecked': 'The final camera pair could not be checked',
+  'probe-incomplete': 'The boundary probe ended before the comparison finished',
+  'fixed-camera-reused':
+    'The existing fixed-camera geometry was verified and reused',
+  'waiting-for-markers': 'Waiting for fresh markers in both views',
+  'markers-unavailable':
+    'A usable marker reading is unavailable for this camera pair',
+  'marker-coverage':
+    'The visible markers do not cover enough of the page for an independent check',
+  'marker-fit': 'The marker projection failed the page check',
+  'marker-drift': 'The camera view of the page shifted',
+  'context-changed': 'The camera settings or screen mapping changed',
+  'invalid-observation': 'The camera frame or tip coordinates are unusable',
+  'anchor-coverage': 'Three well-spaced tip positions are needed',
+  'height-changed': 'The tip moved off the probe plane',
+  'awaiting-holdouts': 'Waiting for independent tip positions',
+  'holdout-error': 'The prediction missed an independent tip reading',
+  'unstable-direction': 'The direction toward a camera is unstable',
+  'unstable-screen-projection': 'The projected screen corners are unstable',
+  'unstable-boundary': 'The candidate boundary is unstable',
+  'outside-candidate-envelope':
+    'The measured tip is outside the candidate boundary',
+  'singular-geometry': 'The observed geometry cannot define a projection',
+};
+
+function MarkerProbeNote({
+  result,
+}: { result?: CalibrationMarkerProbeShadowSummary }) {
+  if (!result) return null;
+  const reason = result.reason && markerProbeReasons[result.reason];
+  let message: string;
+  if (result.reason === 'fixed-camera-reused')
+    message = t(markerProbeReasons['fixed-camera-reused']);
+  else if (result.status === 'verified')
+    message = t(
+      'Marker candidate passed local checks. The normal probe determines the boundary.',
+    );
+  else if (result.status === 'candidate')
+    message = t('Marker projection fitted · Independent tip checks {0}/2', [
+      result.holdoutCount ?? 0,
+    ]);
+  else if (result.status === 'rejected')
+    message = t('Marker candidate unavailable · {0}', [
+      t(reason ?? 'The independent checks did not pass'),
+    ]);
+  else
+    message = t('Checking marker geometry · {0}', [
+      t(reason ?? 'Waiting for fresh markers in both views'),
+    ]);
+  return <div className="robot-batch-note">{message}</div>;
+}
 const recoveryLabels: Record<string, string> = {
   'recovering-phone': 'Reconnecting to the calibration page…',
   'retrying-verification': 'Resuming boundary verification…',
@@ -247,6 +369,7 @@ export const CalibrationBatchPanel = forwardRef<
     drawLogo: boolean;
     disabled: boolean;
     onChanged?: () => void | Promise<void>;
+    onBoundaryPreviewChanged?: () => void;
     onActiveChange?: (active: boolean) => void;
     /** Reference positioning progress for the live previews. */
     onReferenceGuidance?: (guidance?: CalibrationReferenceGuidance) => void;
@@ -271,6 +394,7 @@ export const CalibrationBatchPanel = forwardRef<
     drawLogo,
     disabled,
     onChanged,
+    onBoundaryPreviewChanged,
     onActiveChange,
     onReferenceGuidance,
     debugDrawing,
@@ -279,22 +403,57 @@ export const CalibrationBatchPanel = forwardRef<
   },
   ref,
 ) {
+  const { message } = App.useApp();
   const [batch, setBatch] = useState<CalibrationBatchState | null>();
+  const latestBatch = useRef<CalibrationBatchState | null>();
+  const applyBatch = (result: CalibrationBatchState | null) => {
+    const previous = latestBatch.current;
+    if (
+      result &&
+      previous?.id === result.id &&
+      result.revision < previous.revision
+    )
+      return false;
+    latestBatch.current = result;
+    setBatch(result);
+    return true;
+  };
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string>();
   const debug =
     batch?.cameraId === cameraId ? batch?.sharedParkingDebug : undefined;
   const debugging = debug?.status === 'running' || debug?.status === 'stopping';
   const [plan, setPlan] = useState<CalibrationBatchPlan>();
+  const preflight = useRef<AbortController>();
+  const submittingStart = useRef(false);
+  const [isSubmittingStart, setIsSubmittingStart] = useState(false);
+  useEffect(() => () => preflight.current?.abort(), [api, cameraId]);
   const [previewPlan, setPreviewPlan] = useState<{
+    cameraId: string;
     firstScreenId?: string;
-    plan: CalibrationBatchPlan;
+    plan?: CalibrationBatchPlan;
+    error?: string;
   }>();
   const [deletedCalibrations, setDeletedCalibrations] = useState<string[]>([]);
   const [horizontalConfirmed, setHorizontalConfirmed] = useState(false);
   const [manualAcceptance, setManualAcceptance] = useState(false);
-  const latest = useRef({ onChanged, onActiveChange, onReferenceGuidance });
-  latest.current = { onChanged, onActiveChange, onReferenceGuidance };
+  const currentPreviewContext = {
+    api,
+    cameraId,
+    firstScreenId,
+    onChanged,
+    onBoundaryPreviewChanged,
+    onActiveChange,
+    onReferenceGuidance,
+  };
+  const latest = useRef(currentPreviewContext);
+  latest.current = currentPreviewContext;
+  const refreshedPreview = useRef<{
+    api: RobotArmApi;
+    cameraId: string;
+    firstScreenId?: string;
+    envelopeFingerprint?: string;
+  }>();
   const signature = useRef('');
   const guidanceSignature = useRef('');
   const mounted = useRef(true);
@@ -310,9 +469,8 @@ export const CalibrationBatchPanel = forwardRef<
       pending = true;
       try {
         const result = await api.calibrationBatch();
-        if (disposed) return;
+        if (disposed || !applyBatch(result)) return;
         announce(result);
-        setBatch(result);
         latest.current.onActiveChange?.(
           active(result) ||
             result?.sharedParkingDebug?.status === 'running' ||
@@ -358,28 +516,64 @@ export const CalibrationBatchPanel = forwardRef<
     )
       return;
     let disposed = false;
+    let loading = false;
     const load = () => {
-      void api.calibrationBatchPlan(cameraId, firstScreenId).then(
-        (next) => {
-          if (disposed) return;
-          setPreviewPlan({ firstScreenId, plan: next });
-          const first = next.screens[0];
-          if (!first || focusedPlanCamera.current === cameraId) return;
-          focusedPlanCamera.current = cameraId;
-          void focusEyeLevelCamera(cameraId, first.screenId, true).catch(
-            (cause) => {
-              focusedPlanCamera.current = undefined;
-              if (!disposed)
-                setError(
-                  t('Eye-level focus adjustment failed: {0}', [
-                    describeCause(cause),
-                  ]),
-                );
-            },
-          );
-        },
-        () => undefined,
-      );
+      if (loading) return;
+      loading = true;
+      void api
+        .calibrationBatchPlan(cameraId, firstScreenId)
+        .then(
+          (next) => {
+            if (
+              disposed ||
+              latest.current.api !== api ||
+              latest.current.cameraId !== cameraId ||
+              latest.current.firstScreenId !== firstScreenId
+            )
+              return;
+            setPreviewPlan({ cameraId, firstScreenId, plan: next });
+            const refreshed = refreshedPreview.current;
+            if (
+              refreshed?.api !== api ||
+              refreshed.cameraId !== cameraId ||
+              refreshed.firstScreenId !== firstScreenId ||
+              refreshed.envelopeFingerprint !== next.envelopeFingerprint
+            ) {
+              refreshedPreview.current = {
+                api,
+                cameraId,
+                firstScreenId,
+                envelopeFingerprint: next.envelopeFingerprint,
+              };
+              latest.current.onBoundaryPreviewChanged?.();
+            }
+            const first = next.screens[0];
+            if (!first || focusedPlanCamera.current === cameraId) return;
+            focusedPlanCamera.current = cameraId;
+            void focusEyeLevelCamera(cameraId, first.screenId, true).catch(
+              (cause) => {
+                focusedPlanCamera.current = undefined;
+                if (!disposed)
+                  setError(
+                    t('Eye-level focus adjustment failed: {0}', [
+                      describeCause(cause),
+                    ]),
+                  );
+              },
+            );
+          },
+          (cause) => {
+            if (!disposed)
+              setPreviewPlan({
+                cameraId,
+                firstScreenId,
+                error: describeCause(cause),
+              });
+          },
+        )
+        .finally(() => {
+          loading = false;
+        });
     };
     load();
     const timer = setInterval(load, 5000);
@@ -394,8 +588,9 @@ export const CalibrationBatchPanel = forwardRef<
     try {
       await work();
       if (mounted.current) {
-        setBatch(await api.calibrationBatch());
-        await latest.current.onChanged?.();
+        const result = await api.calibrationBatch();
+        if (mounted.current && applyBatch(result))
+          await latest.current.onChanged?.();
       }
     } catch (cause) {
       if (mounted.current) setError(describeCause(cause));
@@ -422,8 +617,14 @@ export const CalibrationBatchPanel = forwardRef<
     }),
     [disabled, working, debugging, cameraId, firstScreenId],
   );
+  const closePlan = () => {
+    if (submittingStart.current) return;
+    preflight.current?.abort();
+    setPlan(undefined);
+  };
   const start = () =>
     void perform(async () => {
+      if (preflight.current) return;
       if (!plan || !cameraId)
         throw new Error(
           t('Review the calibration plan again before starting.'),
@@ -431,22 +632,63 @@ export const CalibrationBatchPanel = forwardRef<
       const referenceModel = loadVlmModelSettings();
       if (!referenceModel)
         throw new Error(t('Complete the VLM model settings first.'));
-      // Verify the model end to end before the batch owns the workstation.
-      await api.checkReferenceModel(referenceModel);
-      speakCalibration('batchNext', 2);
-      await api.startCalibrationBatch({
-        planVersion: plan.version,
-        cameraId,
-        firstScreenId,
-        auto: true,
-        horizontalConfirmed: true,
-        compliantSetupConfirmed: true,
-        samplingMode: 'slide',
-        drawLogo,
-        referenceModel,
-        ...(manualAcceptance ? { acceptance: 'manual' as const } : {}),
-      });
-      setPlan(undefined);
+      const backup = loadBackupVlmModelSettings();
+      const abort = new AbortController();
+      preflight.current = abort;
+      try {
+        const checked = await api.checkReferenceModel(
+          referenceModel,
+          backup,
+          abort.signal,
+        );
+        if (abort.signal.aborted || !mounted.current) return;
+        if (!checked.ok)
+          throw new Error(
+            t(
+              'Both models failed their checks. Primary model {0} Backup model {1}',
+              [
+                calibrationErrorText(checked.primaryError),
+                calibrationErrorText(checked.backupError),
+              ],
+            ),
+          );
+        if (checked.backupError)
+          void message.warning(
+            t('Backup model unavailable for this batch. {0}', [
+              calibrationErrorText(checked.backupError),
+            ]),
+          );
+        if (checked.usingBackup)
+          void message.info(
+            t(
+              'The primary model failed its check. Starting with the backup model.',
+            ),
+          );
+        submittingStart.current = true;
+        setIsSubmittingStart(true);
+        speakCalibration('batchNext', 2);
+        await api.startCalibrationBatch({
+          planVersion: plan.version,
+          cameraId,
+          firstScreenId,
+          auto: true,
+          horizontalConfirmed: true,
+          compliantSetupConfirmed: true,
+          samplingMode: 'slide',
+          drawLogo,
+          referenceModel,
+          referenceBackupModel: checked.backupReady ? backup : undefined,
+          startWithBackup: checked.usingBackup,
+          ...(manualAcceptance ? { acceptance: 'manual' as const } : {}),
+        });
+        setPlan(undefined);
+      } catch (error) {
+        if (!abort.signal.aborted) throw error;
+      } finally {
+        submittingStart.current = false;
+        if (mounted.current) setIsSubmittingStart(false);
+        preflight.current = undefined;
+      }
     });
   const command = (
     action: CalibrationBatchCommand['action'],
@@ -489,6 +731,14 @@ export const CalibrationBatchPanel = forwardRef<
       ),
   );
   const isActive = active(batch);
+  const visionRecovery =
+    isActive &&
+    batch?.status !== 'stopping' &&
+    batch?.referenceGuidance?.screenId === row?.deviceId
+      ? batch?.referenceGuidance?.visionRecovery
+      : undefined;
+  const waitingForBatchOperatorInput =
+    batch?.status === 'waiting' && !visionRecovery;
   const compactQueue = isActive && Boolean(actionTarget);
   const parkingInProgress = parkingOnly && batch?.status === 'running';
   const runningNote = parkingInProgress
@@ -505,11 +755,12 @@ export const CalibrationBatchPanel = forwardRef<
   );
   const showQueue = Boolean(batch && (busyBatch || showBatchResults));
   const canChooseFirstScreen = Boolean(selectableScreenIds?.length);
-  const plannedScreens =
-    previewPlan?.plan.cameraId === cameraId &&
+  const currentPreview =
+    previewPlan?.cameraId === cameraId &&
     previewPlan?.firstScreenId === firstScreenId
-      ? previewPlan?.plan.screens
+      ? previewPlan
       : undefined;
+  const plannedScreens = currentPreview?.plan?.screens;
   const plannedPositions = new Map<string, number>(
     plannedScreens?.map((screen, index) => [screen.screenId, index]),
   );
@@ -755,6 +1006,16 @@ export const CalibrationBatchPanel = forwardRef<
                 </span>
                 <div className="robot-batch-main">
                   <div className="robot-batch-name">{item.name}</div>
+                  <MarkerProbeNote
+                    result={
+                      item.markerProbeShadow ??
+                      (batch.status === 'running' &&
+                      index === batch.currentIndex &&
+                      batch.referenceGuidance?.screenId === item.deviceId
+                        ? batch.referenceGuidance.markerProbeShadow
+                        : undefined)
+                    }
+                  />
                   {index === batch.currentIndex &&
                     item.status === 'exploring' &&
                     item.progress?.message && (
@@ -866,7 +1127,25 @@ export const CalibrationBatchPanel = forwardRef<
                 {runningNote}
               </Typography.Paragraph>
             )}
-            {batch.status === 'waiting' &&
+            {visionRecovery?.status === 'waiting' && (
+              <>
+                <Button
+                  type="primary"
+                  className="calib-primary"
+                  disabled={working}
+                  onClick={() => command('extend-vision-recovery')}
+                >
+                  {t('Continue waiting for vision')}
+                </Button>
+                <Button
+                  disabled={working}
+                  onClick={() => command('manual-vision-reference')}
+                >
+                  {t('Place stylus manually')}
+                </Button>
+              </>
+            )}
+            {waitingForBatchOperatorInput &&
               row &&
               ['awaiting-mapping', 'awaiting-boundary-review'].includes(
                 row.status,
@@ -884,7 +1163,7 @@ export const CalibrationBatchPanel = forwardRef<
                   )}
                 </Button>
               )}
-            {batch.status === 'waiting' &&
+            {waitingForBatchOperatorInput &&
               row?.status === 'awaiting-placement' &&
               (row.placementFallback === 'clearance' ? (
                 <Button
@@ -905,7 +1184,8 @@ export const CalibrationBatchPanel = forwardRef<
                   {t('Confirm Placement')}
                 </Button>
               ))}
-            {row?.placementFallback === 'clearance' &&
+            {!visionRecovery &&
+              row?.placementFallback === 'clearance' &&
               !parkingOnly &&
               !debugging &&
               (row.status === 'awaiting-placement' ||
@@ -917,7 +1197,7 @@ export const CalibrationBatchPanel = forwardRef<
                   {t('Confirm travel clearance at this pose and retry')}
                 </Button>
               )}
-            {batch.status === 'waiting' &&
+            {waitingForBatchOperatorInput &&
               row &&
               ['awaiting-placement', 'awaiting-acceptance'].includes(
                 row.status,
@@ -935,7 +1215,7 @@ export const CalibrationBatchPanel = forwardRef<
                   />
                 </div>
               )}
-            {batch.status === 'waiting' &&
+            {waitingForBatchOperatorInput &&
               row?.status === 'awaiting-acceptance' && (
                 <>
                   {row.progress?.phase === 'awaiting-safe-position' && (
@@ -1015,6 +1295,12 @@ export const CalibrationBatchPanel = forwardRef<
               )}
           </BatchActions>
         </div>
+      )}
+      {!busyBatch && (
+        <BoundaryPreview
+          plan={currentPreview?.plan}
+          error={currentPreview?.error}
+        />
       )}
       {compactQueue ? null : showQueue ? (
         <details>
@@ -1178,10 +1464,13 @@ export const CalibrationBatchPanel = forwardRef<
         )}
       </details>
       <Modal
+        closable={!isSubmittingStart}
         destroyOnClose
         footer={
           <Space>
-            <Button onClick={() => setPlan(undefined)}>{t('Cancel')}</Button>
+            <Button disabled={isSubmittingStart} onClick={closePlan}>
+              {t('Cancel')}
+            </Button>
             <Button
               type="primary"
               disabled={!horizontalConfirmed || working}
@@ -1192,7 +1481,9 @@ export const CalibrationBatchPanel = forwardRef<
             </Button>
           </Space>
         }
-        onCancel={() => setPlan(undefined)}
+        keyboard={!isSubmittingStart}
+        maskClosable={!isSubmittingStart}
+        onCancel={closePlan}
         open={Boolean(plan)}
         title={t('Review batch plan')}
       >
@@ -1207,6 +1498,7 @@ export const CalibrationBatchPanel = forwardRef<
           <Typography.Text strong>
             {t('Batch plan · {0} screens', [plan?.screens.length ?? 0])}
           </Typography.Text>
+          <BoundaryPreview plan={plan} />
           {plan?.screens.some(({ screenId }) =>
             screens.some(
               (screen) =>

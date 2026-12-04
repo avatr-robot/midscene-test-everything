@@ -19,6 +19,7 @@ export const assistedCalibrationZh: Record<string, string> = {
   'Camera-side Boundary': '相机侧边界',
   'Camera-side Boundary · overhead camera': '相机侧边界 · 俯视相机',
   'Camera-side Boundary · eye-level camera': '相机侧边界 · 平视相机',
+  '{0} · direction verified': '{0} · 方向已复核',
   '{0} · estimated': '{0} · 估算',
   'Eye-level boundary is estimated; the overhead preview is authoritative.':
     '平视边界为估算位置，以俯视预览为准。',

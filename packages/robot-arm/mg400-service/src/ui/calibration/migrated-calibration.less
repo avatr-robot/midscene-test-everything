@@ -298,6 +298,34 @@
     font-size: 11px;
   }
 }
+.robot-boundary-preview {
+  color: var(--rv-text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+
+  > summary {
+    width: fit-content;
+    max-width: 100%;
+    padding-block: 2px;
+    cursor: pointer;
+
+    &:hover {
+      color: var(--rv-text);
+    }
+  }
+
+  &.needs-attention > summary {
+    color: var(--rv-warning);
+  }
+
+  > div {
+    display: grid;
+    gap: 4px;
+    margin: 4px 0 2px 14px;
+    font-variant-numeric: tabular-nums;
+  }
+}
 .robot-calibration-batch-queue {
   display: flex;
   flex-direction: column;
@@ -994,6 +1022,28 @@
   .guided-camera-name {
     font-size: 10.5px;
   }
+}
+.guided-probe-start-view {
+  position: relative;
+}
+.guided-probe-start-hint {
+  position: absolute;
+  inset: 8px auto auto 8px;
+  max-width: calc(100% - 16px);
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: rgb(20 26 35 / 85%);
+  color: white;
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: none;
+}
+.guided-probe-marker-coverage {
+  display: flex;
+  flex-direction: column;
+  color: var(--rv-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .guided-camera-name {
   display: block;

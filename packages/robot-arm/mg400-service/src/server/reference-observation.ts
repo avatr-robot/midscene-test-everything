@@ -102,6 +102,48 @@ function tipPoint(value: unknown) {
   return { x, y };
 }
 
+export async function readProbeStartTips(
+  frames: { jpeg: Buffer }[],
+  model: ViewpointModelConfig,
+  signal: AbortSignal,
+  options?: Pick<
+    Parameters<typeof requestVisionText>[0],
+    'onRequest' | 'allowFormatRetry'
+  >,
+) {
+  const text = await requestVisionText({
+    frames,
+    model,
+    signal,
+    ...options,
+    jsonMode: true,
+    maxTokens: OUTPUT_TOKEN_BUDGET,
+    prompt:
+      'Locate the physical contact tip of the robot stylus in each full image. Image 1 is overhead and image 2 is eye-level. Ignore the shaft, reflections, shadows, and screen content. Return a JSON object with keys "overheadTip" and "sideTip". For each visible tip return an object with numeric x and y coordinates normalized from 0 to 1000 across the full frame, origin top left. Use null for each hidden, ambiguous, or out-of-frame tip.',
+  });
+  const result = parseVisionObject(text);
+  return {
+    overheadTip: tipPoint(result.overheadTip) ?? null,
+    sideTip: tipPoint(result.sideTip) ?? null,
+  };
+}
+
+/** Optional shadow reads share the existing pair and spend at most one HTTP request per stop. */
+export function markerProbeTipReader(
+  model: ViewpointModelConfig,
+  countRequest: () => void,
+) {
+  return async (frames: { jpeg: Buffer }[], signal: AbortSignal) => {
+    const images = await Promise.all(
+      frames.map((frame) => prepareModelFrame(frame.jpeg)),
+    );
+    return readProbeStartTips(images, model, signal, {
+      allowFormatRetry: false,
+      onRequest: countRequest,
+    });
+  };
+}
+
 function overheadDetailPoint(
   crop: Awaited<ReturnType<typeof cropFrameAroundPoint>>,
   value: unknown,
@@ -237,6 +279,7 @@ export async function verifyReferenceObservation(
   fetchImpl: typeof fetch = fetch,
   onTrace?: (trace: VisionTrace) => void,
   landingSession?: ReferenceLandingSession,
+  onRequest?: () => void,
 ): Promise<ReferenceObservationResult> {
   const {
     overhead,
@@ -280,6 +323,7 @@ export async function verifyReferenceObservation(
         signal,
         maxTokens: OUTPUT_TOKEN_BUDGET,
         onTrace,
+        onRequest,
       }));
     const overheadTip = overheadDetailPoint(
       overheadTipCrop,
@@ -472,6 +516,7 @@ export async function verifyReferenceObservation(
     maxTokens: landingCheck ? LANDING_OUTPUT_TOKEN_BUDGET : OUTPUT_TOKEN_BUDGET,
     signal,
     onTrace,
+    onRequest,
     tipRequired:
       tipOnly || (trackOverheadTip && !clearanceCheck && !landingCheck),
   });
@@ -498,10 +543,24 @@ export async function verifyReferenceObservation(
     const visibleGapAboveTarget = landingCheck.confirmHover
       ? result.visibleGapAboveTarget === true
       : undefined;
+    const observedOverheadTip = landing.overhead?.tip;
+    const observedSideTip = landing.side?.tip;
     return {
       overheadTip,
       sideTip: landing.side?.tip,
       landing,
+      ...(result.targetVisible === true &&
+        result.tipVisible === true &&
+        result.viewClear === true &&
+        !landing.issue &&
+        !landing.degraded &&
+        observedOverheadTip &&
+        observedSideTip && {
+          landingTipObservation: {
+            overhead: observedOverheadTip,
+            side: observedSideTip,
+          },
+        }),
       detailFrame: landingCrops[0]?.jpeg,
       hovering: Boolean(landing.point && visibleGapAboveTarget),
       debug: reading(model, {

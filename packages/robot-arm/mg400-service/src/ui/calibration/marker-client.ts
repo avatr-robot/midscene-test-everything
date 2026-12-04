@@ -114,8 +114,14 @@ export function priorityMarkerRequest<T>(
   path: string,
   body?: unknown,
   timeoutMs = 30_000,
+  signal?: AbortSignal,
 ): Promise<T> {
-  return performMarkerRequest(path, body, AbortSignal.timeout(timeoutMs));
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return performMarkerRequest(
+    path,
+    body,
+    signal ? AbortSignal.any([signal, timeout]) : timeout,
+  );
 }
 /** Local transport for the original marker-calibration UI. */
 export class RobotVisionClient {

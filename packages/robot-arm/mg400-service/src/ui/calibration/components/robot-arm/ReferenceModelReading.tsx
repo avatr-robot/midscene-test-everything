@@ -1,4 +1,7 @@
 import type {
+  CalibrationProbeProgress,
+  CalibrationProbeProjectionDiagnostic,
+  CalibrationProbeSupplementProgress,
   CalibrationReferenceGuidance,
   CalibrationReferencePhase,
   ReferenceLandingDebug,
@@ -9,6 +12,7 @@ import type {
 } from '@midscene/robotics-shared/assisted-contracts';
 import type { CameraCorrection } from '@midscene/robotics-shared/contracts';
 import { CircleCheck, ScanLine, TriangleAlert } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { t } from '../../i18n';
 
 const phaseLabels: Record<CalibrationReferencePhase, string> = {
@@ -22,6 +26,7 @@ const phaseLabels: Record<CalibrationReferencePhase, string> = {
   'locating-landing': 'Estimating the landing point from both cameras',
   'rechecking-landing': 'Rechecking the landing point without moving',
   'checking-hover': 'Checking the gap above the target screen',
+  'checking-transfer': 'Verifying the transfer to the next screen',
   'verifying-position':
     'Verifying the robot position before recording the reference',
   ready: 'Screen reference position recorded',
@@ -29,11 +34,106 @@ const phaseLabels: Record<CalibrationReferencePhase, string> = {
   failed: 'Screen reference positioning stopped',
 };
 
+function probeProgressTitle(progress: CalibrationProbeProgress) {
+  switch (progress.stage) {
+    case 'short-probe':
+      return t('Short boundary probe · {0} moves', [progress.moves]);
+    case 'full-probe':
+      return t(
+        'Short probe did not meet the criteria. Continuing the full probe · {0} moves',
+        [progress.moves],
+      );
+    case 'verified':
+      return t('Camera-side envelope verified');
+  }
+}
+
 const clearanceLabels: Record<ReferenceTravelClearance, string> = {
   clear: 'Travel clearance confirmed',
   'too-low': 'Stylus tip is too low to travel',
   unknown: 'Travel clearance unclear',
 };
+
+const projectionCorners = [
+  'upper left',
+  'upper right',
+  'lower right',
+  'lower left',
+];
+
+type ProjectionScreens = readonly { id: string; name: string }[];
+
+function projectionLocation(
+  projection: CalibrationProbeProjectionDiagnostic,
+  screens: ProjectionScreens,
+) {
+  return [
+    screens.find(({ id }) => id === projection.screenId)?.name ??
+      t('Screen {0}', [projection.screenIndex + 1]),
+    t(projectionCorners[projection.cornerIndex]),
+  ] as const;
+}
+
+function describeProjection(
+  projection: CalibrationProbeProjectionDiagnostic,
+  screens: ProjectionScreens,
+) {
+  const location = projectionLocation(projection, screens);
+  return projection.spreadMm === null
+    ? t('{0} · {1} page corner could not be projected reliably.', location)
+    : t('{0} · {1} page corner projection differs by {2} mm (limit {3} mm).', [
+        ...location,
+        projection.spreadMm.toFixed(1),
+        projection.limitMm,
+      ]);
+}
+
+function sameProjectionCorner(
+  left: CalibrationProbeProjectionDiagnostic,
+  right: CalibrationProbeProjectionDiagnostic,
+) {
+  return (
+    left.screenId === right.screenId &&
+    left.screenIndex === right.screenIndex &&
+    left.cornerIndex === right.cornerIndex
+  );
+}
+
+function describeSupplement(
+  supplement: CalibrationProbeSupplementProgress,
+  screens: ProjectionScreens,
+) {
+  const { before, after } = supplement;
+  if (!before) return [];
+  if (
+    after &&
+    sameProjectionCorner(before, after) &&
+    before.limitMm === after.limitMm
+  ) {
+    const spread = ({ spreadMm }: CalibrationProbeProjectionDiagnostic) =>
+      spreadMm === null
+        ? t('No reliable projection')
+        : `${spreadMm.toFixed(1)} mm`;
+    return [
+      t('{0} · {1} page corner · Before {2} · After {3} (limit {4} mm)', [
+        ...projectionLocation(before, screens),
+        spread(before),
+        spread(after),
+        after.limitMm,
+      ]),
+    ];
+  }
+  return [
+    t('Before the additional point · {0}', [
+      describeProjection(before, screens),
+    ]),
+    after
+      ? t('After the additional point · {0}', [
+          describeProjection(after, screens),
+        ])
+      : t('No projection result after the additional point yet.'),
+  ];
+}
 
 const landingIssueLabels: Record<
   NonNullable<ReferenceLandingDebug['issue']>,
@@ -100,26 +200,83 @@ function landingQualityText(landing: ReferenceLandingDebug) {
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
+function VisionRecoveryCountdown({ deadlineAt }: { deadlineAt: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const remaining = Math.max(0, Math.ceil((deadlineAt - now) / 1000));
+  return (
+    <span aria-live="off">
+      {t('{0} seconds left to recover vision', [remaining])}
+    </span>
+  );
+}
+
 export function ReferenceGuidanceProgress({
   guidance,
+  screens,
 }: {
   guidance: CalibrationReferenceGuidance;
+  screens: ProjectionScreens;
 }) {
-  const { phase, eyeLevel: reading } = guidance;
+  const {
+    phase,
+    eyeLevel: reading,
+    probeProgress,
+    probeProjection,
+    probeSupplement,
+    usingBackupModel,
+    visionRecovery,
+  } = guidance;
+  const phaseTitle =
+    phase === 'probing-camera-sides' && probeProgress
+      ? probeProgressTitle(probeProgress)
+      : t(phaseLabels[phase]);
+  const showSupplementBudget =
+    !probeSupplement?.completed &&
+    (phase === 'probing-camera-sides' || phase === 'failed');
+  const supplementReadings =
+    probeSupplement && (showSupplementBudget || probeSupplement.after)
+      ? describeSupplement(probeSupplement, screens)
+      : [];
+  const projectionAlreadyShown =
+    probeProjection &&
+    supplementReadings.length > 0 &&
+    [probeSupplement?.before, probeSupplement?.after].some(
+      (measurement) =>
+        measurement &&
+        sameProjectionCorner(probeProjection, measurement) &&
+        probeProjection.spreadMm === measurement.spreadMm &&
+        probeProjection.limitMm === measurement.limitMm,
+    );
   const isMotion = phase === 'lifting' || phase === 'moving';
   const isTerminal =
     phase === 'manual-placement' || phase === 'failed' || phase === 'ready';
-  const needsAttention = phase === 'manual-placement' || phase === 'failed';
+  const showVerifiedProbe =
+    probeProgress?.stage === 'verified' &&
+    phase !== 'probing-camera-sides' &&
+    phase !== 'checking-transfer' &&
+    !isTerminal;
+  const needsAttention =
+    visionRecovery?.status === 'waiting' ||
+    phase === 'manual-placement' ||
+    phase === 'failed';
   const StatusIcon =
     phase === 'ready' ? CircleCheck : needsAttention ? TriangleAlert : ScanLine;
   const statusLabel =
-    phase === 'ready'
-      ? 'Reference recorded'
-      : phase === 'manual-placement'
-        ? 'Manual confirmation needed'
-        : phase === 'failed'
-          ? 'Stopped'
-          : 'Locating reference';
+    visionRecovery?.status === 'retrying'
+      ? 'Recovering vision'
+      : visionRecovery?.status === 'waiting'
+        ? 'Waiting for a recovery choice'
+        : phase === 'ready'
+          ? 'Reference recorded'
+          : phase === 'manual-placement'
+            ? 'Manual confirmation needed'
+            : phase === 'failed'
+              ? 'Stopped'
+              : 'Locating reference';
   const confirmed = reading?.ok && reading.visibleGapAboveTarget === true;
   const latestObservation = guidance.observation;
   const overheadTipChecked =
@@ -163,7 +320,69 @@ export function ReferenceGuidanceProgress({
         <span className="guided-reference-badge">{t(statusLabel)}</span>
       </header>
       <output className="guided-reference-summary">
-        <strong>{t(phaseLabels[phase])}</strong>
+        {visionRecovery ? (
+          <>
+            <strong>
+              {t(
+                visionRecovery.reason === 'timeout'
+                  ? 'The vision model timed out'
+                  : 'The vision model connection was interrupted',
+              )}
+            </strong>
+            <span className="guided-reference-evidence">
+              {t('Paused step · {0}', [phaseTitle])}
+            </span>
+            {visionRecovery.status === 'retrying' && (
+              <div className="guided-reference-result">
+                <span>
+                  {t(
+                    visionRecovery.usingBackup
+                      ? 'Backup model · Attempt {0}'
+                      : 'Vision recovery attempt {0}',
+                    [visionRecovery.attempt],
+                  )}
+                </span>
+                <VisionRecoveryCountdown
+                  deadlineAt={visionRecovery.deadlineAt}
+                />
+              </div>
+            )}
+          </>
+        ) : (
+          <strong>{phaseTitle}</strong>
+        )}
+        {!visionRecovery && showVerifiedProbe && (
+          <span className="guided-reference-evidence">
+            {t('Camera-side envelope verified')}
+          </span>
+        )}
+        {!visionRecovery && usingBackupModel && (
+          <span className="guided-reference-evidence">
+            {t('Using the backup vision model')}
+          </span>
+        )}
+        {probeProjection && !projectionAlreadyShown && (
+          <span className="guided-reference-evidence">
+            {describeProjection(probeProjection, screens)}
+          </span>
+        )}
+        {probeSupplement && showSupplementBudget && (
+          <span className="guided-reference-evidence">
+            {t('Additional probe points remaining · {0}', [
+              probeSupplement.remaining,
+            ])}
+          </span>
+        )}
+        {supplementReadings.map((measurement) => (
+          <span key={measurement} className="guided-reference-evidence">
+            {measurement}
+          </span>
+        ))}
+        {phase === 'failed' && probeProjection && (
+          <span className="guided-reference-evidence">
+            {t('Check this screen’s four-corner mapping before retrying.')}
+          </span>
+        )}
         {phase === 'ready' && (
           <span className="guided-reference-evidence">
             {t('Preparing to collect calibration points')}
@@ -184,11 +403,15 @@ export function ReferenceGuidanceProgress({
             <strong>{t(status)}</strong>
           </div>
         )}
-        {!reading && !overheadTipChecked && !isMotion && !isTerminal && (
-          <div className="guided-reference-result">
-            {t('Waiting for a two-camera check')}
-          </div>
-        )}
+        {!visionRecovery &&
+          !reading &&
+          !overheadTipChecked &&
+          !isMotion &&
+          !isTerminal && (
+            <div className="guided-reference-result">
+              {t('Waiting for a two-camera check')}
+            </div>
+          )}
       </output>
       {evidence.length > 0 && phase !== 'ready' && (
         <details className="guided-reference-evidence">

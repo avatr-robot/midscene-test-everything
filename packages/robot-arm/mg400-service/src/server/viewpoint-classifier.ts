@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { RobotArmError } from '@midscene/arm-kit';
 
 export interface ViewpointModelConfig {
@@ -46,13 +47,17 @@ let dispatcherPromise: Promise<ProxyAgent | undefined> | undefined;
 export async function classifyCameraViewpoints({
   frames,
   model,
+  signal,
   fetchImpl = fetch,
   onTrace,
+  retrySocketFailure,
 }: {
   frames: readonly ViewpointFrame[];
   model: ViewpointModelConfig;
+  signal?: AbortSignal;
   fetchImpl?: FetchLike;
   onTrace?: (trace: VisionTrace) => void;
+  retrySocketFailure?: boolean;
 }): Promise<CameraViewpointClassification> {
   if (
     frames.length !== 2 ||
@@ -63,8 +68,10 @@ export async function classifyCameraViewpoints({
     frames,
     prompt: viewpointPrompt(frames),
     model,
+    signal,
     fetchImpl,
     onTrace,
+    retrySocketFailure,
   });
   return parseViewpointClassification(
     source,
@@ -95,6 +102,9 @@ export async function requestVisionText({
   jsonMode = false,
   maxTokens = 800,
   onTrace,
+  onRequest,
+  allowFormatRetry = true,
+  retrySocketFailure = false,
 }: {
   frames: readonly Pick<ViewpointFrame, 'jpeg'>[];
   prompt: string;
@@ -106,6 +116,10 @@ export async function requestVisionText({
   /** Visible output budget; reasoning models spend it before the answer. */
   maxTokens?: number;
   onTrace?: (trace: VisionTrace) => void;
+  onRequest?: () => void;
+  allowFormatRetry?: boolean;
+  /** Retry one transient transport failure during batch preflight. */
+  retrySocketFailure?: boolean;
 }): Promise<string> {
   const baseUrl = new URL(model.baseUrl);
   if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:')
@@ -202,13 +216,15 @@ export async function requestVisionText({
     signal.throwIfAborted();
     let response: Response;
     try {
-      response = await fetchImpl(endpoint, {
+      const request = {
         method: 'POST',
         headers,
         body: JSON.stringify(body(options)),
         signal,
         ...(dispatcher ? { dispatcher } : {}),
-      } as RequestInit & { dispatcher?: ProxyAgent });
+      } satisfies RequestInit & { dispatcher?: ProxyAgent };
+      onRequest?.();
+      response = await fetchImpl(endpoint, request);
     } catch (error) {
       const cause =
         error && typeof error === 'object' && 'cause' in error
@@ -226,6 +242,7 @@ export async function requestVisionText({
         ]
           .filter(Boolean)
           .join(' '),
+        { cause: cause ?? error },
       );
     }
     const text = await response.text();
@@ -276,6 +293,7 @@ export async function requestVisionText({
   if (effort || (!isOpenAIResponses && jsonMode))
     variants.push({ json: false });
   let rejectedEffort = false;
+  let socketRetryAvailable = retrySocketFailure;
   let lastError: unknown;
   for (const [index, variant] of variants.entries()) {
     const startedAt = Date.now();
@@ -304,6 +322,20 @@ export async function requestVisionText({
         durationMs: Date.now() - startedAt,
         error: detail.slice(0, 400),
       });
+      const cause = error instanceof Error ? error.cause : undefined;
+      if (
+        socketRetryAvailable &&
+        !signal.aborted &&
+        cause &&
+        typeof cause === 'object' &&
+        'code' in cause &&
+        (cause.code === 'ECONNRESET' || cause.code === 'UND_ERR_SOCKET')
+      ) {
+        socketRetryAvailable = false;
+        await delay(300, undefined, { signal });
+        variants.splice(index + 1, 0, variant);
+        continue;
+      }
       const rejectedFormat = /\(HTTP (400|422)\)/.test(detail);
       if (
         rejectedFormat &&
@@ -317,7 +349,8 @@ export async function requestVisionText({
         )
           variants.splice(index + 1, 0, { json: false, reasoning: 'low' });
       }
-      if (!rejectedFormat || index === variants.length - 1) throw error;
+      if (!allowFormatRetry || !rejectedFormat || index === variants.length - 1)
+        throw error;
     }
   }
   throw lastError;

@@ -64,6 +64,7 @@ import { ExplorationQualitySummary } from './components/robot-arm/CalibrationQua
 import { CameraMappingStep } from './components/robot-arm/CameraMappingStep';
 import { ExplorationProgress } from './components/robot-arm/ExplorationProgress';
 import { PhoneConnectDialog } from './components/robot-arm/PhoneConnectDialog';
+import { ProbeStartPreview } from './components/robot-arm/ProbeStartPreview';
 import {
   ReferenceGuidanceProgress,
   ReferenceMotionReading,
@@ -124,6 +125,39 @@ interface BoundScreen {
   markerSlot?: number;
   correction?: CameraCorrection;
   previewPositions?: CalibrationPreviewPositions;
+}
+
+function mergeBoundaryPreviews(
+  screens: BoundScreen[],
+  latest: BoundScreen[],
+  cameraId: string,
+) {
+  const latestById = new Map(
+    latest
+      .filter((screen) => screen.cameraId === cameraId)
+      .map((screen) => [screen.id, screen]),
+  );
+  return screens.map((screen) => {
+    const updated = latestById.get(screen.id);
+    const preview = updated?.previewPositions;
+    if (
+      screen.cameraId !== cameraId ||
+      !screen.correction ||
+      !updated?.correction ||
+      JSON.stringify(updated.correction) !==
+        JSON.stringify(screen.correction) ||
+      !preview?.boundaries?.length
+    )
+      return screen;
+    return {
+      ...screen,
+      previewPositions: {
+        ...screen.previewPositions,
+        boundaries: preview.boundaries,
+        cameraBoundaryLine: preview.cameraBoundaryLine,
+      },
+    };
+  });
 }
 
 interface SingleStatus {
@@ -252,65 +286,50 @@ function GuidedContent({
   const [referenceGuidance, setReferenceGuidance] =
     useState<CalibrationReferenceGuidance>();
   const boundaryPreviewRequest = useRef<AbortController>();
+  const screensRequestSequence = useRef(0);
+  const latestScreensSnapshot = useRef(0);
+  const boundaryCamera = useRef(cameraId);
+  boundaryCamera.current = cameraId;
   useEffect(() => () => boundaryPreviewRequest.current?.abort(), [cameraId]);
+  const refreshBoundaryPreviews = useCallback(() => {
+    if (boundaryCamera.current !== cameraId) return;
+    boundaryPreviewRequest.current?.abort();
+    const abort = new AbortController();
+    boundaryPreviewRequest.current = abort;
+    const sequence = ++screensRequestSequence.current;
+    void markerRequest<{ screens: BoundScreen[] }>(
+      '/api/screens',
+      undefined,
+      abort.signal,
+    )
+      .then(({ screens: latest }) => {
+        if (
+          abort.signal.aborted ||
+          boundaryCamera.current !== cameraId ||
+          sequence < latestScreensSnapshot.current
+        )
+          return;
+        latestScreensSnapshot.current = sequence;
+        setScreens((current) =>
+          mergeBoundaryPreviews(current, latest, cameraId),
+        );
+      })
+      .catch(() => undefined);
+  }, [cameraId]);
   const updateReferenceGuidance = useCallback(
     (next?: CalibrationReferenceGuidance) => {
       setReferenceGuidance(next);
       if (
-        referenceGuidance?.phase !== 'probing-camera-sides' ||
-        !next ||
-        next.screenId !== referenceGuidance.screenId ||
-        ['probing-camera-sides', 'manual-placement', 'failed'].includes(
+        referenceGuidance?.phase === 'probing-camera-sides' &&
+        next &&
+        next.screenId === referenceGuidance.screenId &&
+        !['probing-camera-sides', 'manual-placement', 'failed'].includes(
           next.phase,
         )
       )
-        return;
-
-      // The reference search can move on only after the probe saves its limits.
-      // Refresh the overlays without waiting for another configuration poll.
-      boundaryPreviewRequest.current?.abort();
-      const abort = new AbortController();
-      boundaryPreviewRequest.current = abort;
-      void markerRequest<{ screens: BoundScreen[] }>(
-        '/api/screens',
-        undefined,
-        abort.signal,
-      )
-        .then(({ screens: latest }) => {
-          if (abort.signal.aborted) return;
-          const screensById = new Map(
-            latest
-              .filter((screen) => screen.cameraId === cameraId)
-              .map((screen) => [screen.id, screen]),
-          );
-          setScreens((current) =>
-            current.map((screen) => {
-              const latestScreen = screensById.get(screen.id);
-              const correction = latestScreen?.correction;
-              const preview = latestScreen?.previewPositions;
-              if (
-                screen.cameraId !== cameraId ||
-                !screen.correction ||
-                !correction ||
-                correction.sourceWidth !== screen.correction.sourceWidth ||
-                correction.sourceHeight !== screen.correction.sourceHeight ||
-                !preview?.boundaries?.length
-              )
-                return screen;
-              return {
-                ...screen,
-                previewPositions: {
-                  ...screen.previewPositions,
-                  boundaries: preview.boundaries,
-                  cameraBoundaryLine: preview.cameraBoundaryLine,
-                },
-              };
-            }),
-          );
-        })
-        .catch(() => undefined);
+        refreshBoundaryPreviews();
     },
-    [cameraId, referenceGuidance],
+    [referenceGuidance, refreshBoundaryPreviews],
   );
   const batchRunning = Boolean(
     batch && ['running', 'waiting', 'stopping'].includes(batch.status),
@@ -522,6 +541,7 @@ function GuidedContent({
       const target = `/api/devices/${encodeURIComponent(screenId)}/calibration`;
       if (requestedScreen.current !== screenId || signal.aborted) return;
       const sequence = ++refreshSequence.current;
+      const screensSequence = ++screensRequestSequence.current;
       const stale = () =>
         signal.aborted ||
         requestedScreen.current !== screenId ||
@@ -552,7 +572,14 @@ function GuidedContent({
         selectScreen(screenId);
       }
       setConfig(next);
-      setScreens(listed.screens);
+      // Status checks can outlast a newer boundary-only refresh.
+      const newerPreview = screensSequence < latestScreensSnapshot.current;
+      if (!newerPreview) latestScreensSnapshot.current = screensSequence;
+      setScreens((current) =>
+        newerPreview
+          ? mergeBoundaryPreviews(listed.screens, current, cameraId)
+          : listed.screens,
+      );
       /*
        * The camera step edits a screen, not the camera: a device id that has no
        * screen target cannot be selected, and showing it would render the raw
@@ -1016,7 +1043,8 @@ function GuidedContent({
       ? referenceGuidance
       : undefined;
   const motionPhase =
-    guidance?.phase === 'moving' || guidance?.phase === 'lifting'
+    !guidance?.visionRecovery &&
+    (guidance?.phase === 'moving' || guidance?.phase === 'lifting')
       ? guidance.phase
       : undefined;
   const showReferenceTargets =
@@ -1906,6 +1934,8 @@ function GuidedContent({
   );
   const runningLayout =
     step === 3 && Boolean(camera) && (batchRunning || singleBusy);
+  const canCheckProbeStart =
+    !batchActive && !singleBusy && !logoDrawingBusy && !switching;
   const cancelSingleButton = step === 3 && !batchActive && singleBusy && (
     <Button
       type={runningLayout ? 'default' : 'primary'}
@@ -2117,6 +2147,7 @@ function GuidedContent({
                       logoDrawingBusy
                     }
                     onChanged={refresh}
+                    onBoundaryPreviewChanged={refreshBoundaryPreviews}
                     onReferenceGuidance={updateReferenceGuidance}
                   />
                 </div>
@@ -2493,18 +2524,16 @@ function GuidedContent({
                     </Button>
                   </header>
                   <div className="guided-camera-body">
-                    <div className="guided-camera-views">
-                      <div className="guided-camera-view">
-                        <div className="guided-camera-view-header">
-                          <strong>{t('Overhead Preview')}</strong>
-                        </div>
-                        {overheadPreview}
-                      </div>
-                      <div className="guided-camera-view">
-                        <div className="guided-camera-view-header">
-                          <strong>{t('Eye-level Preview')}</strong>
-                        </div>
-                        {eyeLevelPreview ?? (
+                    <ProbeStartPreview
+                      screenId={selectedId}
+                      api={batchClient}
+                      enabled={canCheckProbeStart}
+                      pose={config?.armState?.state.pose}
+                      moving={config?.armState?.state.moving}
+                      sideCameraId={sideCamera?.id}
+                      overhead={overheadPreview}
+                      side={
+                        eyeLevelPreview ?? (
                           <div className="guided-camera-unavailable">
                             {t(
                               dualCameraScreens.data || dualCameraScreens.error
@@ -2512,9 +2541,9 @@ function GuidedContent({
                                 : 'Loading the eye-level camera',
                             )}
                           </div>
-                        )}
-                      </div>
-                    </div>
+                        )
+                      }
+                    />
                     {showReferenceLegend && (
                       <div className="guided-reference-legend">
                         {hasReferenceCenter && (
@@ -2541,7 +2570,10 @@ function GuidedContent({
                       </div>
                     )}
                     {!runningLayout && guidance?.phase === 'failed' && (
-                      <ReferenceGuidanceProgress guidance={guidance} />
+                      <ReferenceGuidanceProgress
+                        guidance={guidance}
+                        screens={screens}
+                      />
                     )}
                   </div>
                 </>
@@ -2626,7 +2658,10 @@ function GuidedContent({
               aria-label={t('Calibration progress')}
             >
               {referenceProgress && (
-                <ReferenceGuidanceProgress guidance={referenceProgress} />
+                <ReferenceGuidanceProgress
+                  guidance={referenceProgress}
+                  screens={screens}
+                />
               )}
               {!referenceProgress &&
                 !progress.session &&

@@ -50,7 +50,10 @@ import {
   logReferenceModelTrace,
   logReferenceObservation,
 } from './reference-model-log.js';
-import { verifyReferenceObservation } from './reference-observation.js';
+import {
+  markerProbeTipReader,
+  verifyReferenceObservation,
+} from './reference-observation.js';
 import { screenConnectPage } from './screen-connect-page.js';
 import { ScreenControl } from './screen-control.js';
 import type {
@@ -960,16 +963,46 @@ export async function startPlaygroundHost({
           );
         if (input.action === 'screens')
           return send(200, await batch.screens(input.cameraId));
+        if (input.action === 'check-probe-start') {
+          const abort = new AbortController();
+          const cancel = () => abort.abort();
+          res.once('close', cancel);
+          try {
+            return send(
+              200,
+              await batch.checkProbeStart(
+                input.cameraId,
+                input.sideCameraId,
+                input.referenceModel,
+                AbortSignal.any([abort.signal, AbortSignal.timeout(45_000)]),
+                typeof input.screenId === 'string' ? input.screenId : undefined,
+              ),
+            );
+          } finally {
+            res.off('close', cancel);
+          }
+        }
         if (input.action === 'start')
           return send(200, await batch.start(input));
-        if (input.action === 'check-model')
-          return send(
-            200,
-            await batch.checkReferenceModel(
-              input.cameraId,
-              input.referenceModel,
-            ),
-          );
+        if (input.action === 'check-model') {
+          const abort = new AbortController();
+          const cancel = () => abort.abort();
+          res.once('close', cancel);
+          if (res.destroyed) cancel();
+          try {
+            return send(
+              200,
+              await batch.checkReferenceModel(
+                input.cameraId,
+                input.referenceModel,
+                AbortSignal.any([abort.signal, AbortSignal.timeout(50_000)]),
+                input.referenceBackupModel,
+              ),
+            );
+          } finally {
+            res.off('close', cancel);
+          }
+        }
         if (otherCamera && input.action !== 'delete-calibration')
           return send(409, { error: 'Batch belongs to a different camera' });
         if (input.action === 'clear') {
@@ -1234,6 +1267,7 @@ export async function startPlaygroundHost({
             abort.signal.throwIfAborted();
             const sideCamera = await cameraManager.acquire(sideId, owner);
             const landingSession: ReferenceLandingSession = {};
+            let modelRequestCount = 0;
             let session: Awaited<ReturnType<typeof host.locateReference>>;
             const verify: Parameters<typeof host.locateReference>[2] = (
               observation,
@@ -1257,6 +1291,9 @@ export async function startPlaygroundHost({
                       trace,
                     ),
                   landingSession,
+                  () => {
+                    modelRequestCount++;
+                  },
                 ),
               );
             try {
@@ -1268,6 +1305,12 @@ export async function startPlaygroundHost({
                     sideCamera,
                     verify,
                     abort.signal,
+                    {
+                      readModelRequestCount: () => modelRequestCount,
+                      readMarkerProbeTips: markerProbeTipReader(model, () => {
+                        modelRequestCount++;
+                      }),
+                    },
                   )
                 : await host.locateReference(
                     input.sessionId,

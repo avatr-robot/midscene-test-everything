@@ -2,6 +2,157 @@ import { assistedCalibrationZh } from './assisted-calibration-zh';
 import { depthZh } from './depth-zh';
 import { migratedZh } from './migrated-zh';
 const calibrationZh: Record<string, string> = {
+  'Backup model unavailable for this batch. {0}': '本批次无法使用备用模型。{0}',
+  'Both models failed their checks. Primary model {0} Backup model {1}':
+    '主模型和备用模型均未通过预检。主模型 {0} 备用模型 {1}',
+  'The primary model failed its check. Starting with the backup model.':
+    '主模型预检失败，本批次从备用模型开始。',
+  'Set up the primary and backup vision models before starting.':
+    '请先完成主模型和备用模型配置。',
+  'Wait for the visual recovery options before continuing.':
+    '请等待视觉恢复选项出现后再继续。',
+  'The full screen group has not been mapped': '整组屏幕的映射不完整',
+  'The two-camera capture settings or tool orientation changed':
+    '双路采集配置或工具姿态改变',
+  'Page marker detection failed': '页面标记识别失败',
+  'The final camera pair could not be checked': '末次双路画面未完成标记校验',
+  'The boundary probe ended before the comparison finished':
+    '边界探测在对照完成前结束',
+  'The existing fixed-camera geometry was verified and reused':
+    '本轮已验证并复用已有固定相机几何',
+  'The full probe will also check the page markers in both camera views.':
+    '待检查双路页面标记，将与完整探测同步进行对照。',
+  'Marker candidate passed local checks. The normal probe determines the boundary.':
+    '标记辅助候选已通过局部验算，本轮边界由常规探测确定。',
+  'Marker projection fitted · Independent tip checks {0}/2':
+    '标记投影已拟合 · 独立笔尖验算 {0}/2',
+  'Marker candidate unavailable · {0}': '标记辅助候选未成立 · {0}',
+  'Checking marker geometry · {0}': '正在对照标记几何 · {0}',
+  'The independent checks did not pass': '独立验算未通过',
+  'Waiting for fresh markers in both views': '等待双路当前画面的标记',
+  'A usable marker reading is unavailable for this camera pair':
+    '双路当前画面未提供可用的页面标记读数',
+  'The visible markers do not cover enough of the page for an independent check':
+    '可见标记的数量或分布不足以独立校验',
+  'The marker projection failed the page check': '标记投影未通过页面校验',
+  'The camera view of the page shifted': '相机画面中的页面位置发生变化',
+  'The camera settings or screen mapping changed': '相机配置或屏幕映射已改变',
+  'The camera frame or tip coordinates are unusable': '采集帧或笔尖坐标无效',
+  'Three well-spaced tip positions are needed':
+    '需要三个分布足够分散的笔尖位姿',
+  'The tip moved off the probe plane': '笔尖已偏离探测平面',
+  'Waiting for independent tip positions': '等待独立笔尖位姿',
+  'The prediction missed an independent tip reading':
+    '独立笔尖观测与预测偏差过大',
+  'The direction toward a camera is unstable': '相机来向估计不稳定',
+  'The projected screen corners are unstable': '屏角投影不稳定',
+  'The candidate boundary is unstable': '候选边界不稳定',
+  'The measured tip is outside the candidate boundary':
+    '实测笔尖位于候选边界之外',
+  'The observed geometry cannot define a projection':
+    '当前观测的几何关系无法确定投影',
+  'Check probe start': '检查探测起点',
+  'Marker detection was unavailable for this view.':
+    '这一路未能完成标定码识别。',
+  'Four corner markers and at least one check marker detected.':
+    '已识别到四角标定码和至少一枚校验码。',
+  '{0} ({1})': '{0}（{1}）',
+  'Corner markers {0} were not recognized in this snapshot.':
+    '本次快照未识别到角点标定码 {0}。',
+  'Neither check marker ({0}) was recognized. At least one is needed.':
+    '本次快照未识别到校验码（{0}），至少需识别到一枚。',
+  'Robot position changed. Check the probe start again.':
+    '机械臂位置已变化，请重新检查探测起点。',
+  'Neither camera recognized markers. Confirm the selected screen is showing the marker page and is fully in view in both cameras, then check again.':
+    '两路相机均未识别到标定码。请确认选中屏幕正在显示标定码页，且两路画面都能看到整块屏幕，再重新检查。',
+  '{0} · {1} page corner could not be projected reliably.':
+    '{0} · 页面{1}角点无法稳定投影。',
+  '{0} · {1} page corner projection differs by {2} mm (limit {3} mm).':
+    '{0} · 页面{1}角点投影相差 {2} mm（上限 {3} mm）。',
+  'Additional probe points remaining · {0}': '剩余补点次数 · {0}',
+  '{0} · {1} page corner · Before {2} · After {3} (limit {4} mm)':
+    '{0} · 页面{1}角点 · 补点前 {2} · 补点后 {3}（上限 {4} mm）',
+  'No reliable projection': '无法稳定投影',
+  'Before the additional point · {0}': '补点前 · {0}',
+  'After the additional point · {0}': '补点后 · {0}',
+  'No projection result after the additional point yet.':
+    '补点后暂未得到可用的投影结果。',
+  'Check this screen’s four-corner mapping before retrying.':
+    '请检查这块屏幕的四角映射后再试。',
+  'Boundary preview unavailable': '暂时无法预判首屏边界',
+  'Hold the robot still with current pose feedback before reviewing the calibration plan':
+    '查看标定计划前，请保持机械臂静止，并确认控制器能读到当前位姿。',
+  'No boundary is saved for the current overhead camera and robot/tool geometry.':
+    '当前俯视相机与机械臂、工具几何组合没有已存边界。',
+  'The workstation camera mapping has changed since the boundary was saved.':
+    '工位的相机映射与保存边界时不同。',
+  'A screen mapping has changed since the boundary was saved.':
+    '至少一块屏的映射与保存边界时不同。',
+  'The screen group has changed since the boundary was saved.':
+    '屏幕组成员与保存边界时不同。',
+  'Current tip Z {0} mm · Saved probe Z {1} mm':
+    '当前笔尖 Z {0} mm · 已存探测平面 Z {1} mm',
+  'The configured camera resolutions or flip settings differ from the saved probes.':
+    '当前双路相机配置的分辨率或画面翻转方式与历史样本不同。',
+  'No matching camera probe was saved at the boundary’s probe height.':
+    '已存边界的探测高度没有匹配的双路相机样本。',
+  'Snapshot at {0}': '起点检查抓图时间 {0}',
+  'left edge': '左边缘',
+  'right edge': '右边缘',
+  'top edge': '上边缘',
+  'bottom edge': '下边缘',
+  'upper left': '左上方',
+  up: '上方',
+  'upper right': '右上方',
+  left: '左侧',
+  right: '右侧',
+  'lower left': '左下方',
+  down: '下方',
+  'lower right': '右下方',
+  'Suggested start in this view: {0} · {1}% margin':
+    '建议起点往画面{0}移 · 当前余量 {1}%',
+  '{0} · {1}% margin. Enough room in this view.':
+    '距{0} {1}%，这一路的画面余量充足。',
+  'Tip unclear. Bring it into view and check again.':
+    '未看清笔尖，请确认这一路能看到笔尖后重新检查。',
+  'Refresh the eye-level preview before checking the probe start.':
+    '请刷新平视预览后重新检查探测起点。',
+  'Refresh the screen selection before checking the probe start.':
+    '请刷新屏幕选择后重新检查探测起点。',
+  'First screen · {0}': '首屏 · {0}',
+  'First screen will use existing screen geometry': '首屏预计沿用屏幕几何定位',
+  'Saved boundary check planned for the first screen': '首屏预计复核已存边界',
+  'Camera geometry check and boundary recalculation planned for the first screen':
+    '首屏预计复核相机几何并重算边界',
+  'Full boundary probe planned for the first screen': '首屏预计完整探测边界',
+  'Assign an eye-level camera to check the boundary':
+    '请先指定平视相机以核对边界',
+  'Assign one eye-level camera to check the boundary.':
+    '请指定一台平视相机，再检查双路边界。',
+  'The first screen has a current calibration.':
+    '首屏已有有效标定，可直接使用已知参考位置。',
+  'A calibrated screen supplies the first screen’s reference position.':
+    '可用已标定屏幕的几何推算首屏参考位置。',
+  'The saved boundary lacks verified mappings for the whole screen group.':
+    '已存边界缺少覆盖整组屏幕的映射记录。',
+  'The saved screen group and camera projections match. Tip position, capture settings and travel clearance still need a live check.':
+    '屏幕组映射和双路投影与已存边界匹配。启动后仍需核对当前采集参数、笔尖位置和横移净空。',
+  'The saved boundary lacks a usable probe plane or projection for this camera pair.':
+    '已存边界缺少当前相机组合可用的探测平面或投影。',
+  'The current screen group has incomplete mapping fingerprints.':
+    '当前屏幕组的映射记录不完整，无法复核固定相机几何。',
+  'No fixed-camera probe observations have been saved.':
+    '工位尚未保存固定相机的探测样本。',
+  'No saved probe used this overhead and eye-level camera pair.':
+    '历史探测没有使用当前这组俯视和平视相机。',
+  'The saved probes use a different robot or tool geometry.':
+    '历史探测所用的机械臂、工具或几何版本与当前配置不同。',
+  'The overhead image size differs from the saved probe.':
+    '当前屏幕映射的俯视分辨率与历史探测样本不匹配。',
+  'Saved camera geometry fits the current screen outlines. Capture settings, probe height and independent tip observations still need a live check.':
+    '历史样本可推算当前所有屏角。启动后仍需核对双路采集参数、探测高度，并用独立的笔尖观测验证投影。',
+  'The saved observations cannot reliably project all current screen corners.':
+    '历史样本无法稳定推算当前屏幕组的所有角点。',
   'Eye-level focus adjustment failed: {0}': '平视相机对焦调整失败：{0}',
   'Start guided calibration': '开始引导标定',
   'The robot did not reach the first screen reference.':
@@ -16,6 +167,14 @@ const calibrationZh: Record<string, string> = {
     '双相机无法确认探针的横移净空。请确认笔尖高于所有屏幕后重试。',
   'The cameras could not locate the stylus tip for the probe. Make the tip visible in both views, then retry.':
     '未能在两路画面中定位笔尖。请将笔尖摆到两路相机都能看清的位置，再重试相机边界测量。',
+  'The overhead camera could not locate the tip. Check the probe start in both views before retrying.':
+    '俯视相机未能定位笔尖。请检查探测起点，确认两路画面都能看到笔尖后重试。',
+  'The eye-level camera could not locate the tip. Check the probe start in both views before retrying.':
+    '平视相机未能定位笔尖。请检查探测起点，确认两路画面都能看到笔尖后重试。',
+  'Probe stopped to keep the tip in the overhead view. Move the start farther inside that view and check it before retrying.':
+    '后续采样受俯视画面边缘限制，探测已停止。请把笔尖起点移向画面中央，检查起点后重试。',
+  'Probe stopped to keep the tip in the eye-level view. Move the start farther inside that view and check it before retrying.':
+    '后续采样受平视画面边缘限制，探测已停止。请把笔尖起点移向画面中央，检查起点后重试。',
   'Place the stylus where its tip is clearly visible away from both camera frame edges, then retry the probe.':
     '请把笔尖移到两路相机都能看清、且远离画面边缘的位置，再重试相机边界测量。',
   'The robot did not advance toward the camera probe target. Retry the probe.':
@@ -23,7 +182,9 @@ const calibrationZh: Record<string, string> = {
   'The probe could not reach enough safe positions to measure both camera sides.':
     '机械臂可安全到达的探测点不足，无法确认双相机边界。',
   'The probe could not determine a consistent camera-side envelope across the screen group.':
-    '自动探测未能确认覆盖整个屏幕组的稳定相机边界。',
+    '已有采样的屏角投影仍不稳定，无法确认整组屏幕的相机边界。请将笔尖起点移向两路画面中央后重试。',
+  'The probe exhausted its alternate samples without a stable camera-side fit. Move the stylus toward the center of both camera views before retrying.':
+    '用于恢复视野的补点已用完，仍无法确定屏角的补点方向。请将笔尖起点移向两路画面中央后重试。',
   'The cameras could not see enough of the probe pattern. Move the stylus slightly toward the center of the camera views and retry.':
     '两路相机能看到的探测范围不足。请将笔尖稍向画面中心移动后重试。',
   'The probe ended outside the measured camera-side envelope. Move the stylus over the screens and retry.':
@@ -142,6 +303,22 @@ const calibrationZh: Record<string, string> = {
   'Reference guidance': '参考位引导',
   'Reference positioning': '参考位定位',
   'Locating reference': '自动定位中',
+  'Recovering vision': '正在恢复视觉模型',
+  'Waiting for a recovery choice': '等待选择恢复方式',
+  'The vision model timed out': '视觉模型请求超时',
+  'The vision model connection was interrupted': '视觉模型连接中断',
+  'Paused step · {0}': '暂停步骤 · {0}',
+  'Short boundary probe · {0} moves': '边界短探测 · 已移动 {0} 次',
+  'Short probe did not meet the criteria. Continuing the full probe · {0} moves':
+    '短探测尚未达标，沿用当前采样继续完整探测 · 已移动 {0} 次',
+  'Camera-side envelope verified': '相机侧边界已通过核验',
+  'Verifying the transfer to the next screen': '正在核验到下一块屏幕的换屏路径',
+  'Vision recovery attempt {0}': '第 {0} 次视觉恢复尝试',
+  'Backup model · Attempt {0}': '备用模型 · 第 {0} 次尝试',
+  'Using the backup vision model': '正在使用备用视觉模型',
+  '{0} seconds left to recover vision': '恢复剩余 {0} 秒',
+  'Continue waiting for vision': '继续等待',
+  'Place stylus manually': '手动摆位',
   'Manual confirmation needed': '待人工确认',
   'Reference recorded': '已记录',
   'View model evidence': '查看判读依据',

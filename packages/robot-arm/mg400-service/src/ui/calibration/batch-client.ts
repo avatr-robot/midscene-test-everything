@@ -3,6 +3,7 @@ import type {
   CalibrationBatchPlan,
   CalibrationBatchSamplingMode,
   CalibrationBatchState,
+  CalibrationProbeStartCheck,
   WorkstationScreenState,
 } from '@midscene/robotics-shared/assisted-contracts';
 import type { VlmModelSettings } from '../components/robot-arm/vlm-model-settings';
@@ -36,19 +37,52 @@ export class BatchClient {
   screens(signal?: AbortSignal) {
     return this.request<WorkstationScreenState[]>('screens', {}, signal);
   }
+  checkProbeStart(
+    sideCameraId: string,
+    referenceModel: VlmModelSettings | undefined,
+    signal: AbortSignal,
+    screenId?: string,
+  ) {
+    return priorityMarkerRequest<CalibrationProbeStartCheck>(
+      '/api/calibration-batch',
+      {
+        action: 'check-probe-start',
+        cameraId: this.cameraId,
+        sideCameraId,
+        screenId,
+        referenceModel,
+      },
+      50_000,
+      signal,
+    );
+  }
   /**
    * One real model call before the batch starts. It owns a longer timeout and
    * skips the shared screen-request slot so a slow model cannot stall polling.
    */
-  checkReferenceModel(referenceModel: VlmModelSettings) {
-    return priorityMarkerRequest<{ ok: true }>(
+  checkReferenceModel(
+    referenceModel: VlmModelSettings,
+    referenceBackupModel?: VlmModelSettings,
+    signal?: AbortSignal,
+  ) {
+    return priorityMarkerRequest<
+      | {
+          ok: true;
+          backupReady?: boolean;
+          usingBackup?: boolean;
+          backupError?: string;
+        }
+      | { ok: false; primaryError: string; backupError: string }
+    >(
       '/api/calibration-batch',
       {
         action: 'check-model',
         cameraId: this.cameraId,
         referenceModel,
+        referenceBackupModel,
       },
       60_000,
+      signal,
     );
   }
   startCalibrationBatch(input: {
@@ -62,6 +96,8 @@ export class BatchClient {
     acceptance?: 'manual';
     drawLogo?: boolean;
     referenceModel?: VlmModelSettings;
+    referenceBackupModel?: VlmModelSettings;
+    startWithBackup?: boolean;
   }) {
     return this.request<CalibrationBatchState>('start', input);
   }

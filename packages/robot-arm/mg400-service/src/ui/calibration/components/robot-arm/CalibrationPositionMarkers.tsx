@@ -334,7 +334,12 @@ export function CalibrationPositionMarkers({
         );
       })}
       {drawn.map(({ line, overlay }, index) => {
-        if (view !== 'eye-level' && line.role === 'overhead' && !line.estimated)
+        if (
+          view !== 'eye-level' &&
+          line.role === 'overhead' &&
+          !line.estimated &&
+          !line.cameraPositionVerified
+        )
           return null;
         const anchor = boundaryLabelAnchor(
           line,
@@ -343,10 +348,13 @@ export function CalibrationPositionMarkers({
           height,
           unit,
         );
-        const named = boundaryName(
+        const name = boundaryName(
           line,
           view === 'eye-level' || drawn.length > 1,
         );
+        const named = line.cameraPositionVerified
+          ? t('{0} · direction verified', [name])
+          : name;
         const estimated = line.estimated === true && !anchor.outside;
         const text = t('{0} · estimated', [named]);
         const label = anchor.outside
