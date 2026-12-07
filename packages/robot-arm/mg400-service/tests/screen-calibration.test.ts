@@ -245,6 +245,53 @@ it('binds each phone once, gives it distinct markers and applies all passing per
   );
   expect(f.adapter.movements).toHaveLength(0);
 });
+it('retries a zero-marker capture with coarse focusing and returns diagnostics', async () => {
+  const f = await fixture();
+  await f.connect();
+  await f.connect();
+  await f.render();
+  const camera = f.devices.entries.get('cam')!.camera;
+  const original = camera.withMarkerImaging.bind(camera);
+  const blank = await sharp({
+    create: {
+      width: 1000,
+      height: 900,
+      channels: 3,
+      background: '#888',
+    },
+  })
+    .jpeg()
+    .toBuffer();
+  let attempts = 0;
+  camera.withMarkerImaging = async (capture, options) => {
+    attempts += 1;
+    if (attempts < 3) return Array(8).fill(blank) as Buffer[];
+    return original(capture, options);
+  };
+
+  const result = (await f.service.markerAction({
+    action: 'detect',
+    cameraId: 'cam',
+    id: f.session.id,
+    token: f.session.token,
+  })) as MarkerCalibrationDetectionResponse;
+
+  expect(attempts).toBe(3);
+  expect(result.session.targets.map((target) => target.state)).toEqual([
+    'succeeded',
+    'succeeded',
+  ]);
+  expect(result.diagnostics?.markerCapture?.attempts).toMatchObject([
+    { focusStrategy: 'auto', frameMarkerCounts: Array(8).fill(0) },
+    { focusStrategy: 'coarse', frameMarkerCounts: Array(8).fill(0) },
+    { focusStrategy: 'coarse' },
+  ]);
+  expect(
+    result.diagnostics?.markerCapture?.attempts[2]?.frameMarkerCounts.some(
+      (count) => count > 0,
+    ),
+  ).toBe(true);
+}, 20_000);
 it('clears every perspective and mapping for one camera', async () => {
   const f = await fixture();
   const phones = [await f.connect(), await f.connect()];

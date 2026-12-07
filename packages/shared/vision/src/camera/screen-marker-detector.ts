@@ -66,15 +66,6 @@ const MARKER_RECOVERY_MIN_MARGIN = 0.035;
 const MARKER_RECOVERY_MIN_TRIANGLE_ALTITUDE_PX = 2;
 const calibrationDictionary = new AR.Dictionary(MARKER_CALIBRATION_DICTIONARY);
 const markerTemplates = new Map<number, Uint8Array>();
-export interface MarkerDetectionOptions {
-  /**
-   * A lone overhead camera is allowed to anchor the page transform from one
-   * fully decoded marker. Dual-camera calibration keeps the stricter
-   * three-marker recovery path.
-   */
-  recoverFromSingleMarker?: boolean;
-}
-
 function center(corners: readonly ImagePoint[]): ImagePoint {
   return {
     x: corners.reduce((sum, point) => sum + point.x, 0) / corners.length,
@@ -447,11 +438,10 @@ function recoverMarkerFromLayout(
   target: MarkerCalibrationMarker,
   transform: number[],
   detected: readonly DetectedArUcoMarker[],
-  includeDetectedIds: boolean,
 ): MarkerRecoveryCandidate | undefined {
   const ids = [
     ...layout.markers.map((marker) => marker.id),
-    ...(includeDetectedIds ? detected.map((marker) => marker.id) : []),
+    ...detected.map((marker) => marker.id),
   ];
   let best: MarkerRecoveryCandidate | undefined;
   for (const offsetX of MARKER_RECOVERY_OFFSETS) {
@@ -521,15 +511,15 @@ function recoverMarkerFromLayout(
 }
 
 /**
- * A stable three-marker fit predicts where an unread marker should be. Search
- * only that small neighbourhood, then require the expanded pixels to identify
- * the missing template with a clear lead over every competing code.
+ * A readable marker anchors a layout fit that predicts where the unread markers
+ * should be. Search only that small neighbourhood, then require the expanded
+ * pixels to identify each missing template with a clear lead over every
+ * competing code.
  */
 function recoverMarkersFromLayouts(
   image: RasterImage,
   layouts: readonly MarkerCalibrationLayout[],
   detected: readonly DetectedArUcoMarker[],
-  options: MarkerDetectionOptions = {},
 ): DetectedArUcoMarker[] {
   const recovered = new Map<number, MarkerRecoveryCandidate>();
   for (const layout of layouts) {
@@ -547,7 +537,7 @@ function recoverMarkersFromLayouts(
       const marker = detectedById.get(layoutMarker.id);
       return marker ? [{ layout: layoutMarker, detected: marker }] : [];
     });
-    if (visible.length < (options.recoverFromSingleMarker ? 1 : 3)) continue;
+    if (!visible.length) continue;
     const initialTransforms: number[][] = [];
     if (visible.length >= 4) {
       try {
@@ -588,11 +578,7 @@ function recoverMarkersFromLayouts(
         }
       }
     }
-    if (
-      !initialTransforms.length &&
-      options.recoverFromSingleMarker &&
-      visible.length < 3
-    ) {
+    if (!initialTransforms.length && visible.length < 3) {
       for (const marker of visible) {
         const source = markerCornersInScreen(
           marker.layout.center,
@@ -615,8 +601,7 @@ function recoverMarkersFromLayouts(
       }
     }
     const transforms = initialTransforms.flatMap((initial) => {
-      if (options.recoverFromSingleMarker && visible.length < 3)
-        return [initial];
+      if (visible.length < 3) return [initial];
       try {
         return [markerHomographyFromVisible(visible, initial)];
       } catch {
@@ -636,7 +621,6 @@ function recoverMarkersFromLayouts(
           target,
           transform,
           [...detected, ...recovered.values()],
-          options.recoverFromSingleMarker === true,
         );
         if (!candidate) continue;
         const existing = recovered.get(candidate.id);
@@ -755,23 +739,18 @@ export class MarkerCalibrationDetector {
     dictionaryName: MARKER_CALIBRATION_DICTIONARY,
     maxHammingDistance: 5,
   });
-  private readonly singleRasterCache = new WeakMap<
+  private readonly anchorRasterCache = new WeakMap<
     Buffer,
     Promise<RasterImage>
   >();
 
-  async detectFrame(
-    jpeg: Buffer,
-    layout: MarkerCalibrationLayout,
-    options: MarkerDetectionOptions = {},
-  ) {
+  async detectFrame(jpeg: Buffer, layout: MarkerCalibrationLayout) {
     const expectedIds = new Set(layout.markers.map((marker) => marker.id));
     const decoded = await this.decodeFrame(
       jpeg,
       expectedIds,
       [expectedIds],
       [layout],
-      options,
     );
     return this.detectDecodedFrame(decoded, layout);
   }
@@ -781,16 +760,15 @@ export class MarkerCalibrationDetector {
     expectedIds: ReadonlySet<number>,
     groups: readonly ReadonlySet<number>[] = [expectedIds],
     layouts: readonly MarkerCalibrationLayout[] = [],
-    options: MarkerDetectionOptions = {},
   ): Promise<DecodedMarkerFrame> {
-    const prepare = async (mode: 'plain' | 'enhanced' | 'single') => {
-      if (mode === 'single') {
-        const cached = this.singleRasterCache.get(jpeg);
+    const prepare = async (mode: 'plain' | 'enhanced' | 'anchor') => {
+      if (mode === 'anchor') {
+        const cached = this.anchorRasterCache.get(jpeg);
         if (cached) return cached;
       }
       const pending = (async () => {
         let pipeline: sharp.Sharp;
-        if (mode === 'single') {
+        if (mode === 'anchor') {
           const contrast = await sharp(jpeg, {
             limitInputPixels: 16_777_216,
           })
@@ -832,7 +810,7 @@ export class MarkerCalibrationDetector {
           ),
         };
       })();
-      if (mode === 'single') this.singleRasterCache.set(jpeg, pending);
+      if (mode === 'anchor') this.anchorRasterCache.set(jpeg, pending);
       return pending;
     };
     const detectOn = (image: {
@@ -880,13 +858,12 @@ export class MarkerCalibrationDetector {
       if (expectedMarkerCount(enhancedMarkers, expectedIds) > baseCount)
         source = enhancedSource;
     }
-    detected = recoverMarkersFromLayouts(source, layouts, detected, options);
+    detected = recoverMarkersFromLayouts(source, layouts, detected);
     if (enhancedSource && source !== enhancedSource) {
       const enhancedRecovery = recoverMarkersFromLayouts(
         enhancedSource,
         layouts,
         detected,
-        options,
       );
       if (
         expectedMarkerCount(enhancedRecovery, expectedIds) >
@@ -896,25 +873,20 @@ export class MarkerCalibrationDetector {
         source = enhancedSource;
       }
     }
-    if (
-      options.recoverFromSingleMarker &&
-      !enough(detected) &&
-      layouts.length
-    ) {
-      const singleSource = await prepare('single');
-      const singleMarkers = detectOn(singleSource);
-      const singleRecovery = recoverMarkersFromLayouts(
-        singleSource,
+    if (!enough(detected) && layouts.length) {
+      const anchorSource = await prepare('anchor');
+      const anchorMarkers = detectOn(anchorSource);
+      const anchorRecovery = recoverMarkersFromLayouts(
+        anchorSource,
         layouts,
-        merge(detected, singleMarkers),
-        options,
+        merge(detected, anchorMarkers),
       );
       if (
-        expectedMarkerCount(singleRecovery, expectedIds) >
+        expectedMarkerCount(anchorRecovery, expectedIds) >
         expectedMarkerCount(detected, expectedIds)
       ) {
-        detected = singleRecovery;
-        source = singleSource;
+        detected = anchorRecovery;
+        source = anchorSource;
       }
     }
     if (!enough(detected)) {
@@ -934,12 +906,7 @@ export class MarkerCalibrationDetector {
         );
         // A mirrored capture only becomes comparable with the page layout
         // after its corners are mapped back into the source frame.
-        detected = recoverMarkersFromLayouts(
-          source,
-          layouts,
-          detected,
-          options,
-        );
+        detected = recoverMarkersFromLayouts(source, layouts, detected);
         if (enough(detected)) break;
       }
     }

@@ -29,6 +29,7 @@ import {
   measureCalibrationExposure,
   measureExposure,
   measureFocus,
+  measureMarkerFocus,
   measureTone,
   measureWhiteBalance,
 } from './imaging-metrics.js';
@@ -89,6 +90,36 @@ interface StoredCameraImaging {
   calibratedAt: string;
 }
 
+export type MarkerFocusStrategy = 'auto' | 'coarse';
+
+export interface MarkerImagingOptions {
+  /**
+   * `auto` forces one autofocus reacquisition and falls back to a manual scan
+   * when it cannot improve marker detail. `coarse` always scans the focus
+   * range, which is useful for a second capture after zero markers.
+   */
+  focusStrategy?: MarkerFocusStrategy;
+}
+
+export interface MarkerFocusSnapshot {
+  mode: CameraControlMode;
+  value: number;
+  score?: number;
+}
+
+export interface MarkerImagingDiagnostics {
+  focusStrategy: MarkerFocusStrategy;
+  focusBefore?: MarkerFocusSnapshot;
+  focusAfter?: MarkerFocusSnapshot;
+  autofocusTriggered: boolean;
+  autofocusStable?: boolean;
+  coarseFocus?: {
+    candidates: Array<{ value: number; score: number }>;
+    selected?: number;
+  };
+  warnings: string[];
+}
+
 type AnyStoredCameraImaging = StoredCameraImaging | LegacyStoredCameraImaging;
 
 const SAMPLE_INTERVAL_MS = 1_500;
@@ -103,6 +134,10 @@ const MAX_CAPTURE_ITERATIONS = 3;
 const MAX_STEP_UNITS = 3;
 const CONTROL_SETTLE_MS = 120;
 const MARKER_FOCUS_SETTLE_MS = 600;
+const MARKER_AF_SAMPLE_INTERVAL_MS = 180;
+const MARKER_AF_MAX_SAMPLES = 4;
+const MARKER_FOCUS_SCAN_POINTS = 9;
+const MARKER_FOCUS_IMPROVEMENT_RATIO = 1.03;
 const MARKER_EXPOSURE_ATTEMPTS = 3;
 const WHITE_BALANCE_SETTLE_MS = 350;
 const WHITE_BALANCE_SAMPLE_COUNT = 3;
@@ -391,6 +426,7 @@ export class CameraImagingController {
   private closed = false;
   private imagingOperation = Promise.resolve();
   private readonly markerImagingScope = new AsyncLocalStorage<true>();
+  private lastMarkerImagingValue?: MarkerImagingDiagnostics;
   private calibratingScreens = new Set<string>();
   private pendingCalibrations = new Map<string, Set<string>>();
   private screenErrors = new Map<string, string>();
@@ -759,8 +795,17 @@ export class CameraImagingController {
     return this.runImagingOperation(work);
   }
 
+  markerImagingDiagnostics(): MarkerImagingDiagnostics | undefined {
+    return this.lastMarkerImagingValue
+      ? structuredClone(this.lastMarkerImagingValue)
+      : undefined;
+  }
+
   /** Tune the painted marker scene before a screen ROI exists. */
-  withMarkerImaging<T>(capture: () => Promise<T>): Promise<T> {
+  withMarkerImaging<T>(
+    capture: () => Promise<T>,
+    options: MarkerImagingOptions = {},
+  ): Promise<T> {
     if (this.markerImagingScope.getStore()) return capture();
     return this.runImagingOperation(() =>
       this.markerImagingScope.run(true, async () => {
@@ -787,23 +832,18 @@ export class CameraImagingController {
                   updatedAt: Date.now(),
                 };
               };
-              let focusStarted = 0;
-              if (focus?.supportsAuto && focus.mode === 'manual') {
-                original.focus = focus;
-                await controls.set('focus', focus.value, 'auto');
-                focusStarted = Date.now();
-              }
               if (exposure?.supportsManual)
                 await this.adjustMarkerExposure(controls, exposure, () => {
                   original.exposure = exposure;
                 });
-              if (focusStarted)
-                await delay(
-                  Math.max(
-                    0,
-                    MARKER_FOCUS_SETTLE_MS - (Date.now() - focusStarted),
-                  ),
+              if (focus) {
+                original.focus = focus;
+                await this.prepareMarkerFocus(
+                  controls,
+                  focus,
+                  options.focusStrategy ?? 'auto',
                 );
+              }
             }
           } catch {
             // Unsupported or interrupted controls must still allow a marker scan.
@@ -817,6 +857,140 @@ export class CameraImagingController {
         }
       }),
     );
+  }
+
+  private async prepareMarkerFocus(
+    controls: CameraHardwareControl,
+    original: CameraControlValue,
+    strategy: MarkerFocusStrategy,
+  ) {
+    const initialScore = await this.measureMarkerFocusScore();
+    const diagnostics: MarkerImagingDiagnostics = {
+      focusStrategy: strategy,
+      focusBefore: {
+        mode: original.mode,
+        value: original.value,
+        score: initialScore,
+      },
+      autofocusTriggered: false,
+      warnings: [],
+    };
+    this.lastMarkerImagingValue = diagnostics;
+    let current = original;
+    let automaticScore = initialScore;
+    try {
+      if (current.supportsAuto) {
+        if (current.supportsManual) {
+          await controls.set('focus', current.value, 'manual');
+          await delay(CONTROL_SETTLE_MS);
+        }
+        await controls.set('focus', current.value, 'auto');
+        diagnostics.autofocusTriggered = true;
+        current = (await controls.read()).focus ?? current;
+        const automatic = await this.settleMarkerAutofocus();
+        automaticScore = automatic.score;
+        diagnostics.autofocusStable = automatic.stable;
+        current = automatic.focus;
+      }
+
+      const shouldScan =
+        current.supportsManual &&
+        Math.max(initialScore, automaticScore) > 0 &&
+        (strategy === 'coarse' ||
+          !current.supportsAuto ||
+          automaticScore < initialScore * MARKER_FOCUS_IMPROVEMENT_RATIO);
+      if (shouldScan) {
+        const coarse = await this.coarseFocusMarkerScene(controls, current);
+        diagnostics.coarseFocus = {
+          candidates: coarse.candidates,
+          selected: coarse.best?.value,
+        };
+        if (
+          coarse.best &&
+          (strategy === 'coarse' ||
+            coarse.best.score > automaticScore * MARKER_FOCUS_IMPROVEMENT_RATIO)
+        ) {
+          await controls.set('focus', coarse.best.value, 'manual');
+          current = (await controls.read()).focus ?? current;
+        }
+      } else if (current.supportsAuto && current.mode !== 'auto') {
+        await controls.set('focus', current.value, 'auto');
+        current = (await controls.read()).focus ?? current;
+      }
+    } catch (error) {
+      diagnostics.warnings.push(
+        `Marker focus preflight failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    diagnostics.focusAfter = {
+      mode: current.mode,
+      value: current.value,
+      score: await this.measureMarkerFocusScore().catch(() => undefined),
+    };
+    this.lastMarkerImagingValue = diagnostics;
+  }
+
+  private async settleMarkerAutofocus() {
+    let focus = this.controls ? (await this.controls.read()).focus : undefined;
+    const scores: number[] = [];
+    await delay(MARKER_FOCUS_SETTLE_MS);
+    for (let index = 0; index < MARKER_AF_MAX_SAMPLES; index += 1) {
+      if (index) await delay(MARKER_AF_SAMPLE_INTERVAL_MS);
+      scores.push(await this.measureMarkerFocusScore());
+      focus = this.controls ? (await this.controls.read()).focus : focus;
+      if (scores.length >= 2) {
+        const prior = scores[scores.length - 2]!;
+        const next = scores[scores.length - 1]!;
+        if (Math.abs(next - prior) <= Math.max(1, next * 0.08)) break;
+      }
+    }
+    if (!focus)
+      throw new RobotArmError(
+        'VISION_UNAVAILABLE',
+        'Camera focus control disappeared during marker autofocus',
+      );
+    return {
+      focus,
+      score: medianValue(scores) ?? 0,
+      stable:
+        scores.length >= 2 &&
+        Math.abs(scores[scores.length - 1]! - scores[scores.length - 2]!) <=
+          Math.max(
+            1,
+            scores[scores.length - 1]! * MARKER_FOCUS_IMPROVEMENT_RATIO,
+          ),
+    };
+  }
+
+  private async coarseFocusMarkerScene(
+    controls: CameraHardwareControl,
+    focus: CameraControlValue,
+  ) {
+    const candidates = controlCandidates(focus, MARKER_FOCUS_SCAN_POINTS, true);
+    const readings: Array<{ value: number; score: number }> = [];
+    for (const value of candidates) {
+      await controls.set('focus', value, 'manual');
+      await delay(FOCUS_SETTLE_MS);
+      try {
+        readings.push({
+          value,
+          score: await this.measureMarkerFocusScore(),
+        });
+      } catch {
+        // A transient frame failure must not discard the other candidates.
+      }
+    }
+    const best = readings.reduce<{ value: number; score: number } | undefined>(
+      (current, reading) =>
+        !current || reading.score > current.score ? reading : current,
+      undefined,
+    );
+    return { candidates: readings, best };
+  }
+
+  private async measureMarkerFocusScore() {
+    const reading = await measureMarkerFocus(await this.freshFrame());
+    return reading.score;
   }
 
   private async adjustMarkerExposure(

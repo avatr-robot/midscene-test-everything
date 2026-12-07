@@ -140,6 +140,25 @@ export interface MarkerCalibrationAddTargetResult {
 export interface MarkerCalibrationDetectionResponse {
   session: MarkerCalibrationSession;
   frames: Partial<Record<string, DetectionFrame>>;
+  diagnostics?: MarkerCalibrationDiagnostics;
+}
+
+export interface MarkerCalibrationDiagnostics {
+  markerCapture?: {
+    attempts: Array<{
+      focusStrategy: 'auto' | 'coarse';
+      autofocusTriggered: boolean;
+      autofocusStable?: boolean;
+      focusBefore?: { mode: 'auto' | 'manual'; value: number; score?: number };
+      focusAfter?: { mode: 'auto' | 'manual'; value: number; score?: number };
+      coarseCandidates?: Array<{ value: number; score: number }>;
+      selectedFocus?: number;
+      frameMarkerCounts: number[];
+      markerCountsByTarget?: Record<string, number[]>;
+      maxMarkerSidePx: number[];
+      warnings: string[];
+    }>;
+  };
 }
 
 export interface ScreenDeviceSummary {

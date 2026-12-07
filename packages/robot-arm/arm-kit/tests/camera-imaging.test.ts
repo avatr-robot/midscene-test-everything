@@ -10,6 +10,11 @@ import type {
 } from '@midscene/robotics-vision/camera/types';
 import { describe, expect, it, rstest } from '@rstest/core';
 import sharp from 'sharp';
+import { calibrationPageMarkers } from '../src/assisted-contracts.js';
+import {
+  markerSvg,
+  screenMarkerLayout,
+} from '../src/camera/calibration-markers.js';
 import {
   classifyExposureExtreme,
   exposureTargetDirection,
@@ -23,6 +28,7 @@ import {
   CameraImagingController,
   cameraImagingFile,
 } from '../src/camera/imaging.js';
+import { MarkerCalibrationDetector } from '../src/camera/screen-marker-detector.js';
 import type { CameraCorrection } from '../src/contracts.js';
 
 class FakeCameraControl implements CameraHardwareControl {
@@ -220,6 +226,80 @@ describe('camera imaging', () => {
       await imaging.close();
     }
   });
+
+  it('coarsely refocuses an already-auto marker camera when the page starts blurred', async () => {
+    const controls = new FakeCameraControl();
+    controls.values.focus.value = 20;
+    const layout = {
+      revision: 1,
+      width: 400,
+      height: 800,
+      screen: { width: 400, height: 800, devicePixelRatio: 2 },
+      markers: calibrationPageMarkers(400, 800),
+    };
+    const markers = layout.markers
+      .map((marker) =>
+        markerSvg(marker.code).replace(
+          '<svg ',
+          `<svg x="${marker.x - marker.size / 2}" y="${marker.y - marker.size / 2}" width="${marker.size}" height="${marker.size}" `,
+        ),
+      )
+      .join('');
+    const source = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="900"><rect width="100%" height="100%" fill="#888"/><g transform="matrix(1,-.12,-.08,.84,295,70)"><rect width="400" height="800" fill="white"/>${markers}</g></svg>`,
+    );
+    const focusedFrame = async () => {
+      const distance = Math.abs(controls.values.focus.value - 156);
+      return sharp(source)
+        .blur(Math.min(4, distance / 30))
+        .jpeg({ quality: 95 })
+        .toBuffer();
+    };
+    const initial = await focusedFrame();
+    const detector = new MarkerCalibrationDetector();
+    await expect(
+      detector.detectFrame(initial, screenMarkerLayout(layout)),
+    ).rejects.toThrow('Only 0 calibration markers');
+    const stream = {
+      getInfo: () => ({ state: 'running', fps: 30 }),
+      getFrame: async () => ({ jpeg: await focusedFrame() }),
+    };
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      stream as never,
+      tmpdir(),
+      controls,
+    );
+    try {
+      const detection = await imaging.withMarkerImaging(async () => {
+        const frame = (await stream.getFrame()).jpeg;
+        return detector.detectFrame(frame, screenMarkerLayout(layout));
+      });
+      expect(detection.markerIds).toEqual(
+        layout.markers.map((marker) => marker.code),
+      );
+      expect(controls.setCalls).toContainEqual({
+        property: 'focus',
+        value: 20,
+        mode: 'auto',
+      });
+      const diagnostics = imaging.markerImagingDiagnostics();
+      expect(diagnostics).toMatchObject({
+        focusStrategy: 'auto',
+        autofocusTriggered: true,
+        focusBefore: { mode: 'auto', value: 20 },
+      });
+      expect(diagnostics?.focusAfter?.score).toBeGreaterThan(
+        diagnostics?.focusBefore?.score ?? Number.POSITIVE_INFINITY,
+      );
+      expect(diagnostics?.coarseFocus?.selected).toBeDefined();
+      expect(await controls.read()).toMatchObject({
+        focus: { mode: 'auto', value: 20 },
+      });
+    } finally {
+      await imaging.close();
+    }
+  }, 20_000);
 
   it('focuses the eye-level screen ROI without changing exposure or tone', async () => {
     const controls = new FakeCameraControl();
@@ -530,7 +610,7 @@ describe('camera imaging', () => {
           new Promise((_, reject) =>
             setTimeout(
               () => reject(new Error('nested marker imaging deadlocked')),
-              2_000,
+              15_000,
             ),
           ),
         ]),
@@ -538,7 +618,7 @@ describe('camera imaging', () => {
     } finally {
       await imaging.close();
     }
-  });
+  }, 20_000);
 
   it('rejects neutral patches with a clipped colour channel', async () => {
     const strips = Array.from({ length: 7 }, (_, index) => {

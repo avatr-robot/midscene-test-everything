@@ -26,6 +26,8 @@ import type { CameraStream } from './camera-stream.js';
 import {
   CameraImagingController,
   type CameraImagingStatus,
+  type MarkerImagingDiagnostics,
+  type MarkerImagingOptions,
   removeCameraImagingScreen,
 } from './imaging.js';
 import { cameraBackend } from './index.js';
@@ -476,8 +478,15 @@ export class CameraSession implements CalibrationVision {
     return (await this.stream.getFrame({ fresh: true, timeoutMs: 5000 })).jpeg;
   }
 
-  withMarkerImaging<T>(capture: () => Promise<T>): Promise<T> {
-    return this.imaging?.withMarkerImaging(capture) ?? capture();
+  withMarkerImaging<T>(
+    capture: () => Promise<T>,
+    options: MarkerImagingOptions = {},
+  ): Promise<T> {
+    return this.imaging?.withMarkerImaging(capture, options) ?? capture();
+  }
+
+  markerImagingDiagnostics(): MarkerImagingDiagnostics | undefined {
+    return this.imaging?.markerImagingDiagnostics();
   }
 
   /** Entry point for capture workflows that need a fresh exposure precheck. */
