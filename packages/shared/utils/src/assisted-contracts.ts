@@ -517,6 +517,8 @@ export interface WebVerificationEvidence {
 }
 export interface AssistedCalibrationState {
   id: string;
+  technicalSummary?: CalibrationTechnicalSummary;
+  logoDetails?: CalibrationTechnicalLogoReading;
   drawLogo?: boolean;
   logo?: CalibrationLogoStatus;
   cameraBoundaryPosition?: CartesianPose;
@@ -1043,6 +1045,68 @@ export type CalibrationBatchStage =
   | 'checking-visibility'
   | 'fitting-boundaries';
 
+export type CalibrationTechnicalStageKey =
+  | CalibrationBatchStage
+  | 'waiting'
+  | 'saving'
+  | 'boundary-review';
+
+export interface CalibrationTechnicalStageReading {
+  stage: CalibrationTechnicalStageKey;
+  screenId?: string;
+  durationMs: number;
+  modelRequests: number;
+}
+
+export interface CalibrationTechnicalCameraReading {
+  role: 'overhead' | 'side';
+  status: 'verified' | 'preview' | 'pending';
+  reason?: string;
+  cornerCount?: number;
+  expectedCornerCount?: number;
+  sampleCount?: number;
+  heightSpanMm?: number;
+  /** Reprojection errors in full-frame 0–1000 coordinates per axis. */
+  holdoutRms?: number;
+  maxScreenError?: number;
+  maxScreenErrorLimit?: number;
+}
+
+export interface CalibrationTechnicalModelReading {
+  provider: string;
+  modelName: string;
+  role?: 'primary' | 'backup';
+  requests: number;
+  timeouts: number;
+  retries: number;
+  /** Per-request effort values as sent to the endpoint. Null omits the field. */
+  reasoningEfforts?: { effort: string | null; requests: number }[];
+}
+
+export interface CalibrationTechnicalLogoReading {
+  screenId?: string;
+  status: 'completed' | 'failed' | 'interrupted' | 'not-started';
+  durationMs?: number;
+  expectedStrokes?: number;
+  retries?: number;
+  reason?: string;
+}
+
+export interface CalibrationTechnicalSummary {
+  /** Foreground elapsed time, including pauses while the run awaits input. */
+  elapsedMs: number;
+  /** Outbound vision requests, including transport retries and boundary review. */
+  modelRequests: number;
+  modelTimeouts: number;
+  modelRetries: number;
+  /** Request attribution is unavailable on summaries recorded before this field. */
+  models?: CalibrationTechnicalModelReading[];
+  backgroundMs?: number;
+  stages: CalibrationTechnicalStageReading[];
+  cameras?: CalibrationTechnicalCameraReading[];
+  logos?: CalibrationTechnicalLogoReading[];
+}
+
 /** Current command preview. Image points use full-frame 0–1000 coordinates. */
 export interface CalibrationMotionPreview {
   kind: 'lift' | 'traverse' | 'lower' | 'approach' | 'sample' | 'return';
@@ -1056,6 +1120,7 @@ export interface CalibrationMotionPreview {
 export interface CalibrationBatchState {
   id: string;
   revision: number;
+  technicalSummary?: CalibrationTechnicalSummary;
   status:
     | 'running'
     | 'waiting'
@@ -1070,6 +1135,9 @@ export interface CalibrationBatchState {
   automaticReference?: true;
   /** The operator confirmed the approach, transfer and return paths for this batch. */
   postponeBoundary?: true;
+  postCalibrationSideCameraId?: string;
+  /** Reconfirm the parking path after restoring the batch from disk. */
+  parkingRetryNeedsConfirmation?: true;
   postCalibrationBoundary?: 'pending' | 'verified';
   postCalibrationBoundaryIssue?:
     | 'insufficient-evidence'
@@ -1134,6 +1202,7 @@ export interface CalibrationBatchState {
     screenProfileId?: string;
     name: string;
     runIds: string[];
+    logoDetails?: CalibrationTechnicalLogoReading;
     /** Terminal marker comparison for the latest attempt on this screen. */
     markerProbeShadow?: CalibrationMarkerProbeShadowSummary;
     progress?: {

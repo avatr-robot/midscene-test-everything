@@ -5,6 +5,7 @@ import type {
   CalibrationMotionPreview,
   CalibrationPreviewPositions,
   CalibrationReferenceGuidance,
+  CalibrationTechnicalSummary,
   DebugLogoDrawingStatus,
   WebPoint,
   WorkstationScreenState,
@@ -86,6 +87,7 @@ import {
 } from './components/robot-arm/CalibrationBatchPanel';
 import { previewBoundaries } from './components/robot-arm/CalibrationPositionMarkers';
 import { ExplorationQualitySummary } from './components/robot-arm/CalibrationQualityWarnings';
+import { CalibrationTechnicalDetails } from './components/robot-arm/CalibrationTechnicalDetails';
 import { CameraMappingStep } from './components/robot-arm/CameraMappingStep';
 import { ExplorationProgress } from './components/robot-arm/ExplorationProgress';
 import { InstallationTeaching } from './components/robot-arm/InstallationTeaching';
@@ -174,7 +176,7 @@ function withBoundaryPreview(
   };
 }
 
-function appendGeometryBoundaries(
+function withGeometryBoundaryFallback(
   positions: CalibrationPreviewPositions | undefined,
   preview: NonNullable<
     CalibrationBatchState['postCalibrationBoundaryPreviews']
@@ -193,22 +195,14 @@ function appendGeometryBoundaries(
   )
     return positions;
   const existing = previewBoundaries(positions);
-  const additional = preview.lines.filter((line) => {
-    if (line.cameraId !== cameraId && line.cameraId !== pairedCameraId)
-      return false;
-    return !existing.some((saved) => {
-      if (!saved.cameraPositionVerified || line.cameraId !== saved.cameraId)
-        return false;
-      const dx = saved.end.x - saved.start.x;
-      const dy = saved.end.y - saved.start.y;
-      const length = Math.hypot(dx, dy);
-      return [line.start, line.end].every(
-        ({ x, y }) =>
-          Math.abs(dx * (y - saved.start.y) - dy * (x - saved.start.x)) <
-          length,
-      );
-    });
-  });
+  const additional = preview.lines.filter(
+    ({ cameraId: id }) =>
+      id !== undefined &&
+      (id === cameraId || id === pairedCameraId) &&
+      !existing.some(
+        (saved) => saved.cameraPositionVerified && saved.cameraId === id,
+      ),
+  );
   return additional.length
     ? { ...positions, boundaries: [...existing, ...additional] }
     : positions;
@@ -303,6 +297,7 @@ interface SingleStatus {
   phase: string;
   attemptId?: string;
   error?: string;
+  technicalSummary?: CalibrationTechnicalSummary;
 }
 
 /** The camera mapping → screen calibration flow inside the host's wizard. */
@@ -392,7 +387,9 @@ function GuidedContent({
   const [screenListError, setScreenListError] = useState<string>();
   const [error, setError] = useState<string>();
   const [mappingError, setMappingError] = useState<string>();
-  const [singleFailure, setSingleFailure] = useState<SingleStatus>();
+  const [singleTerminal, setSingleTerminal] = useState<
+    SingleStatus & { screenId: string }
+  >();
   const [teachingRevision, setTeachingRevision] = useState(0);
   const [loadError, setLoadError] = useState<string>();
   const [imagingSwitchError, setImagingSwitchError] = useState<string>();
@@ -698,7 +695,7 @@ function GuidedContent({
   const currentStep = useRef(step);
   currentStep.current = step;
   const eyeLevelFocusKey = useRef<string>();
-  const reportedSingleFailure = useRef<string>();
+  const dismissedSingleResult = useRef<string>();
   const refreshSequence = useRef(0);
   const currentBase = useRef(base);
   currentBase.current = base;
@@ -839,10 +836,13 @@ function GuidedContent({
           }
         }
       }
-      setSingleFailure(
-        singleStatus.phase === 'error' &&
-          singleStatus.attemptId !== reportedSingleFailure.current
-          ? singleStatus
+      setSingleTerminal(
+        !inBatch &&
+          (singleStatus.phase === 'error' ||
+            (singleStatus.phase === 'cancelled' &&
+              singleStatus.technicalSummary)) &&
+          singleStatus.attemptId !== dismissedSingleResult.current
+          ? { ...singleStatus, screenId }
           : undefined,
       );
     },
@@ -1257,7 +1257,7 @@ function GuidedContent({
                 neighborPreview,
               );
           }
-          previewPositions = appendGeometryBoundaries(
+          previewPositions = withGeometryBoundaryFallback(
             previewPositions,
             geometryPreviews?.overhead,
             cameraId,
@@ -1288,7 +1288,7 @@ function GuidedContent({
       let previewPositions: CalibrationPreviewPositions | undefined;
       if (screen.id === activeId && !outlineBlocked) {
         const positions = match.previewPositions;
-        previewPositions = appendGeometryBoundaries(
+        previewPositions = withGeometryBoundaryFallback(
           verifiedOnly
             ? withBoundaryPreview(positions, {
                 boundaries: verifiedBoundaryLines(
@@ -2420,18 +2420,41 @@ function GuidedContent({
                       }
                 }
               />
-              {step === 3 && singleFailure?.error && (
-                <Alert
-                  type="error"
-                  showIcon
-                  message={calibrationErrorText(singleFailure.error)}
-                  closable
-                  onClose={() => {
-                    reportedSingleFailure.current = singleFailure.attemptId;
-                    setSingleFailure(undefined);
-                  }}
-                />
-              )}
+              {step === 3 &&
+                singleTerminal?.screenId === selectedId &&
+                (singleTerminal.error || singleTerminal.technicalSummary) && (
+                  <Alert
+                    type={singleTerminal.phase === 'error' ? 'error' : 'info'}
+                    showIcon
+                    message={
+                      singleTerminal.error
+                        ? calibrationErrorText(singleTerminal.error)
+                        : t(
+                            singleTerminal.phase === 'error'
+                              ? 'Calibration failed'
+                              : 'Calibration stopped',
+                          )
+                    }
+                    action={
+                      singleTerminal.technicalSummary && (
+                        <CalibrationTechnicalDetails
+                          key={singleTerminal.attemptId}
+                          status={
+                            singleTerminal.phase === 'error'
+                              ? 'failed'
+                              : 'stopped'
+                          }
+                          summary={singleTerminal.technicalSummary}
+                        />
+                      )
+                    }
+                    closable
+                    onClose={() => {
+                      dismissedSingleResult.current = singleTerminal.attemptId;
+                      setSingleTerminal(undefined);
+                    }}
+                  />
+                )}
               {error && (
                 <Alert
                   type="error"
@@ -2555,11 +2578,13 @@ function GuidedContent({
                 (!dualCameraMode || soleScreen) &&
                 !batchActive &&
                 !runningLayout && (
-                  <details>
-                    <summary>{t('More options')}</summary>
+                  <>
                     {logoOption}
-                    {debugDrawing}
-                  </details>
+                    <details>
+                      <summary>{t('More options')}</summary>
+                      {debugDrawing}
+                    </details>
+                  </>
                 )}
               {batchRunning ? null : !config ? (
                 !loadError && <Spin />
@@ -2861,6 +2886,7 @@ function GuidedContent({
                           footer={footer}
                           result={config.result}
                           completedAttempt={lease?.phase === 'completed'}
+                          technicalSummary={lease?.technicalSummary}
                           onConnectPhone={() => setPhonesOpen(true)}
                           onCheckCamera={checkCameraBeforeCalibration}
                           cameraCheckRequired={outlineBlocked}

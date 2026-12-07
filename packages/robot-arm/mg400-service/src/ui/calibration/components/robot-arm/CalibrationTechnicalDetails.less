@@ -1,0 +1,146 @@
+.calibration-technical-modal {
+  .ant-modal-content {
+    display: flex;
+    flex-direction: column;
+    max-block-size: min(640px, calc(100vh - 24px));
+    max-block-size: min(640px, calc(100dvh - 24px));
+    padding: 16px;
+  }
+
+  .ant-modal-header {
+    flex: none;
+    padding-inline-end: 32px;
+    margin-block-end: 8px;
+  }
+
+  .ant-modal-close {
+    inset-block-start: 8px;
+    inset-inline-end: 8px;
+  }
+
+  .ant-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-block-size: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+
+    > .ant-alert {
+      flex: none;
+    }
+  }
+
+  .calibration-technical-overview {
+    flex: none;
+
+    .ant-descriptions-row > th,
+    .ant-descriptions-row > td {
+      padding-block-end: 2px;
+    }
+
+    .ant-descriptions-item-label {
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .ant-descriptions-item-content {
+      font-weight: 600;
+    }
+  }
+
+  .calibration-technical-tabs {
+    flex: 1 1 auto;
+    min-block-size: 0;
+
+    > .ant-tabs-nav {
+      flex: none;
+      margin-block-end: 8px;
+    }
+
+    .ant-tabs-tab {
+      padding-block: 6px;
+    }
+
+    > .ant-tabs-content-holder,
+    .ant-tabs-content {
+      display: flex;
+      flex: 1 1 auto;
+      flex-direction: column;
+      min-block-size: 0;
+    }
+
+    .ant-tabs-tabpane {
+      min-block-size: 0;
+      overflow: auto;
+      overscroll-behavior: contain;
+    }
+  }
+
+  .calibration-technical-reading,
+  .calibration-technical-logo {
+    display: grid;
+    gap: 8px;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .calibration-technical-logo {
+    gap: 4px;
+    padding-block: 6px;
+  }
+
+  .calibration-technical-filter {
+    inline-size: fit-content;
+    max-inline-size: 100%;
+  }
+
+  .ant-table-thead > tr > th,
+  .ant-table-tbody > tr > td {
+    padding: 5px 8px;
+  }
+
+  .ant-table-pagination.ant-pagination {
+    margin-block: 8px 0;
+  }
+
+  .calibration-technical-numeric {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .calibration-technical-scope {
+    margin-inline-start: 8px;
+  }
+
+  .calibration-technical-meta {
+    display: block;
+  }
+
+  .calibration-technical-meta,
+  .calibration-technical-scope {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 420px) {
+  .calibration-technical-modal {
+    .ant-modal-content {
+      padding: 12px;
+    }
+
+    .calibration-technical-tabs .ant-tabs-tab + .ant-tabs-tab {
+      margin-inline-start: 16px;
+    }
+
+    .calibration-technical-scope {
+      display: block;
+      margin-inline-start: 0;
+    }
+
+    .ant-table-thead > tr > th,
+    .ant-table-tbody > tr > td {
+      padding-inline: 5px;
+    }
+  }
+}

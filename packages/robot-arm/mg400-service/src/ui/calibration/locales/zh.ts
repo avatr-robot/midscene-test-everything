@@ -77,6 +77,8 @@ const calibrationZh: Record<string, string> = {
     '整批屏幕完成实测后，才能自动返回已确认的起点。',
   'The camera could not verify every screen from the confirmed starting point.':
     '相机在已确认的起点无法核验所有屏幕。',
+  'The camera could not verify every screen from the shared Safe Position.':
+    '相机在候选共用安全位无法核验所有屏幕。',
   'Marker detection was unavailable for this view.':
     '这一路未能完成标定码识别。',
   'Four corner markers and at least one check marker detected.':

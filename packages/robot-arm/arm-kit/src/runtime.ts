@@ -16,13 +16,17 @@ import type {
   AutomaticCaptureHost,
   CalibrationBatchState,
 } from './assisted-contracts.js';
-import { assertParkingCorridor } from './calibration/camera-avoidance.js';
+import {
+  assertParkingCorridor,
+  sharedParkingRetreatPoints,
+} from './calibration/camera-avoidance.js';
 import {
   type LogoCanvasSession,
   drawCalibrationLogo,
 } from './calibration/draw-logo.js';
 import { screenContactMm, screenPoseMm } from './calibration/geometry.js';
 import { savedCalibrationReference } from './calibration/reference-position.js';
+import { calibrationQuad } from './calibration/screen-position.js';
 import { contactDepthMm, surfaceClearanceMm } from './calibration/surface.js';
 import {
   type BatchMotionPreviewCallback,
@@ -4552,135 +4556,217 @@ export class RobotArmRuntime extends RobotKernel {
         }
       };
       if (postponed) {
-        check();
-        const actual = await host.read();
         const offset = ctx.tool.offsetMm;
-        const actualTip = contactPoint(actual, offset);
         const referenceTip = contactPoint(postponed.referencePose, offset);
+        const sourceQuad = calibrationQuad(profile, ctx.screen);
+        const retreats = sourceQuad
+          ? sharedParkingRetreatPoints(referenceTip, [
+              ...sourceQuad,
+              ...parking.obstacles.flat(),
+            ])
+          : [];
+        const candidates = retreats.length ? retreats : [referenceTip];
         const clearancePlanes = [
           { geometry: profile, clearanceMm: ctx.screen.safeHeightMm },
           ...(screenClearances ?? []),
         ];
-        const referenceAtCurrentOrientation = flangePose(
-          referenceTip,
-          actual.orientation,
-          offset,
-        );
-        const travelZ = Math.max(
-          actualTip.z,
-          referenceTip.z,
-          (ctx.minimumTravelTipZMm ?? Number.NEGATIVE_INFINITY) + 0.5,
-          (parking.corridorTravelTipZMm ?? Number.NEGATIVE_INFINITY) + 0.5,
-          ...clearancePlanes.flatMap((plane) => [
-            minimumClearanceTipZ(plane, actual, offset),
-            minimumClearanceTipZ(plane, referenceAtCurrentOrientation, offset),
-          ]),
-        );
-        const lift = flangePose(
-          { ...actualTip, z: travelZ },
-          actual.orientation,
-          offset,
-        );
-        const target = flangePose(
-          { ...referenceTip, z: travelZ },
-          actual.orientation,
-          offset,
-        );
-        assertParkingCorridor(actualTip, parking.corridor);
-        assertBatchParking(state, ctx, target);
-        assertParkingScreenClearances(state, ctx, lift);
-        assertParkingScreenClearances(state, ctx, target);
-        const route = [
-          { leg: 'lift' as const, from: actual, pose: lift },
-          { leg: 'traverse' as const, from: lift, pose: target },
-        ].filter(
-          ({ from, pose }) => distance(pose.positionMm, from.positionMm) > 1e-6,
-        );
         const motion = {
           speed: scaleSpeed(ctx.screen.actionSpeed, 0.1),
           acceleration: scaleAcceleration(ctx.screen.actionAcceleration, 0.1),
         };
-        const [first] = route;
-        try {
-          if (first)
-            reportBatchMotionSegment(
-              onMotionPreview,
-              first.leg === 'lift' ? 'lift' : 'return',
-              'preflight',
-              first.from,
-              first.pose,
-              offset,
-            );
-          await host.preflight(
-            sampleTransferRoute([actual, ...route.map(({ pose }) => pose)]),
-            motion,
+        if (retreats.length)
+          this.audit('calibration', auditId, 'completed', {
+            stage: 'shared-parking-retreat',
+            contextVersion,
+            reason: 'start-inside-parking-footprint',
+            referenceTip,
+            candidates,
+          });
+        assertParkingCorridor(referenceTip, parking.corridor);
+        let reachedRetreat = false;
+        for (const [candidateIndex, point] of candidates.entries()) {
+          check();
+          const actual = await host.read();
+          const actualTip = contactPoint(actual, offset);
+          const toPose = (tip: typeof actualTip) =>
+            flangePose(tip, actual.orientation, offset);
+          const tips = [
+            actualTip,
+            ...(!reachedRetreat && retreats.length ? [referenceTip] : []),
+            { ...point, z: referenceTip.z },
+          ];
+          const travelZ = Math.max(
+            actualTip.z,
+            referenceTip.z,
+            (ctx.minimumTravelTipZMm ?? Number.NEGATIVE_INFINITY) + 0.5,
+            (parking.corridorTravelTipZMm ?? Number.NEGATIVE_INFINITY) + 0.5,
+            ...clearancePlanes.flatMap((plane) =>
+              tips.map((tip) =>
+                minimumClearanceTipZ(plane, toPose(tip), offset),
+              ),
+            ),
           );
-          for (const [index, { leg, from, pose }] of route.entries()) {
-            reportBatchMotionSegment(
-              onMotionPreview,
-              leg === 'lift' ? 'lift' : 'return',
-              'moving',
-              from,
-              pose,
-              offset,
+          const poses = [
+            actual,
+            ...tips.map((tip) => toPose({ ...tip, z: travelZ })),
+          ];
+          const target = poses.at(-1)!;
+          const route = poses.slice(1).flatMap((pose, index) => {
+            const from = poses[index];
+            if (distance(from.positionMm, pose.positionMm) <= 1e-6) return [];
+            return [
+              {
+                from,
+                pose,
+                leg: index === 0 ? ('lift' as const) : ('traverse' as const),
+              },
+            ];
+          });
+          const rank = candidateIndex + 1;
+          let preflightComplete = false;
+          try {
+            assertParkingCorridor(actualTip, parking.corridor);
+            assertBatchParking(state, ctx, target);
+            for (const pose of poses.slice(1))
+              assertParkingScreenClearances(state, ctx, pose);
+            const [first] = route;
+            if (first)
+              reportBatchMotionSegment(
+                onMotionPreview,
+                first.leg === 'lift' ? 'lift' : 'return',
+                'preflight',
+                first.from,
+                first.pose,
+                offset,
+              );
+            await host.preflight(
+              sampleTransferRoute([actual, ...route.map(({ pose }) => pose)]),
+              motion,
             );
-            await host.move(pose, {
-              ...motion,
-              beforeSubmit: check,
-              sharedParkingTravel: index === 0 ? { rank: 1, leg } : undefined,
-            });
-            reportBatchMotionPreview(onMotionPreview);
-            const stopped = await this.motionExecutor.stable(
-              pose,
-              5000,
-              check,
-              (ms) => this.hold(ms),
-            );
-            if (onBoundaryPose && leg === 'lift' && index + 1 < route.length) {
+            preflightComplete = true;
+            if (
+              onBoundaryPose &&
+              retreats.length &&
+              !reachedRetreat &&
+              route.length
+            ) {
               await observeBoundaryPose(
                 onBoundaryPose,
-                stopped,
+                actual,
                 host.signal,
-                'lift',
+                'transfer',
               );
               check();
             }
-          }
-        } finally {
-          reportBatchMotionPreview(onMotionPreview);
-        }
-        check();
-        const pose = route.length
-          ? await host.read()
-          : await this.motionExecutor.stable(actual, 5000, check, (ms) =>
-              this.hold(ms),
+            for (const [index, { leg, from, pose }] of route.entries()) {
+              reportBatchMotionSegment(
+                onMotionPreview,
+                leg === 'lift' ? 'lift' : 'return',
+                'moving',
+                from,
+                pose,
+                offset,
+              );
+              await host.move(pose, {
+                ...motion,
+                beforeSubmit: check,
+                sharedParkingTravel: index === 0 ? { rank, leg } : undefined,
+              });
+              reportBatchMotionPreview(onMotionPreview);
+              const stopped = await this.motionExecutor.stable(
+                pose,
+                5000,
+                check,
+                (ms) => this.hold(ms),
+              );
+              if (
+                onBoundaryPose &&
+                (leg === 'lift' || retreats.length) &&
+                index + 1 < route.length
+              ) {
+                await observeBoundaryPose(
+                  onBoundaryPose,
+                  stopped,
+                  host.signal,
+                  leg === 'lift' ? 'lift' : 'transfer',
+                );
+                check();
+              }
+            }
+          } catch (error) {
+            if (
+              preflightComplete ||
+              candidateIndex + 1 === candidates.length ||
+              !isRobotArmError(error) ||
+              ![
+                'OUT_OF_RANGE',
+                'UNREACHABLE_TARGET',
+                'CAMERA_BOUNDARY_EXCEEDED',
+                'UNSAFE_OBSERVATION',
+              ].includes(error.code)
+            )
+              throw error;
+            check();
+            this.audit(
+              'calibration',
+              auditId,
+              'failed',
+              {
+                stage: 'shared-parking-retreat',
+                contextVersion,
+                rank,
+                result: 'preflight-rejected',
+                target,
+              },
+              error,
             );
-        assertBatchParking(state, ctx, pose);
-        assertParkingScreenClearances(state, ctx, pose);
-        if (onBoundaryPose)
-          await observeBoundaryPose(
-            onBoundaryPose,
-            pose,
-            host.signal,
-            'parking',
-          );
-        const visibility = await verifyCameraVisibility(pose);
-        if (!visibility.clear) {
+            continue;
+          } finally {
+            reportBatchMotionPreview(onMotionPreview);
+          }
+          check();
+          const pose = route.length
+            ? await host.read()
+            : await this.motionExecutor.stable(actual, 5000, check, (ms) =>
+                this.hold(ms),
+              );
+          assertBatchParking(state, ctx, pose);
+          assertParkingScreenClearances(state, ctx, pose);
+          if (onBoundaryPose)
+            await observeBoundaryPose(
+              onBoundaryPose,
+              pose,
+              host.signal,
+              'parking',
+            );
+          const visibility = await verifyCameraVisibility(pose);
+          if (visibility.clear) return { pose, visibility };
           const screens = visibility.screens
             .filter((screen) => screen.clear !== true)
             .map(({ id, assessment, reason }) => ({ id, assessment, reason }));
+          const incomplete = screens.some(
+            ({ assessment }) => assessment === 'insufficient-evidence',
+          );
+          if (!incomplete && rank < candidates.length) {
+            reachedRetreat = true;
+            continue;
+          }
           throw new RobotArmError(
-            screens.some(
-              ({ assessment }) => assessment === 'insufficient-evidence',
-            )
+            incomplete
               ? 'VISIBILITY_INSUFFICIENT_EVIDENCE'
               : 'CAMERA_VIEW_OBSTRUCTED',
-            'The camera could not verify every screen from the confirmed starting point.',
+            retreats.length
+              ? 'The camera could not verify every screen from the shared Safe Position.'
+              : 'The camera could not verify every screen from the confirmed starting point.',
             409,
             { screens },
           );
         }
-        return { pose, visibility };
+        throw new RobotArmError(
+          'CAMERA_AVOIDANCE_FAILED',
+          'No reachable camera-clear Safe Position was found within the bounded search.',
+          409,
+        );
       }
       if (operatorConfirmed) {
         check();

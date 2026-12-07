@@ -472,6 +472,7 @@ async function readReferenceModel({
       const text = await requestVisionText({
         ...request,
         jsonMode: true,
+        retry: request.retry || attempt > 1,
         signal: AbortSignal.any([
           signal,
           AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),

@@ -152,7 +152,7 @@ export async function detectCalibrationMarkers(
   return result;
 }
 
-function fitCalibrationMarkerMapping(
+export function fitCalibrationMarkerMapping(
   observed: readonly { id: number; corners: ImagePoint[] }[],
   markers: Markers,
 ) {

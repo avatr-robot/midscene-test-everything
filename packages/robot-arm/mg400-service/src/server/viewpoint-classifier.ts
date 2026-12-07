@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { RobotArmError } from '@midscene/arm-kit';
+import { startCalibrationModelRequest } from './calibration-telemetry.js';
 
 export interface ViewpointModelConfig {
   provider: string;
@@ -93,6 +94,25 @@ type VisionRequestOptions = { json: boolean; reasoning?: 'none' | 'low' };
 const responseReasoning = new Map<string, 'low' | null>();
 const REASONING_TOKEN_RESERVE = 800;
 
+function isVisionTimeout(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  return (
+    ('name' in error && error.name === 'TimeoutError') ||
+    ('code' in error &&
+      typeof error.code === 'string' &&
+      (error.code === 'ETIMEDOUT' ||
+        (error.code.startsWith('UND_ERR_') && error.code.endsWith('_TIMEOUT'))))
+  );
+}
+
+function visionRequestTimedOut(error: unknown, signal: AbortSignal): boolean {
+  return (
+    isVisionTimeout(error) ||
+    (error instanceof Error && isVisionTimeout(error.cause)) ||
+    (signal.aborted && isVisionTimeout(signal.reason))
+  );
+}
+
 export async function requestVisionText({
   frames,
   prompt,
@@ -105,6 +125,7 @@ export async function requestVisionText({
   onRequest,
   allowFormatRetry = true,
   retrySocketFailure = false,
+  retry = false,
 }: {
   frames: readonly Pick<ViewpointFrame, 'jpeg'>[];
   prompt: string;
@@ -120,6 +141,8 @@ export async function requestVisionText({
   allowFormatRetry?: boolean;
   /** Retry one transient transport failure during batch preflight. */
   retrySocketFailure?: boolean;
+  /** The caller is repeating an earlier model observation. */
+  retry?: boolean;
 }): Promise<string> {
   const baseUrl = new URL(model.baseUrl);
   if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:')
@@ -143,7 +166,7 @@ export async function requestVisionText({
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  const body = ({ json, reasoning }: VisionRequestOptions): unknown => {
+  const body = ({ json, reasoning }: VisionRequestOptions) => {
     if (isAnthropic) {
       headers['x-api-key'] = model.apiKey;
       headers['anthropic-version'] = '2023-06-01';
@@ -212,20 +235,33 @@ export async function requestVisionText({
     fetchImpl === fetch && !bypassesProxy(baseUrl)
       ? await getProxyDispatcher()
       : undefined;
+  let requestsSent = 0;
   const send = async (options: VisionRequestOptions) => {
     signal.throwIfAborted();
     let response: Response;
+    let recordTimeout: (() => void) | undefined;
     try {
+      const requestBody = body(options);
       const request = {
         method: 'POST',
         headers,
-        body: JSON.stringify(body(options)),
+        body: JSON.stringify(requestBody),
         signal,
         ...(dispatcher ? { dispatcher } : {}),
       } satisfies RequestInit & { dispatcher?: ProxyAgent };
       onRequest?.();
+      recordTimeout = startCalibrationModelRequest(
+        model,
+        retry || requestsSent > 0,
+        'reasoning' in requestBody
+          ? (requestBody.reasoning?.effort ?? null)
+          : null,
+      );
+      requestsSent += 1;
       response = await fetchImpl(endpoint, request);
     } catch (error) {
+      if (recordTimeout && visionRequestTimedOut(error, signal))
+        recordTimeout();
       const cause =
         error && typeof error === 'object' && 'cause' in error
           ? (error as { cause?: { code?: string; message?: string } }).cause
@@ -245,7 +281,12 @@ export async function requestVisionText({
         { cause: cause ?? error },
       );
     }
-    const text = await response.text();
+    if (response.status === 408 || response.status === 504) recordTimeout?.();
+    const text = await response.text().catch((error) => {
+      if (recordTimeout && visionRequestTimedOut(error, signal))
+        recordTimeout();
+      throw error;
+    });
     if (!response.ok)
       throw new Error(
         `VLM request failed (HTTP ${response.status}): ${text.slice(0, 400)}`,

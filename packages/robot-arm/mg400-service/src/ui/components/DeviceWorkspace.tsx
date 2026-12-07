@@ -445,8 +445,17 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
           },
         }
       : selected;
+  // Eye-level previews use the screen calibration owned by the overhead camera.
+  const readinessDeviceId =
+    selectedViewpoint === 'front' &&
+    calibrationCamera &&
+    calibrationCamera.id !== selectedId
+      ? calibrationCamera.stream?.state === 'running'
+        ? (calibrationScreen?.id ?? calibrationCamera.id)
+        : undefined
+      : deviceId;
   const readiness = useDeviceReadiness(
-    running ? deviceId : undefined,
+    running && robotReady ? readinessDeviceId : undefined,
     JSON.stringify([
       setupSession,
       selectedId,
@@ -460,7 +469,9 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
     JSON.stringify([setupSession, configurationRevision, previewRevision]),
   );
   const perspectiveBlocked = perspective.summary?.state === 'invalid';
-  const switchingScreen = Boolean(readiness && readiness.id !== deviceId);
+  const switchingScreen = Boolean(
+    readiness && readiness.id !== readinessDeviceId,
+  );
   const ready = !switchingScreen && readiness?.status === 'ready';
   const runtimeState = arm.state;
   const robotState = runtimeState?.state;

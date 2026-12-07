@@ -27,6 +27,7 @@ import { createConnectRegistry } from '@midscene/robotics-shared/connect-registr
 import { SCREEN_DRIFT_DETECTION_ENABLED } from '@midscene/robotics-shared/contracts';
 import { connectPrimitives } from '@midscene/robotics-shared/device-protocol';
 import { PlaygroundArmControls } from './arm-controls.js';
+import { runWithCalibrationTelemetry } from './calibration-telemetry.js';
 import {
   type CameraPreviewView,
   clearStandaloneCorrection,
@@ -1230,12 +1231,12 @@ export async function startPlaygroundHost({
                 409,
               );
             registry.assertBatchIdle();
-            registry.assertCalibrationRunning(
+            return registry.assertCalibrationRunning(
               id,
               typeof attempt === 'string' ? attempt : '',
             );
           };
-          assertCurrent();
+          const telemetry = assertCurrent();
           const abort = new AbortController();
           const cancel = () => abort.abort();
           res.once('close', cancel);
@@ -1271,6 +1272,13 @@ export async function startPlaygroundHost({
             const sideCamera = await cameraManager.acquire(sideId, owner);
             const landingSession: ReferenceLandingSession = {};
             let modelRequestCount = 0;
+            const onModelRequest = () => {
+              modelRequestCount++;
+            };
+            const readMarkerProbeTips = markerProbeTipReader(
+              model,
+              onModelRequest,
+            );
             let session: Awaited<ReturnType<typeof host.locateReference>>;
             const verify: Parameters<typeof host.locateReference>[2] = (
               observation,
@@ -1283,20 +1291,20 @@ export async function startPlaygroundHost({
                   screenId: id,
                 },
                 observation,
-                verifyReferenceObservation(
-                  observation,
-                  model,
-                  undefined,
-                  fetch,
-                  (trace) =>
-                    logReferenceModelTrace(
-                      `screen=${id} attempt=${input.sessionId}`,
-                      trace,
-                    ),
-                  landingSession,
-                  () => {
-                    modelRequestCount++;
-                  },
+                runWithCalibrationTelemetry(telemetry, () =>
+                  verifyReferenceObservation(
+                    observation,
+                    model,
+                    undefined,
+                    fetch,
+                    (trace) =>
+                      logReferenceModelTrace(
+                        `screen=${id} attempt=${input.sessionId}`,
+                        trace,
+                      ),
+                    landingSession,
+                    onModelRequest,
+                  ),
                 ),
               );
             try {
@@ -1310,9 +1318,10 @@ export async function startPlaygroundHost({
                     abort.signal,
                     {
                       readModelRequestCount: () => modelRequestCount,
-                      readMarkerProbeTips: markerProbeTipReader(model, () => {
-                        modelRequestCount++;
-                      }),
+                      readMarkerProbeTips: (...args) =>
+                        runWithCalibrationTelemetry(telemetry, () =>
+                          readMarkerProbeTips(...args),
+                        ),
                     },
                   )
                 : await host.locateReference(

@@ -60,6 +60,26 @@ export function insideCameraParkingFootprint(
   return points.length > 0 && parkingFootprintClearance(tip, points) <= 0;
 }
 
+/** Continue out through the edge nearest to the confirmed return point. */
+export function sharedParkingRetreatPoints(
+  reference: PlanePoint,
+  screenCorners: readonly PlanePoint[],
+): PlanePoint[] {
+  if (!insideCameraParkingFootprint(reference, screenCorners)) return [];
+
+  const { minX, maxX, minY, maxY } = cameraParkingFootprint(screenCorners);
+  const [nearest] = [
+    { distance: reference.x - minX, x: -1, y: 0 },
+    { distance: maxX - reference.x, x: 1, y: 0 },
+    { distance: reference.y - minY, x: 0, y: -1 },
+    { distance: maxY - reference.y, x: 0, y: 1 },
+  ].sort((a, b) => a.distance - b.distance);
+  return [2, 10, 20].map((clearance) => ({
+    x: reference.x + nearest.x * (nearest.distance + clearance),
+    y: reference.y + nearest.y * (nearest.distance + clearance),
+  }));
+}
+
 export function parkingFootprintClearance(
   tip: PlanePoint,
   points: readonly PlanePoint[],

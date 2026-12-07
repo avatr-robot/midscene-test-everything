@@ -9,14 +9,20 @@ import { CalibrationHost } from '@midscene/arm-kit/internal/calibration-server/h
 import { calibrationPreviewPositions } from '@midscene/arm-kit/internal/calibration-server/preview-positions';
 import { controllerRuntime } from '@midscene/arm-kit/internal/controller-runtime';
 import { RobotArmDevice } from '@midscene/arm-kit/internal/device';
-import type { SideScreenRegion } from '@midscene/robotics-shared/assisted-contracts';
+import type {
+  CalibrationTechnicalLogoReading,
+  SideScreenRegion,
+} from '@midscene/robotics-shared/assisted-contracts';
 import { CalibrationBatch } from './calibration-batch.js';
+import { CalibrationTelemetry } from './calibration-telemetry.js';
 import { DualCameraScreens } from './dual-camera-screens.js';
 import type { PhonePairings } from './phone-pairings.js';
 import { ScreenCalibration, nextScreenName } from './screen-calibration.js';
 
 interface CalibrationSession {
   attemptId: string;
+  telemetry: CalibrationTelemetry;
+  logoDetails?: CalibrationTechnicalLogoReading;
   cancelling?: Promise<void>;
   abort: AbortController;
   phase: string;
@@ -783,6 +789,7 @@ export class PlaygroundDevices {
     attemptId: string,
     abort: AbortController,
   ) {
+    const telemetry = new CalibrationTelemetry();
     const entry = await this.open(id);
     abort.signal.throwIfAborted();
     const host = await this.ensureHost(id);
@@ -796,6 +803,7 @@ export class PlaygroundDevices {
     void prepared.catch(() => undefined);
     const session: CalibrationSession = {
       attemptId,
+      telemetry,
       abort,
       phase: 'queued',
       ready: prepared,
@@ -810,8 +818,10 @@ export class PlaygroundDevices {
     abort.signal.throwIfAborted();
     this.assertBatchIdle();
     entry.calibration = session;
+    telemetry.transition('waiting');
     session.pending = entry.device
       .withCalibration(async (signal) => {
+        telemetry.transition('preparing');
         if (host.deviceId !== id || host.cameraId !== entry.camera.camera.id)
           throw new RobotArmError(
             'PROFILE_MISMATCH',
@@ -822,9 +832,10 @@ export class PlaygroundDevices {
         signal.throwIfAborted();
         if (session.phase !== 'queued')
           throw new Error('Calibration cancelled');
-        host.service.resetAttempt();
+        host.service.resetAttempt(telemetry);
         session.host = host;
         session.phase = 'running';
+        telemetry.transition('waiting');
         ready();
         return new Promise<CalibrationProfile>((resolve, reject) => {
           const finish = (error?: unknown, result?: CalibrationProfile) => {
@@ -839,6 +850,7 @@ export class PlaygroundDevices {
             try {
               if (session.phase === 'cancelling') return;
               const state = host.service.status();
+              session.logoDetails = state?.logoDetails ?? session.logoDetails;
               if (state?.stage === 'completed' && state.result)
                 finish(undefined, state.result);
               else if (state?.stage === 'cancelled') {
@@ -855,9 +867,11 @@ export class PlaygroundDevices {
       }, session.abort.signal)
       .then(
         () => {
+          telemetry.finish();
           session.phase = 'completed';
         },
         (error) => {
+          telemetry.finish();
           session.phase =
             session.abort.signal.aborted ||
             session.phase === 'cancelled' ||
@@ -877,6 +891,14 @@ export class PlaygroundDevices {
           phase: session.phase,
           attemptId: session.attemptId,
           error: session.error,
+          ...(['completed', 'cancelled', 'error'].includes(session.phase)
+            ? {
+                technicalSummary: {
+                  ...session.telemetry.snapshot(),
+                  ...(session.logoDetails && { logos: [session.logoDetails] }),
+                },
+              }
+            : {}),
         }
       : { phase: 'idle' };
   }
@@ -901,7 +923,9 @@ export class PlaygroundDevices {
       let committed = false;
       try {
         await host?.service.stop();
-        committed = host?.service.status()?.stage === 'completed';
+        const state = host?.service.status();
+        session.logoDetails = state?.logoDetails ?? session.logoDetails;
+        committed = state?.stage === 'completed';
       } finally {
         // Acceptance can win just before a cancel arrives. Let the Device
         // validate that committed result instead of labelling it cancelled.
@@ -952,6 +976,7 @@ export class PlaygroundDevices {
         'The screen calibration attempt changed',
         409,
       );
+    return session.telemetry;
   }
   async resolvePhoneHost(token: string | null) {
     if (!token || this.closed) return undefined;

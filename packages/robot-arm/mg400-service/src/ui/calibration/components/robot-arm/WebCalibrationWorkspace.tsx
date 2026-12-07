@@ -1,3 +1,4 @@
+import type { CalibrationTechnicalSummary } from '@midscene/robotics-shared/assisted-contracts';
 import { App, Button, Checkbox, Popconfirm, Space, Typography } from 'antd';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -8,6 +9,7 @@ import { calibrationErrorText, t, useCalibrationLanguage } from '../../i18n';
 import type { CalibrationProfile } from '../../robot-arm-api';
 import { speakCalibration } from '../../voice/calibration';
 import { ExplorationQualitySummary } from './CalibrationQualityWarnings';
+import { CalibrationTechnicalDetails } from './CalibrationTechnicalDetails';
 import { ExplorationProgress } from './ExplorationProgress';
 import { SetupNotice } from './SetupNotice';
 
@@ -27,6 +29,7 @@ export function WebCalibrationWorkspace({
   drawLogo,
   result,
   completedAttempt = false,
+  technicalSummary,
   readyToCapture = true,
   readyToStart = true,
   cameraCheckRequired = false,
@@ -51,6 +54,7 @@ export function WebCalibrationWorkspace({
   drawLogo: boolean;
   result?: CalibrationProfile;
   completedAttempt?: boolean;
+  technicalSummary?: CalibrationTechnicalSummary;
   readyToCapture?: boolean;
   readyToVerify?: boolean;
   readyToStart?: boolean;
@@ -543,17 +547,25 @@ export function WebCalibrationWorkspace({
       data-calibration-complete={completed || undefined}
     >
       {completed && (
-        <output className="screen-calibration-result">
-          <Typography.Text strong>
-            {t(saved ? 'Calibration saved' : 'Calibration complete')}
-          </Typography.Text>
-          {screenName && <Typography.Text>{screenName}</Typography.Text>}
-          {samples !== undefined && (
-            <Typography.Text type="secondary">
-              {t('Samples')} · {samples}
+        <div className="screen-calibration-result">
+          <output>
+            <Typography.Text strong>
+              {t(saved ? 'Calibration saved' : 'Calibration complete')}
             </Typography.Text>
+            {screenName && <Typography.Text>{screenName}</Typography.Text>}
+            {samples !== undefined && (
+              <Typography.Text type="secondary">
+                {t('Samples')} · {samples}
+              </Typography.Text>
+            )}
+          </output>
+          {saved && (
+            <CalibrationTechnicalDetails
+              status="completed"
+              summary={s?.technicalSummary ?? technicalSummary}
+            />
           )}
-        </output>
+        </div>
       )}
       <nav className="robot-web-phases" aria-label={t('Calibration progress')}>
         {steps.slice(firstStep).map((label, i) => (

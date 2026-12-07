@@ -49,6 +49,107 @@ export const assistedCalibrationZh: Record<string, string> = {
   'This stage {0}': '本阶段 {0}',
   'Vision check {0} · Waiting {1}': '第 {0} 次模型请求 · 已等待 {1}',
   'Vision requests {0}': '模型请求 {0} 次',
+  'Technical details': '技术详情',
+  'Calibration technical details': '标定技术详情',
+  'Calibration duration': '标定总耗时',
+  'Model requests': '模型请求',
+  'Model requests (including retries)': '模型请求（含重试）',
+  'Models used': '本次使用的模型',
+  Stages: '阶段',
+  Models: '模型',
+  'Primary model': '主模型',
+  'Backup model': '备用模型',
+  'Reasoning effort': '推理档位',
+  'Not recorded': '未记录',
+  'Not sent': '未发送',
+  'No model requests were made.': '本次未调用模型。',
+  Requests: '请求',
+  Timeouts: '超时',
+  Retries: '重试',
+  '{0} requests have no recorded model.': '有 {0} 次请求未记录模型信息。',
+  'Expected strokes': '预期笔画',
+  'Logo drawn': '绘制完成',
+  'Logo drawing failed': '绘制失败',
+  'Logo drawing interrupted': '绘制中断',
+  'Logo drawing not started': '未开始绘制',
+  'Logo drawing time is included in acceptance and save.':
+    '绘制耗时已计入「验收与保存」。',
+  'Background review duration': '后台复核耗时',
+  'Background review in progress': '后台复核中',
+  'Calibration stage breakdown': '标定阶段明细',
+  'Filter stages by screen': '按屏幕查看标定阶段',
+  'All screens': '全部屏幕',
+  'Calibration stage': '标定阶段',
+  'Shared by batch': '整批共用',
+  'Stage duration': '耗时',
+  'Screen preparation': '屏幕准备',
+  'Screen transfer': '换屏',
+  'Contact sampling': '触点采样',
+  'Screen fit verification': '屏幕结果复核',
+  'Acceptance and save': '验收与保存',
+  'Screen visibility check': '屏幕可见性检查',
+  'Camera boundary fitting': '相机边界拟合',
+  'Calibration wait': '等待',
+  'Saving calibration': '保存标定',
+  'Camera boundary review': '相机边界复核',
+  'Boundary verified': '已复核',
+  'Boundary pending review': '待复核',
+  'Overhead camera': '俯视相机',
+  'Eye-level camera': '平视相机',
+  'Screen corner coverage': '屏幕角点覆盖',
+  'Stylus samples': '笔尖样本数',
+  'Sample height span (mm)': '样本高度跨度（mm）',
+  'Independent group RMS': '独立样本分组 RMS',
+  'Max excluded-screen error / limit': '整屏留出最大误差 / 阈值',
+  'Reprojection errors use full-frame coordinates scaled from 0 to 1000 on each axis.':
+    '重投影误差使用归一化画面坐标，横纵轴范围均为 0–1000。',
+  'A dash indicates an unrecorded measurement.': '“—”表示未记录该项测量。',
+  'Camera boundary review remains incomplete.': '相机边界未完成复核。',
+  'Some camera observations could not be used.': '部分相机观测数据无效。',
+  'Too few usable stylus samples.': '有效笔尖样本不足。',
+  'Stylus samples covered too little height.': '笔尖样本的高度跨度不足。',
+  'Stylus samples covered too little of the screen plane.':
+    '笔尖样本在屏幕平面方向的覆盖范围不足。',
+  'The 3D points could not be projected.': '三维样本投影失败。',
+  'The fit exceeded the reprojection error limit.': '拟合重投影误差超过阈值。',
+  'An independent sample group could not be projected.':
+    '一组独立样本投影失败。',
+  'An independent sample group exceeded the error limit.':
+    '一组独立样本的复核误差超过阈值。',
+  'The lens center could not be estimated.': '镜头中心位置未能求解。',
+  'The estimated lens height did not pass the geometry check.':
+    '估计的镜头高度未通过几何复核。',
+  'The excluded screen corners could not be projected.':
+    '独立复核使用的屏幕角点投影失败。',
+  'The excluded screen exceeded the reprojection error limit.':
+    '整屏留出复核的重投影误差超过阈值。',
+  'The lens center could not be verified with a screen excluded.':
+    '留出一块屏幕后，镜头中心位置未通过复核。',
+  'There were too few verified lens position estimates.':
+    '通过复核的镜头位置估计不足。',
+  'The estimated lens direction did not pass the geometry check.':
+    '估计的镜头方向未通过几何复核。',
+  'The independent lens estimates disagreed.': '独立求得的镜头位置不一致。',
+  'The fitted camera boundary did not pass the geometry check.':
+    '拟合出的相机边界未通过几何复核。',
+  'The calibration observations were insufficient to fit a boundary.':
+    '本次标定采集的数据不足以拟合边界。',
+  'The calibration setup changed.': '标定配置发生变化。',
+  'The camera was unavailable.': '相机暂不可用。',
+  'The lens fit passed. The other camera still needs review.':
+    '镜头拟合通过，等待另一台相机完成复核。',
+  'Too few screen corners were detected.': '检测到的屏幕角点不足。',
+  'Calibration failed': '标定失败',
+  'Calibration stopped': '标定已停止',
+  'Calibration failed. Details reflect the stages recorded before it ended.':
+    '标定失败，以下是结束前记录的数据。',
+  'Calibration stopped. Details reflect the stages recorded before it ended.':
+    '标定已停止，以下是结束前记录的数据。',
+  'No calibration stages were recorded.': '本次未记录阶段明细。',
+  'No technical details were recorded for this calibration.':
+    '本次标定未记录技术详情。',
+  '{0} min {1} s': '{0} 分 {1} 秒',
+  '{0} s': '{0} 秒',
   'Reference positioning details': '参考定位详情',
   'Model observation': '模型观察',
   'Previous model observation': '上次模型观察',
@@ -69,8 +170,17 @@ export const assistedCalibrationZh: Record<string, string> = {
     '有相机暂不可用，相机边界待复核。',
   'The requested batch plan is unavailable.': '当前无法加载批量标定方案。',
   'Start calibration': '开始标定',
-  'I confirm the screens are level and fixed, the stylus tip is compliant, and the whole-arm approach, transfer and return paths are clear.':
-    '我确认屏幕放平并固定、笔尖有弹性，整臂入屏、换屏和返回的路径无障碍。',
+  'I confirm the screens are level and fixed, the stylus tip is compliant, and the full-arm paths for approach, transfer and return are clear, including parking just beyond the screen group on the starting side.':
+    '我确认屏幕已放平并固定、笔尖有弹性，整臂入屏、换屏和返回的路径无障碍，包括在起步点同侧的屏幕组外停靠。',
+  'Confirm the parking path': '确认停靠路径',
+  'Confirm the installation is unchanged and the full arm can lift and move from its current position to a parking position just beyond the nearest edge of the screen group. The saved screen calibrations are kept.':
+    '请确认安装未改变，机械臂从当前位置抬升并移至屏幕组最近边缘外停靠时，整臂路径无障碍。已保存的屏幕标定结果会继续使用。',
+  'Confirm the parking path to continue with the saved screens.':
+    '请确认停靠路径，再继续使用已保存的屏幕标定结果。',
+  'Restore the eye-level camera assignment before resuming parking.':
+    '请恢复平视相机的分配，再继续停靠。',
+  'The arm moved. Reconfirm the parking path.':
+    '机械臂位置发生变化，请重新确认停靠路径。',
   'Review each screen': '逐屏人工验收',
   'Open the calibration pages fullscreen.':
     '请在待标定的设备上全屏打开标定页。',

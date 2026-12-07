@@ -181,40 +181,56 @@ export function createScreenMarkerReader(frames: ScreenMarkerFrames) {
       diagnostics.overhead ??= evidence(overhead);
       diagnostics.side ??= evidence(side);
     }
-    const markerError = ({ markerErrorPx }: MarkerDetection) =>
-      !Number.isFinite(markerErrorPx) || markerErrorPx > 8;
-    if (markerError(overhead) || markerError(side)) {
-      if (diagnostics) {
-        diagnostics.failure = 'marker-reprojection-error';
-        if (diagnostics.overhead && markerError(overhead))
-          diagnostics.overhead.failure = 'marker-reprojection-error';
-        if (diagnostics.side && markerError(side))
-          diagnostics.side.failure = 'marker-reprojection-error';
-      }
-      return;
-    }
-    const { width, height } = layout;
-    const displayCorners = correction
-      ? quadToArray(screenMarkerLayout(layout).points)
-      : [
-          { x: 0, y: 0 },
-          { x: width, y: 0 },
-          { x: width, y: height },
-          { x: 0, y: height },
-        ];
-    if (
-      correction &&
-      !matchesCurrentScreen(overhead.webToImage, displayCorners, correction)
-    ) {
-      if (diagnostics) {
-        diagnostics.failure = 'overhead-mapping-drift';
-        if (diagnostics.overhead)
-          diagnostics.overhead.failure = 'overhead-mapping-drift';
-      }
-      return;
-    }
-    return { overhead, side, displayCorners };
+    return validateScreenMarkerPair(
+      layout,
+      overhead,
+      side,
+      correction,
+      diagnostics,
+    );
   };
+}
+
+export function validateScreenMarkerPair(
+  layout: CalibrationPageLayout,
+  overhead: MarkerDetection,
+  side: MarkerDetection,
+  correction?: CameraCorrection,
+  diagnostics?: ScreenMarkerReadDiagnostics,
+) {
+  const markerError = ({ markerErrorPx }: MarkerDetection) =>
+    !Number.isFinite(markerErrorPx) || markerErrorPx > 8;
+  if (markerError(overhead) || markerError(side)) {
+    if (diagnostics) {
+      diagnostics.failure = 'marker-reprojection-error';
+      if (diagnostics.overhead && markerError(overhead))
+        diagnostics.overhead.failure = 'marker-reprojection-error';
+      if (diagnostics.side && markerError(side))
+        diagnostics.side.failure = 'marker-reprojection-error';
+    }
+    return;
+  }
+  const { width, height } = layout;
+  const displayCorners = correction
+    ? quadToArray(screenMarkerLayout(layout).points)
+    : [
+        { x: 0, y: 0 },
+        { x: width, y: 0 },
+        { x: width, y: height },
+        { x: 0, y: height },
+      ];
+  if (
+    correction &&
+    !matchesCurrentScreen(overhead.webToImage, displayCorners, correction)
+  ) {
+    if (diagnostics) {
+      diagnostics.failure = 'overhead-mapping-drift';
+      if (diagnostics.overhead)
+        diagnostics.overhead.failure = 'overhead-mapping-drift';
+    }
+    return;
+  }
+  return { overhead, side, displayCorners };
 }
 
 /** Preserve the independently observed raw image corners, including held-out markers. */

@@ -37,6 +37,7 @@ import type { BatchClient as RobotArmApi } from '../../batch-client';
 import { calibrationErrorText, t } from '../../i18n';
 import { batchAnnouncements, speakCalibration } from '../../voice/calibration';
 import { CalibrationQualityWarnings } from './CalibrationQualityWarnings';
+import { CalibrationTechnicalDetails } from './CalibrationTechnicalDetails';
 
 const active = (batch: CalibrationBatchState | null | undefined) =>
   Boolean(batch && ['running', 'waiting', 'stopping'].includes(batch.status));
@@ -694,6 +695,19 @@ export const CalibrationBatchPanel = forwardRef<
     batch?.status === 'waiting' && !visionRecovery;
   const compactQueue = isActive && Boolean(actionTarget || stopTarget);
   const parkingInProgress = parkingOnly && batch?.status === 'running';
+  const retryNeedsParkingConfirmation = batch?.parkingRetryNeedsConfirmation;
+  const retryButton = (
+    <Button
+      type={!isActive && !parkingOnly ? 'primary' : 'default'}
+      className={!isActive && !parkingOnly ? 'calib-primary' : undefined}
+      disabled={working || disabled}
+      onClick={
+        retryNeedsParkingConfirmation ? undefined : () => command('retry')
+      }
+    >
+      {t(parkingOnly ? 'Retry parking' : 'Retry This Screen')}
+    </Button>
+  );
   const stopButton = isActive && (
     <Button danger className="calib-danger" onClick={() => command('stop')}>
       {t('Stop batch')}
@@ -712,6 +726,15 @@ export const CalibrationBatchPanel = forwardRef<
       .map(({ screenId }) => screenId),
   );
   const batchItems = batch?.items ?? [];
+  const technicalResult =
+    showQueue &&
+    batch &&
+    batch.cameraId === cameraId &&
+    (batch.status === 'completed' ||
+      batch.status === 'stopped' ||
+      batch.status === 'failed')
+      ? { batch, status: batch.status }
+      : undefined;
   const completedItems = new Map(
     (showCompleted ? batchItems : []).map((item) => [item.screenId, item]),
   );
@@ -989,18 +1012,36 @@ export const CalibrationBatchPanel = forwardRef<
               : t('{0} screens detected', [String(screens.length)])}
         </Typography.Text>
         {showQueue && !isActive && (
-          <Button
-            disabled={working || debugging}
-            onClick={() =>
-              void perform(async () => {
-                await api.clearCalibrationBatches();
-              })
-            }
-            size="small"
-            type="link"
-          >
-            {t('Clear batch record')}
-          </Button>
+          <Space size={8} wrap>
+            {technicalResult && (
+              <CalibrationTechnicalDetails
+                key={technicalResult.batch.id}
+                summary={technicalResult.batch.technicalSummary}
+                screenNames={
+                  new Map(
+                    batchItems.map(({ deviceId, name }) => [deviceId, name]),
+                  )
+                }
+                status={technicalResult.status}
+                boundary={
+                  technicalResult.batch.postCalibrationBoundaryReview ??
+                  technicalResult.batch.postCalibrationBoundary
+                }
+              />
+            )}
+            <Button
+              disabled={working || debugging}
+              onClick={() =>
+                void perform(async () => {
+                  await api.clearCalibrationBatches();
+                })
+              }
+              size="small"
+              type="link"
+            >
+              {t('Clear batch record')}
+            </Button>
+          </Space>
         )}
       </div>
       {batch && showQueue && !showCompleted && (
@@ -1339,16 +1380,21 @@ export const CalibrationBatchPanel = forwardRef<
               (!isActive || row?.status === 'awaiting-boundary-review') &&
               batch.status !== 'completed' && (
                 <>
-                  <Button
-                    type={!isActive && !parkingOnly ? 'primary' : 'default'}
-                    className={
-                      !isActive && !parkingOnly ? 'calib-primary' : undefined
-                    }
-                    disabled={working || disabled}
-                    onClick={() => command('retry')}
-                  >
-                    {t(parkingOnly ? 'Retry parking' : 'Retry This Screen')}
-                  </Button>
+                  {retryNeedsParkingConfirmation ? (
+                    <Popconfirm
+                      title={t('Confirm the parking path')}
+                      description={t(
+                        'Confirm the installation is unchanged and the full arm can lift and move from its current position to a parking position just beyond the nearest edge of the screen group. The saved screen calibrations are kept.',
+                      )}
+                      okText={t('Retry parking')}
+                      cancelText={t('Cancel')}
+                      onConfirm={() => command('retry', true)}
+                    >
+                      {retryButton}
+                    </Popconfirm>
+                  ) : (
+                    retryButton
+                  )}
                   {parkingOnly &&
                     !batch.sharedSafePositionVerified &&
                     ['failed', 'stopped'].includes(batch.status) && (
@@ -1391,6 +1437,7 @@ export const CalibrationBatchPanel = forwardRef<
       ) : (
         screenList
       )}
+      {!compactQueue && calibrationOptions}
       {visibleError &&
         !(
           showQueue &&
@@ -1404,7 +1451,6 @@ export const CalibrationBatchPanel = forwardRef<
         )}
       <details hidden={compactQueue}>
         <summary>{t('More options')}</summary>
-        {calibrationOptions}
         {debugDrawing}
         {(
           [
@@ -1629,7 +1675,7 @@ export const CalibrationBatchPanel = forwardRef<
             }
           >
             {t(
-              'I confirm the screens are level and fixed, the stylus tip is compliant, and the whole-arm approach, transfer and return paths are clear.',
+              'I confirm the screens are level and fixed, the stylus tip is compliant, and the full-arm paths for approach, transfer and return are clear, including parking just beyond the screen group on the starting side.',
             )}
           </Checkbox>
           <Checkbox

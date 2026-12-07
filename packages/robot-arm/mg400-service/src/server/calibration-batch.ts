@@ -79,6 +79,8 @@ import {
   type CalibrationProbeMarkerCoverage,
   type CalibrationProbeStartCheck,
   type CalibrationReferenceGuidance,
+  type CalibrationTechnicalCameraReading,
+  type CalibrationTechnicalSummary,
   type CalibrationVisionRecovery,
   type ReferenceObservationDebug,
   type WebPoint,
@@ -97,6 +99,7 @@ import type { CameraFrame } from '@midscene/robotics-vision/camera/types';
 import {
   type BoundaryMarkerFrames,
   archiveBoundaryMarkers,
+  mergeBoundaryMarkerPages,
   readBoundaryMarkerPages,
 } from './boundary-marker-evidence.js';
 import {
@@ -119,6 +122,10 @@ import {
   CalibrationRecoveryMemory,
   createCalibrationRecoveryAdvisor,
 } from './calibration-recovery.js';
+import {
+  CalibrationTelemetry,
+  runWithCalibrationTelemetry,
+} from './calibration-telemetry.js';
 import type { PlaygroundDevices } from './devices.js';
 import { modelFailure } from './model-failure.js';
 import { reviewReferenceBoundaryTip } from './reference-boundary-tip-review.js';
@@ -166,6 +173,12 @@ type LensFitRetry = (
   signal: AbortSignal,
   diagnostics: PostCalibrationBoundaryDiagnostics,
 ) => Promise<ReadonlyMap<string, readonly Vector3[]>>;
+type PostponedBoundaryStart = {
+  batchId: string;
+  pose: CartesianPose;
+  sideCameraId: string;
+  stopRevision: number;
+};
 
 function pendingBoundaryCamera(
   issue: BoundaryIssue,
@@ -178,6 +191,70 @@ function pendingBoundaryCamera(
   };
   if (needsReview('overhead') !== needsReview('side'))
     return needsReview('side') ? 'side' : 'overhead';
+}
+
+function technicalCameraReadings(
+  state: CalibrationBatchState,
+  diagnostics: PostCalibrationBoundaryDiagnostics,
+  issue: BoundaryIssue,
+  previews?: BoundaryPreviews,
+): CalibrationTechnicalCameraReading[] {
+  const lines = [
+    ...(previews?.overhead?.lines ?? []),
+    ...(previews?.side?.lines ?? []),
+  ];
+  return (['overhead', 'side'] as const).map((role) => {
+    const fit = diagnostics.cameraFit[role];
+    const attempt =
+      fit.attempts
+        .filter(({ positionsAccepted }) => positionsAccepted)
+        .at(-1) ?? fit.attempts.at(-1);
+    const holdouts = (attempt?.screenHoldouts ?? []).flatMap(({ maxError }) =>
+      maxError === null ? [] : [maxError],
+    );
+    const verified =
+      state.postCalibrationBoundary === 'verified' &&
+      fit.boundaryResult === 'verified';
+    const hasPreview = lines.some((line) => line.role === role);
+    const maxScreenError = holdouts.length ? Math.max(...holdouts) : undefined;
+    const other =
+      diagnostics.cameraFit[role === 'overhead' ? 'side' : 'overhead'];
+    const otherCameraBlocked =
+      !fit.boundaryResult &&
+      attempt?.positionsAccepted &&
+      (other.boundaryResult === 'lens-fit-unavailable' ||
+        other.boundaryResult === 'invalid-lens-direction');
+    const reason =
+      issue && issue !== 'insufficient-evidence'
+        ? (diagnostics.reason ?? issue)
+        : (attempt?.failure ??
+          (attempt?.lensHeightRejected ? 'lens-height' : undefined) ??
+          (otherCameraBlocked ? 'other-camera-pending' : undefined) ??
+          fit.markerReadIssue ??
+          (fit.boundaryResult !== 'verified'
+            ? fit.boundaryResult
+            : undefined) ??
+          diagnostics.reason ??
+          issue);
+    return {
+      role,
+      status: verified ? 'verified' : hasPreview ? 'preview' : 'pending',
+      reason: verified ? undefined : reason,
+      cornerCount: fit.screens.reduce(
+        (sum, screen) => sum + screen.cornerCount,
+        0,
+      ),
+      expectedCornerCount: diagnostics.expectedScreenCount * 4,
+      sampleCount: attempt?.probeSampleCount,
+      heightSpanMm: attempt?.stylusDistribution?.middleHeightSpanMm,
+      holdoutRms: attempt?.holdoutRms ?? undefined,
+      maxScreenError,
+      maxScreenErrorLimit:
+        maxScreenError === undefined
+          ? undefined
+          : postCalibrationScreenLensFitLimits.maxScreenHoldoutError,
+    };
+  });
 }
 
 type BatchMotion = Pick<CalibrationMotionPreview, 'kind' | 'status'> & {
@@ -284,6 +361,8 @@ type SharedParkingDebug = NonNullable<
 export class CalibrationBatch {
   private plannedProbeFit?: { key: string; planes: number[] };
   private state?: CalibrationBatchState;
+  private telemetry?: CalibrationTelemetry;
+  private technicalCameras?: CalibrationTechnicalCameraReading[];
   private abort?: AbortController;
   private sharedParkingDebug?: SharedParkingDebug;
   private task?: Promise<void>;
@@ -314,15 +393,14 @@ export class CalibrationBatch {
     configuration: string;
     pose: CartesianPose;
   };
-  private postponedBoundaryStart?: {
-    batchId: string;
-    pose: CartesianPose;
-    sideCameraId: string;
-    stopRevision: number;
-  };
+  private postponedBoundaryStart?: PostponedBoundaryStart;
   private referenceCameraWitnesses?: {
     batchId: string;
     samples: (ReferenceCameraWitness & BoundaryAttempt)[];
+  };
+  private retainedBoundaryMotion?: {
+    batchId: string;
+    observations: BoundaryMotionObservations;
   };
   private boundaryRetry?: {
     batchId: string;
@@ -382,6 +460,8 @@ export class CalibrationBatch {
     }
     if (!this.active) this.restorePendingParking(this.state);
     const snapshot = structuredClone(this.state);
+    if (this.parkingRetryNeedsConfirmation(snapshot))
+      snapshot.parkingRetryNeedsConfirmation = true;
     if (snapshot.postCalibrationBoundaryPreviews) {
       try {
         if (
@@ -529,13 +609,55 @@ export class CalibrationBatch {
   }
   private update(work: () => void) {
     work();
-    this.state!.revision++;
-    const snapshot = structuredClone(this.state!);
+    this.syncTechnicalStage();
+    const state = this.state!;
+    if (this.telemetry) {
+      const logos = state.items.flatMap(({ logoDetails, screenId }) =>
+        logoDetails ? [{ ...logoDetails, screenId }] : [],
+      );
+      state.technicalSummary = {
+        ...this.telemetry.snapshot(),
+        cameras: this.technicalCameras,
+        ...(logos.length && { logos }),
+      };
+    }
+    state.revision++;
+    const snapshot = structuredClone(state);
     this.writes = this.writes.then(() =>
       this.runtime.profileStore.saveCalibrationBatch(snapshot),
     );
     return this.writes;
   }
+
+  private startTelemetry(previous?: CalibrationTechnicalSummary) {
+    const telemetry = new CalibrationTelemetry(previous);
+    if (this.referenceModel)
+      telemetry.registerModel(this.referenceModel, 'primary');
+    if (this.referenceBackupModel)
+      telemetry.registerModel(this.referenceBackupModel, 'backup');
+    this.telemetry = telemetry;
+    this.technicalCameras = previous?.cameras;
+  }
+
+  private syncTechnicalStage() {
+    const state = this.state!;
+    const telemetry = this.telemetry;
+    if (!telemetry || !state.stage) return;
+    if (['completed', 'failed', 'stopped'].includes(state.status)) {
+      telemetry.finish();
+      return;
+    }
+    const common =
+      state.stage === 'returning' ||
+      state.stage === 'checking-visibility' ||
+      state.stage === 'fitting-boundaries';
+    const row = state.items[state.currentIndex];
+    telemetry.transition(
+      state.status === 'waiting' ? 'waiting' : state.stage,
+      common || row?.status === 'pending' ? undefined : row?.screenId,
+    );
+  }
+
   private setStage(
     stage: NonNullable<CalibrationBatchState['stage']>,
     reset = false,
@@ -544,6 +666,7 @@ export class CalibrationBatch {
     if (!reset && state.stage === stage) return;
     state.stage = stage;
     state.phaseStartedAt = Date.now();
+    this.syncTechnicalStage();
   }
 
   private motionPreviewPublisher(cameraId: string) {
@@ -688,10 +811,10 @@ export class CalibrationBatch {
         409,
       );
   }
-  private async assertResumeContext() {
+  private async assertResumeContext(reconfirmParking = false) {
     this.assertNoScreenCalibration();
     const state = this.state!;
-    this.confirmedPostponedStart(state);
+    if (!reconfirmParking) this.confirmedPostponedStart(state);
     this.selection(state.cameraId!, true);
     await this.assertPerspectives(state.cameraId!);
     if (
@@ -724,6 +847,60 @@ export class CalibrationBatch {
           409,
         );
     }
+    return pose;
+  }
+
+  private parkingRetryNeedsConfirmation(state: CalibrationBatchState) {
+    return (
+      state.postponeBoundary === true &&
+      state.usesSharedSafePosition === true &&
+      Boolean(state.cameraId && state.robotProfileId && state.toolProfileId) &&
+      ['failed', 'stopped'].includes(state.status) &&
+      this.postponedBoundaryStart?.batchId !== state.id &&
+      state.items.length > 0 &&
+      state.items.every(
+        ({ status, calibrationProfileId }) =>
+          status === 'completed' && Boolean(calibrationProfileId),
+      )
+    );
+  }
+
+  private async parkingRetryStart(
+    state: CalibrationBatchState,
+  ): Promise<PostponedBoundaryStart> {
+    const stopRevision = this.runtime.stopRevision;
+    const cameraId = state.cameraId!;
+    const side = await this.devices.dualCameraScreens.sideCamera(cameraId);
+    if (
+      !side ||
+      (state.postCalibrationSideCameraId &&
+        side.id !== state.postCalibrationSideCameraId)
+    )
+      throw new RobotArmError(
+        'VISION_UNAVAILABLE',
+        'Restore the eye-level camera assignment before resuming parking.',
+        409,
+      );
+    const pose = await this.assertResumeContext(true);
+    const entries = this.entries(cameraId);
+    if (
+      entries.length !== state.items.length ||
+      !state.items.every((row) =>
+        entries.some(
+          ({ target, calibration }) =>
+            target.id === row.deviceId &&
+            calibration?.id === row.calibrationProfileId &&
+            calibrationAccepted(calibration, state.id),
+        ),
+      )
+    )
+      throw new RobotArmError(
+        'STALE_CONTEXT',
+        'The screen group changed during shared parking.',
+        409,
+      );
+    this.runtime.assertStopRevision(stopRevision);
+    return { batchId: state.id, pose, sideCameraId: side.id, stopRevision };
   }
 
   private confirmedPostponedStart(state: CalibrationBatchState) {
@@ -767,8 +944,13 @@ export class CalibrationBatch {
     if (!state.postponeBoundary || !cameraId || start?.batchId !== state.id)
       return;
     const { sideCameraId } = start;
-    const owner = `batch-motion-evidence:${state.id}`;
-    const observations = new BoundaryMotionObservations();
+    const owner = `batch-motion-evidence:${state.id}:${randomUUID()}`;
+    if (this.retainedBoundaryMotion?.batchId !== state.id)
+      this.retainedBoundaryMotion = {
+        batchId: state.id,
+        observations: new BoundaryMotionObservations(),
+      };
+    const { observations } = this.retainedBoundaryMotion;
     let pending: Promise<void> | undefined;
     let sideCamera: CameraSession | undefined;
     let pendingPose: Promise<CartesianPose | undefined> | undefined;
@@ -1577,6 +1759,7 @@ export class CalibrationBatch {
     const controller = new AbortController();
     const job = { batchId: batch.id, controller, done: Promise.resolve() };
     const completedTask = this.task;
+    const telemetry = this.telemetry;
     const audit = this.runtime.auditStore;
     const signal = AbortSignal.any([
       controller.signal,
@@ -1588,7 +1771,12 @@ export class CalibrationBatch {
       try {
         await completedTask;
         signal.throwIfAborted();
-        const { issue, diagnostics, previews } = await retry(signal);
+        telemetry?.startBoundaryReview();
+        const review = () => retry(signal);
+        const { issue, diagnostics, previews } = await (telemetry
+          ? runWithCalibrationTelemetry(telemetry, review)
+          : review());
+        telemetry?.finishBoundaryReview();
         if (
           this.state === batch &&
           batch.status === 'completed' &&
@@ -1596,6 +1784,12 @@ export class CalibrationBatch {
         )
           await this.update(() => {
             batch.postCalibrationBoundaryPreviews = previews;
+            this.technicalCameras = technicalCameraReadings(
+              batch,
+              diagnostics,
+              issue,
+              previews,
+            );
             if (issue) {
               batch.postCalibrationBoundaryIssue = issue;
               batch.postCalibrationBoundaryPendingCamera =
@@ -1616,6 +1810,7 @@ export class CalibrationBatch {
           },
         });
       } catch (error) {
+        telemetry?.finishBoundaryReview();
         await audit?.record({
           kind: 'calibration',
           id: batch.id,
@@ -1632,6 +1827,13 @@ export class CalibrationBatch {
         });
       } finally {
         if (this.boundaryRetry === job) this.boundaryRetry = undefined;
+        if (
+          telemetry &&
+          this.telemetry === telemetry &&
+          this.state === batch &&
+          batch.status === 'completed'
+        )
+          await this.update(() => {});
       }
     })();
   }
@@ -1905,17 +2107,27 @@ export class CalibrationBatch {
         return;
       }
       frames = primary;
-      if (archive) {
-        const after = Math.max(
-          primary.overhead.capturedAt,
-          primary.side.capturedAt,
-        );
-        const pair = await Promise.all([
-          overheadStream.getFrame({ fresh: true, timeoutMs: 250 }),
-          sideStream.getFrame({ fresh: true, timeoutMs: 250 }),
-        ]).catch(() => undefined);
-        signal.throwIfAborted();
-        if (pair) repeatFrames = matchFrames(pair, after + 1, pages);
+      const after = Math.max(
+        primary.overhead.capturedAt,
+        primary.side.capturedAt,
+      );
+      const pair = await Promise.all([
+        overheadStream.getFrame({ fresh: true, timeoutMs: 250 }),
+        sideStream.getFrame({ fresh: true, timeoutMs: 250 }),
+      ]).catch(() => undefined);
+      signal.throwIfAborted();
+      if (pair) {
+        const repeat = matchFrames(pair, after + 1, pages);
+        if (
+          repeat &&
+          (['overhead', 'side'] as const).every(
+            (view) =>
+              repeat[view].capturedAt - primary[view].capturedAt <= 500 &&
+              semanticJson(repeat[view].capture) ===
+                semanticJson(primary[view].capture),
+          )
+        )
+          repeatFrames = repeat;
       }
     } finally {
       requests.forEach((request, i) =>
@@ -1930,20 +2142,41 @@ export class CalibrationBatch {
       layout: pages[i].layout,
       correction,
     }));
-    const readings = await readBoundaryMarkerPages(
+    const primaryReadings = await readBoundaryMarkerPages(
       frames,
       layouts,
       decodeSignal,
-      Boolean(diagnostics || archive),
+      Boolean(diagnostics || archive || repeatFrames),
     );
+    const repeatReadings =
+      repeatFrames && primaryReadings.some(({ sideCorners }) => !sideCorners)
+        ? await readBoundaryMarkerPages(
+            repeatFrames,
+            layouts,
+            AbortSignal.any([signal, AbortSignal.timeout(2500)]),
+            true,
+          ).catch(() => undefined)
+        : undefined;
     signal.throwIfAborted();
+    const readings = repeatReadings
+      ? mergeBoundaryMarkerPages(
+          layouts,
+          primaryReadings,
+          repeatReadings,
+          frames.sideSize,
+        )
+      : primaryReadings;
     if (archive)
       void archiveBoundaryMarkers(
         archive.directory,
         layouts,
         frames,
-        readings,
+        primaryReadings,
         repeatFrames,
+        repeatReadings,
+        readings.some((reading, i) => reading !== primaryReadings[i])
+          ? readings
+          : undefined,
       ).catch(() => archive.onFailure());
     const corners = readings.map(
       ({ diagnostics: markers, sideCorners, failure }, i) => {
@@ -3201,6 +3434,7 @@ export class CalibrationBatch {
       this.referenceGuidance = undefined;
       this.motionPreview = undefined;
       const startedAt = Date.now();
+      this.startTelemetry();
       this.state = {
         id: randomUUID(),
         revision: 0,
@@ -3215,6 +3449,7 @@ export class CalibrationBatch {
         samplingMode,
         ...(postponeBoundary && {
           postponeBoundary: true as const,
+          postCalibrationSideCameraId: side?.id,
           postCalibrationBoundary: 'pending' as const,
         }),
         automaticReference: referenceModel ? true : undefined,
@@ -3232,6 +3467,9 @@ export class CalibrationBatch {
           status: 'pending',
           attempts: 0,
           runIds: [],
+          ...(input.drawLogo === true && {
+            logoDetails: { status: 'not-started' as const },
+          }),
         })),
       };
       const batchId = this.state.id;
@@ -3245,6 +3483,7 @@ export class CalibrationBatch {
             }
           : undefined;
       this.postponedBoundaryPlan = undefined;
+      this.retainedBoundaryMotion = undefined;
       await this.update(() => {});
       if (postponeBoundary) {
         try {
@@ -3537,10 +3776,12 @@ export class CalibrationBatch {
   private launch(
     revision: number,
     mode: 'automatic' | 'manual' | 'debug' | 'recheck' = 'automatic',
+    restoredParkingStart?: PostponedBoundaryStart,
   ) {
     this.assertLaunchCurrent(revision);
     this.boundaryRetry?.controller.abort();
     const state = this.state!;
+    const telemetry = this.telemetry;
     this.abort = new AbortController();
     this.choice = undefined;
     this.safetyStop = undefined;
@@ -3557,13 +3798,45 @@ export class CalibrationBatch {
           this.ownsQueue = true;
           try {
             await this.assertPerspectives(state.cameraId!);
-            this.check(signal);
+            if (!restoredParkingStart) this.check(signal);
             if (state.contextVersion !== this.contextVersion(state.cameraId!))
               throw new RobotArmError(
                 'STALE_CONTEXT',
                 'Review the calibration plan again before starting.',
                 409,
               );
+            if (restoredParkingStart) {
+              signal.throwIfAborted();
+              const actual = await this.runtime.assertCalibrationMotionReady(
+                state.toolProfileId!,
+              );
+              signal.throwIfAborted();
+              this.runtime.assertStopRevision(
+                restoredParkingStart.stopRevision,
+              );
+              if (
+                distance(
+                  actual.positionMm,
+                  restoredParkingStart.pose.positionMm,
+                ) > 0.5 ||
+                quaternionDistance(
+                  actual.orientation,
+                  restoredParkingStart.pose.orientation,
+                ) >
+                  Math.PI / 360
+              )
+                throw new RobotArmError(
+                  'STALE_CONTEXT',
+                  'The arm moved. Reconfirm the parking path.',
+                  409,
+                );
+              this.runtime.authorizePostponedBoundaryBatch(
+                state.id,
+                restoredParkingStart.pose,
+              );
+              this.postponedBoundaryStart = restoredParkingStart;
+              this.check(signal);
+            }
             if (debug) {
               const { parked, guard } = await this.findSharedParking(
                 state,
@@ -3580,7 +3853,10 @@ export class CalibrationBatch {
               debug.status = 'completed';
               return { value: undefined };
             }
-            const last = await this.run(signal, mode === 'manual');
+            const run = () => this.run(signal, mode === 'manual');
+            const last = await (telemetry
+              ? runWithCalibrationTelemetry(telemetry, run)
+              : run());
             return { value: undefined, lastCalibration: last };
           } finally {
             try {
@@ -4420,11 +4696,16 @@ export class CalibrationBatch {
     operatorConfirmedParking: boolean,
   ): Promise<CalibrationProfile | undefined> {
     const state = this.state!;
+    this.setStage('preparing');
     const motionCollector = this.boundaryMotionCollector(state, signal);
     let last: CalibrationProfile | undefined;
     let sharedParkingVisibility: CalibrationBatchState['sharedParkingFailureVisibility'];
     try {
-      if (!state.items.some((row) => row.runIds.length))
+      if (
+        !state.items.some(
+          (row) => row.runIds.length || row.status === 'completed',
+        )
+      )
         await this.prepareCamera(signal);
       for (; state.currentIndex < state.items.length; state.currentIndex++) {
         const row = state.items[state.currentIndex];
@@ -4743,6 +5024,7 @@ export class CalibrationBatch {
                   row.status = 'completed';
                   row.calibrationProfileId = current.result!.id;
                   state.contextVersion = this.contextVersion(state.cameraId!);
+                  row.logoDetails = current.logoDetails ?? row.logoDetails;
                   row.note = current.logo?.error;
                   row.error = undefined;
                 });
@@ -4937,6 +5219,15 @@ export class CalibrationBatch {
                 motionCollector?.observations.discardAttempt(attemptId);
             }
             this.activeAttempt = undefined;
+            if (attemptId && row.status !== 'completed') {
+              const attempt = host.service.status();
+              const logo =
+                attempt?.id === attemptId ? attempt.logoDetails : undefined;
+              if (logo && logo.status !== 'not-started')
+                await this.update(() => {
+                  row.logoDetails = logo;
+                });
+            }
           }
           if (this.choice === 'retry') retry = true;
           else if (this.choice === 'skip')
@@ -4950,6 +5241,7 @@ export class CalibrationBatch {
         state.usesSharedSafePosition &&
         state.items.some((item) => item.status === 'completed')
       ) {
+        motionCollector?.warmUp();
         await this.update(() => {
           this.setStage('returning');
           state.status = 'running';
@@ -5011,6 +5303,12 @@ export class CalibrationBatch {
               ? 'context-changed'
               : 'insufficient-evidence';
         } finally {
+          this.technicalCameras = technicalCameraReadings(
+            state,
+            diagnostics,
+            boundaryIssue,
+            deferredBoundary.previews,
+          );
           const stopped =
             signal.aborted || this.runtime.stopRevision !== this.stopRevision;
           void this.runtime.auditStore?.record({
@@ -5316,6 +5614,7 @@ export class CalibrationBatch {
         await this.task;
         await this.assertResumeContext();
         this.assertLaunchCurrent(launchRevision);
+        this.startTelemetry(state.technicalSummary);
         await this.update(() => {
           this.state!.status = 'running';
           this.state!.error = undefined;
@@ -5360,6 +5659,7 @@ export class CalibrationBatch {
           this.referenceModel = requireViewpointModel(
             referenceModel ?? this.referenceModel,
           );
+          this.telemetry?.registerModel(this.referenceModel, 'primary');
           if (action === 'retry') this.referenceUsingBackup = false;
           this.referenceModelFailed = false;
         }
@@ -5385,8 +5685,21 @@ export class CalibrationBatch {
           this.choice = action;
           await this.devices.entries.get(row.deviceId)?.host?.service.stop();
         } else {
-          await this.assertResumeContext();
+          const reconfirmParking = this.parkingRetryNeedsConfirmation(state);
+          if (reconfirmParking && !assertedClearance)
+            throw new RobotArmError(
+              'CONFIRMATION_REQUIRED',
+              'Confirm the parking path to continue with the saved screens.',
+              409,
+            );
+          const retryStart = reconfirmParking
+            ? await this.parkingRetryStart(state)
+            : undefined;
+          if (!retryStart) await this.assertResumeContext();
           this.assertLaunchCurrent(launchRevision);
+          if (retryStart && referenceModel !== undefined)
+            this.referenceModel = requireViewpointModel(referenceModel);
+          this.startTelemetry(state.technicalSummary);
           await this.update(() => {
             if (!parkingOnly)
               row.status = action === 'skip' ? 'skipped' : 'pending';
@@ -5394,9 +5707,11 @@ export class CalibrationBatch {
             this.state!.error = undefined;
             this.state!.visibilityMissingScreens = undefined;
             this.state!.sharedParkingFailureVisibility = undefined;
+            if (retryStart)
+              this.state!.postCalibrationSideCameraId = retryStart.sideCameraId;
           });
           this.stopRevision = this.runtime.stopRevision;
-          this.launch(launchRevision);
+          this.launch(launchRevision, 'automatic', retryStart);
         }
       } else {
         if (this.state!.status !== 'waiting' || !row)
@@ -5501,6 +5816,8 @@ export class CalibrationBatch {
       );
     this.boundaryRetry?.controller.abort();
     this.state = undefined;
+    this.telemetry = undefined;
+    this.technicalCameras = undefined;
     this.referenceModel = undefined;
     this.referenceBackupModel = undefined;
     this.referenceUsingBackup = false;
@@ -5509,6 +5826,7 @@ export class CalibrationBatch {
     this.referenceModelFailed = false;
     this.verifiedReferenceStart = undefined;
     this.sharedParkingDebug = undefined;
+    this.retainedBoundaryMotion = undefined;
     await this.runtime.profileStore.clearCalibrationBatch();
   }
   async close() {

@@ -30,6 +30,9 @@ import type {
   CalibrationRecoveryOutcome,
   CalibrationRecoveryStrategy,
   CalibrationReferencePhase,
+  CalibrationTechnicalLogoReading,
+  CalibrationTechnicalStageKey,
+  CalibrationTechnicalSummary,
   ReferenceLandingAxisConstraint,
   ReferenceLandingDebug,
   ReferenceLandingPrediction,
@@ -212,6 +215,11 @@ type SessionState = Omit<
   AssistedCalibrationState,
   'phoneConnected' | 'layout' | 'samples' | 'anchors' | 'points'
 >;
+interface CalibrationTechnicalObserver {
+  transition(stage: CalibrationTechnicalStageKey): void;
+  finish(): void;
+  snapshot(): CalibrationTechnicalSummary;
+}
 type AutomaticRun = {
   session: SessionState;
   finish: boolean;
@@ -414,6 +422,7 @@ export class CalibrationWorkflow {
     return () => this.listeners.delete(listener);
   }
   private readonly changed = () => {
+    this.observeTechnicalStage();
     if (!this.listeners.size || this.notificationPending) return;
     this.notificationPending = true;
     queueMicrotask(() => {
@@ -474,6 +483,45 @@ export class CalibrationWorkflow {
   private deviceRevision = 0;
   private attemptRevision = 0;
   private recoveryAdvisor?: CalibrationRecoveryAdvisor;
+  private technicalObserver?: CalibrationTechnicalObserver;
+  private technicalSaving?: SessionState;
+
+  private observeTechnicalStage() {
+    const observer = this.technicalObserver;
+    const s = this.state;
+    if (!observer || !s) return;
+    if (s.stage === 'completed') {
+      observer.finish();
+      return;
+    }
+    if (s.stage === 'review' && s === this.technicalSaving) {
+      observer.transition('saving');
+      return;
+    }
+    switch (s.stage) {
+      case 'locating-reference':
+      case 'positioning':
+        observer.transition('locating-reference');
+        break;
+      case 'collecting':
+      case 'reprobing':
+        observer.transition('sampling');
+        break;
+      case 'returning':
+      case 'positioning-safe':
+        observer.transition('returning');
+        break;
+      case 'safety':
+      case 'verifying':
+        observer.transition('verifying-screen');
+        break;
+      case 'review':
+        observer.transition('awaiting-acceptance');
+        break;
+      default:
+        observer.transition('waiting');
+    }
+  }
 
   /** Replace the optional model-backed recovery planner without changing calibration ownership. */
   setRecoveryAdvisor(advisor?: CalibrationRecoveryAdvisor): void {
@@ -488,7 +536,7 @@ export class CalibrationWorkflow {
       );
   }
   /** A new Device lease keeps the phone and optical setup, but owns fresh samples. */
-  resetAttempt() {
+  resetAttempt(technicalObserver?: CalibrationTechnicalObserver) {
     if (
       this.activeAction ||
       this.capture ||
@@ -501,6 +549,8 @@ export class CalibrationWorkflow {
         409,
       );
     this.attemptRevision++;
+    this.technicalObserver = technicalObserver;
+    this.technicalSaving = undefined;
     this.socketRecovery = undefined;
     this.automaticSamplingStop = undefined;
     this.debugLogo = undefined;
@@ -788,6 +838,12 @@ export class CalibrationWorkflow {
           'Calibration was interrupted. Restart calibration here when ready.';
       }
     }
+    this.observeTechnicalStage();
+    const logoDetails =
+      s.logoDetails ??
+      (s.drawLogo === true && !s.logo
+        ? { status: 'not-started' as const }
+        : undefined);
     return structuredClone({
       ...s,
       ...(this.measurements?.snapshot() ?? {
@@ -804,6 +860,15 @@ export class CalibrationWorkflow {
         this.automaticRun?.session === s && this.automaticRun.finish,
       phoneConnected: this.phone?.connected() ?? false,
       layout: s.mapping?.layout ?? this.phone?.update?.layout,
+      ...(logoDetails && { logoDetails }),
+      ...(s.stage === 'completed' && this.technicalObserver
+        ? {
+            technicalSummary: {
+              ...this.technicalObserver.snapshot(),
+              ...(logoDetails && { logos: [logoDetails] }),
+            },
+          }
+        : {}),
     });
   }
   private require(id?: string) {
@@ -1651,6 +1716,8 @@ export class CalibrationWorkflow {
       );
     const revision = this.attemptRevision;
     this.beginAction();
+    if (options.batch) this.technicalObserver = undefined;
+    this.technicalObserver?.transition('preparing');
     try {
       const mapping = await this.configuration.assertCurrent();
       this.assertAttempt(revision);
@@ -1682,6 +1749,7 @@ export class CalibrationWorkflow {
       }
       return this.status()!;
     } finally {
+      if (!this.state) this.technicalObserver?.transition('waiting');
       this.endAction();
       this.changed();
     }
@@ -1824,12 +1892,21 @@ export class CalibrationWorkflow {
     setStatus: (status: CalibrationLogoStatus) => void,
     guard: () => void,
     minimumTravelTipZMm?: number,
+    recordDetails?: (details: CalibrationTechnicalLogoReading) => void,
   ): LogoCanvasSession | undefined {
     const page = this.phone.update;
-    if (page?.logoCanvasSupported !== 2 && page?.logoCanvasSupported !== 3)
+    if (page?.logoCanvasSupported !== 2 && page?.logoCanvasSupported !== 3) {
+      recordDetails?.({
+        status: 'not-started',
+        reason: 'Reload the phone calibration page before drawing',
+      });
       return undefined;
+    }
     const id = randomUUID();
     let expectedAck = id;
+    let startedAt: number | undefined;
+    let drawingSignal: AbortSignal | undefined;
+    let retries = 0;
     const assertPage = () => {
       guard();
       const current = this.phone.assertConnected();
@@ -1868,6 +1945,8 @@ export class CalibrationWorkflow {
       viewport: layout,
       minimumTravelTipZMm,
       prepare: async (signal) => {
+        startedAt = performance.now();
+        drawingSignal = signal;
         signal.throwIfAborted();
         assertPage();
         const started = performance.now();
@@ -1885,6 +1964,7 @@ export class CalibrationWorkflow {
               signal.throwIfAborted();
               check();
               expectedAck = `${id}:${stroke}`;
+              retries++;
               setStatus({
                 ...drawing,
                 state: 'drawing',
@@ -1895,6 +1975,20 @@ export class CalibrationWorkflow {
             }
           : undefined,
       finish: (error) => {
+        recordDetails?.({
+          status: error
+            ? drawingSignal?.aborted
+              ? 'interrupted'
+              : 'failed'
+            : 'completed',
+          durationMs:
+            startedAt === undefined
+              ? undefined
+              : Math.round(performance.now() - startedAt),
+          expectedStrokes: drawing.expectedStrokes,
+          retries,
+          reason: error,
+        });
         setStatus(
           error
             ? { ...drawing, state: 'failed', error }
@@ -2406,6 +2500,8 @@ export class CalibrationWorkflow {
             'Complete boundary verification, record the Safe Position and confirm before saving',
             409,
           );
+        this.technicalSaving = s;
+        this.observeTechnicalStage();
         await this.assertMechanicalFrame(true);
         s.result ??= await this.runtime.acceptWebCalibration(
           s.calibration.id,
@@ -2443,6 +2539,9 @@ export class CalibrationWorkflow {
                 },
                 () => this.assertAttempt(revision),
                 this.batchTravelTipZMm,
+                (details) => {
+                  s.logoDetails = details;
+                },
               )
             : undefined,
         );
@@ -2454,6 +2553,7 @@ export class CalibrationWorkflow {
         );
       return this.status()!;
     } finally {
+      this.technicalSaving = undefined;
       this.endAction();
       this.changed();
     }
@@ -2509,6 +2609,7 @@ export class CalibrationWorkflow {
     s.automaticWorkflow = automaticWorkflow;
     s.explorationMode = mode;
     s.stage = 'collecting';
+    this.observeTechnicalStage();
     s.error = undefined;
     this.measurements = undefined;
     s.requiredReferenceZ = undefined;
@@ -4008,6 +4109,7 @@ export class CalibrationWorkflow {
     await this.adopt(this.fittedGeometry!, s.referencePosition!, false);
     if (s.stage !== 'returning') return;
     s.stage = 'safety';
+    this.observeTechnicalStage();
     const phone = this.phone.update;
     const assertBoundaryFrame = async () => {
       await this.assertMechanicalFrame(true);
@@ -4365,6 +4467,7 @@ export class CalibrationWorkflow {
   private startSafeReturn() {
     const s = this.require();
     s.stage = 'returning';
+    this.observeTechnicalStage();
     this.capture = this.finishReturn(this.fittedGeometry!)
       .catch((error) => {
         this.interrupt(errorText(error));
