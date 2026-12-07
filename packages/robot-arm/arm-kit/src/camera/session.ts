@@ -26,6 +26,7 @@ import type { CameraStream } from './camera-stream.js';
 import {
   CameraImagingController,
   type CameraImagingStatus,
+  type MarkerFocusControl,
   type MarkerImagingDiagnostics,
   type MarkerImagingOptions,
   removeCameraImagingScreen,
@@ -479,7 +480,7 @@ export class CameraSession implements CalibrationVision {
   }
 
   withMarkerImaging<T>(
-    capture: () => Promise<T>,
+    capture: (focus?: MarkerFocusControl) => Promise<T>,
     options: MarkerImagingOptions = {},
   ): Promise<T> {
     return this.imaging?.withMarkerImaging(capture, options) ?? capture();

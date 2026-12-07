@@ -94,24 +94,32 @@ interface StoredCameraImaging {
   calibratedAt: string;
 }
 
-export type MarkerFocusStrategy = 'auto' | 'coarse';
+export type MarkerFocusStrategy = 'auto' | 'coarse' | 'af';
+
+/**
+ * Handed to the capture callback of `withMarkerImaging` so a caller can walk
+ * focus values itself. The list starts at the autofocus value and expands
+ * outward; values are never repeated.
+ */
+export interface MarkerFocusControl {
+  /** Autofocus value the sweep starts from. */
+  readonly autofocus: number;
+  /** Distance-ordered focus values, beginning with the autofocus value. */
+  readonly candidates: readonly number[];
+  /** Move to a value, in manual mode, and wait for the frame to settle. */
+  set(value: number): Promise<void>;
+}
 
 export interface MarkerImagingOptions {
   /**
-   * `auto` forces one autofocus reacquisition and only searches a small bracket
-   * around that value. `coarse` scans the whole focus range, which is the
-   * fallback for a second capture after the autofocus value produced no codes.
+   * `auto` forces one autofocus reacquisition and searches a small bracket
+   * around it. `coarse` scans the whole focus range, the fallback for a second
+   * capture after the autofocus value produced no codes. `af` only acquires
+   * autofocus and leaves sweeping to the capture callback.
    */
   focusStrategy?: MarkerFocusStrategy;
   /** Keep the marker-scene focus for final ROI calibration. */
   retainFocus?: boolean;
-  /**
-   * Ground truth for the focus search: report whether this frame contains
-   * enough markers. The autofocus value is probed first and the scan stops at
-   * the first focus that passes, so a readable frame is never improved away by
-   * a focus score and the whole range is not walked when an early point works.
-   */
-  probe?: (frame: Buffer) => Promise<boolean>;
 }
 
 export interface MarkerFocusSnapshot {
@@ -126,8 +134,6 @@ export interface MarkerImagingDiagnostics {
   focusAfter?: MarkerFocusSnapshot;
   autofocusTriggered: boolean;
   autofocusStable?: boolean;
-  /** A probed frame already supplied enough markers. */
-  markerProbePassed?: boolean;
   coarseFocus?: {
     candidates: Array<{ value: number; score: number }>;
     selected?: number;
@@ -164,6 +170,7 @@ const EYE_LEVEL_FOCUS_SETTLE_MS = 180;
 const EYE_LEVEL_FOCUS_SAMPLES = 2;
 const FOCUS_LOCAL_RANGE_FRACTION = 0.04;
 const FOCUS_LOCAL_OFFSETS = [0, -1, 1, -2, 2] as const;
+const MARKER_SWEEP_RANGE_FRACTION = 0.04;
 const FOCUS_FINE_OFFSETS = [-3, -2, -1, 1, 2, 3] as const;
 const FOCUS_SCORE_EPSILON = 1e-6;
 const GAIN_CANDIDATES = [8, 16, 24, 32, 48, 64, 96] as const;
@@ -299,18 +306,6 @@ function medianValue(values: readonly number[]) {
   return ordered[Math.floor(ordered.length / 2)];
 }
 
-/** A decode failure is a failed probe, not a reason to abandon the focus pass. */
-async function probeMarkerFrame(
-  probe: (frame: Buffer) => Promise<boolean>,
-  frame: Buffer,
-) {
-  try {
-    return await probe(frame);
-  } catch {
-    return false;
-  }
-}
-
 /** Automatic focus supplies the starting point; only inspect a small bracket. */
 function localFocusCandidates(control: CameraControlValue) {
   const step = controlStep(control);
@@ -329,6 +324,36 @@ function localFocusCandidates(control: CameraControlValue) {
         (other) => Math.abs(other - value) <= Number.EPSILON * 10,
       ) === index,
   );
+}
+
+/**
+ * Focus values for a marker sweep: the autofocus value first, then alternating
+ * outward rings. Each value is visited at most once, so a wider ring never
+ * repeats a focus that already failed to show a phone.
+ */
+function markerSweepCandidates(control: CameraControlValue) {
+  const step = controlStep(control);
+  const span = Math.max(0, control.max - control.min);
+  const stride = Math.max(
+    step,
+    Math.ceil((span * MARKER_SWEEP_RANGE_FRACTION) / step) * step,
+  );
+  const center = quantizeControl(
+    clamp(control.value, control.min, control.max),
+    control,
+  );
+  const values = [center];
+  const rings = Math.ceil(span / Math.max(stride, Number.EPSILON)) + 1;
+  for (let ring = 1; ring <= rings; ring += 1) {
+    for (const offset of [-ring, ring]) {
+      const value = quantizeControl(
+        clamp(center + offset * stride, control.min, control.max),
+        control,
+      );
+      if (!values.includes(value)) values.push(value);
+    }
+  }
+  return values;
 }
 
 function fineFocusCandidates(
@@ -901,7 +926,7 @@ export class CameraImagingController {
 
   /** Tune the painted marker scene before a screen ROI exists. */
   withMarkerImaging<T>(
-    capture: () => Promise<T>,
+    capture: (focus?: MarkerFocusControl) => Promise<T>,
     options: MarkerImagingOptions = {},
   ): Promise<T> {
     if (this.markerImagingScope.getStore()) return capture();
@@ -911,6 +936,7 @@ export class CameraImagingController {
           return capture();
         this.captureInProgress = true;
         let restore: (() => Promise<void>) | undefined;
+        let focusControl: MarkerFocusControl | undefined;
         try {
           try {
             const controls = await this.getControls();
@@ -950,7 +976,6 @@ export class CameraImagingController {
                   controls,
                   focus,
                   options.focusStrategy ?? 'auto',
-                  options.probe,
                 );
                 if (options.retainFocus && focus.supportsManual) {
                   const tuned = (await controls.read()).focus;
@@ -959,14 +984,29 @@ export class CameraImagingController {
                     await delay(FOCUS_SETTLE_MS);
                   }
                 }
+                const tuned = (await controls.read()).focus;
+                if (tuned?.supportsManual) {
+                  focusControl = {
+                    autofocus: tuned.value,
+                    candidates: markerSweepCandidates(tuned),
+                    set: async (value: number) => {
+                      const current = (await controls.read()).focus;
+                      if (current?.mode === 'manual' && current.value === value)
+                        return;
+                      await controls.set('focus', value, 'manual');
+                      await delay(FOCUS_SETTLE_MS);
+                    },
+                  };
+                }
               }
             }
           } catch {
             // Unsupported or interrupted controls must still allow a marker scan.
             await restore?.();
             restore = undefined;
+            focusControl = undefined;
           }
-          return await capture();
+          return await capture(focusControl);
         } finally {
           await restore?.();
           this.captureInProgress = false;
@@ -979,7 +1019,6 @@ export class CameraImagingController {
     controls: CameraHardwareControl,
     original: CameraControlValue,
     strategy: MarkerFocusStrategy,
-    probe?: (frame: Buffer) => Promise<boolean>,
   ) {
     const initialScore = await this.measureMarkerFocusScore();
     const diagnostics: MarkerImagingDiagnostics = {
@@ -1009,64 +1048,34 @@ export class CameraImagingController {
         diagnostics.autofocusStable = automatic.stable;
         current = automatic.focus;
       }
-      /*
-       * Probe the autofocus frame before moving the lens. An already-correct
-       * autofocus value usually shows the page; scoring candidates can only
-       * move away from it. The scan below only starts when this frame cannot
-       * supply the markers.
-       */
-      let probed = false;
-      let probePassed = false;
-      if (probe) {
-        probed = true;
-        probePassed = await probeMarkerFrame(probe, await this.freshFrame());
-        diagnostics.markerProbePassed = probePassed;
-        if (probePassed && current.supportsManual) {
-          await controls.set('focus', current.value, 'manual');
-          await delay(FOCUS_SETTLE_MS);
-          current = (await controls.read()).focus ?? current;
-        }
-      }
 
       const shouldScan =
-        !probePassed &&
+        strategy !== 'af' &&
         current.supportsManual &&
-        // A failed marker probe is ground truth: scan even when the focus
-        // score claims the autofocus value is already an improvement.
-        (probe
-          ? true
-          : Math.max(initialScore, automaticScore) > 0 &&
-            (strategy === 'coarse' ||
-              !current.supportsAuto ||
-              automaticScore < initialScore * MARKER_FOCUS_IMPROVEMENT_RATIO));
+        Math.max(initialScore, automaticScore) > 0 &&
+        (strategy === 'coarse' ||
+          !current.supportsAuto ||
+          automaticScore < initialScore * MARKER_FOCUS_IMPROVEMENT_RATIO);
       if (shouldScan) {
         const coarse = await this.coarseFocusMarkerScene(
           controls,
           current,
           strategy,
-          probe,
-          probed,
         );
         diagnostics.coarseFocus = {
           candidates: coarse.candidates,
           selected: coarse.best?.value,
         };
-        if (coarse.hit) diagnostics.markerProbePassed = true;
         if (
           coarse.best &&
-          (coarse.hit ||
-            strategy === 'coarse' ||
+          (strategy === 'coarse' ||
             coarse.best.score > automaticScore * MARKER_FOCUS_IMPROVEMENT_RATIO)
         ) {
           await controls.set('focus', coarse.best.value, 'manual');
           await delay(MARKER_FOCUS_SETTLE_MS);
           current = (await controls.read()).focus ?? current;
         }
-      } else if (
-        !probePassed &&
-        current.supportsAuto &&
-        current.mode !== 'auto'
-      ) {
+      } else if (current.supportsAuto && current.mode !== 'auto') {
         await controls.set('focus', current.value, 'auto');
         current = (await controls.read()).focus ?? current;
       }
@@ -1119,49 +1128,36 @@ export class CameraImagingController {
     controls: CameraHardwareControl,
     focus: CameraControlValue,
     strategy: MarkerFocusStrategy,
-    probe?: (frame: Buffer) => Promise<boolean>,
-    skipCurrent = false,
   ) {
     /*
-     * With a marker probe the scan is ground-truth driven: inspect a small
-     * bracket around the autofocus value first (both directions), then the
-     * wider range, and stop at the first frame that supplies enough codes.
-     * Without a probe the score decides, so the first pass stays in the local
-     * bracket and the full range is only the coarse retry.
+     * The autofocus value is the reference for an already-auto camera. Walking
+     * the whole range costs one settle per candidate and typically changes
+     * nothing; keep the first pass inside a small bracket and leave the full
+     * scan to the coarse retry after a capture really lost every code.
      */
-    const candidates = (
-      probe
-        ? uniqueCandidates([
-            ...localFocusCandidates(focus),
-            ...focusScanCandidates(focus, MARKER_FOCUS_SCAN_POINTS),
-          ])
-        : strategy === 'coarse'
-          ? focusScanCandidates(focus, MARKER_FOCUS_SCAN_POINTS)
-          : localFocusCandidates(focus)
-    ).filter((value) => !skipCurrent || value !== focus.value);
+    const candidates =
+      strategy === 'coarse'
+        ? focusScanCandidates(focus, MARKER_FOCUS_SCAN_POINTS)
+        : localFocusCandidates(focus);
     const readings: Array<{ value: number; score: number }> = [];
-    let best: { value: number; score: number } | undefined;
-    let hit = false;
     for (const value of candidates) {
-      if (hit) break;
       await controls.set('focus', value, 'manual');
       await delay(FOCUS_SETTLE_MS);
       try {
-        const frame = await this.freshFrame();
-        const score = (await measureMarkerFocus(frame)).score;
-        readings.push({ value, score });
-        if (!best || score > best.score) best = { value, score };
-        if (probe && (await probeMarkerFrame(probe, frame))) {
-          // A readable frame wins over the focus score, which can prefer a
-          // blurred or partly covered page.
-          best = { value, score };
-          hit = true;
-        }
+        readings.push({
+          value,
+          score: await this.measureMarkerFocusScore(),
+        });
       } catch {
         // A transient frame failure must not discard the other candidates.
       }
     }
-    return { candidates: readings, best, hit };
+    const best = readings.reduce<{ value: number; score: number } | undefined>(
+      (current, reading) =>
+        !current || reading.score > current.score ? reading : current,
+      undefined,
+    );
+    return { candidates: readings, best };
   }
 
   private async measureMarkerFocusScore() {

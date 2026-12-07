@@ -151,8 +151,6 @@ export interface MarkerCalibrationDiagnostics {
       autofocusStable?: boolean;
       focusBefore?: { mode: 'auto' | 'manual'; value: number; score?: number };
       focusAfter?: { mode: 'auto' | 'manual'; value: number; score?: number };
-      /** A probed focus frame already supplied a valid marker plane. */
-      markerProbePassed?: boolean;
       coarseCandidates?: Array<{ value: number; score: number }>;
       selectedFocus?: number;
       frameMarkerCounts: number[];
@@ -160,6 +158,12 @@ export interface MarkerCalibrationDiagnostics {
       maxMarkerSidePx: number[];
       warnings: string[];
     }>;
+  };
+  /** One marker pass that walked focus values until every screen was readable. */
+  markerFocusSweep?: {
+    autofocus?: number;
+    steps: Array<{ value: number; targets: string[] }>;
+    completed: Record<string, number>;
   };
 }
 

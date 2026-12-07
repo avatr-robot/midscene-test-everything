@@ -23,27 +23,32 @@ import {
   type CalibrationPageUpdate,
 } from '@midscene/robotics-shared/assisted-contracts';
 import {
+  pointDistance,
+  quadMedian,
+  quadToArray,
+} from '@midscene/robotics-shared/camera/vision-geometry';
+import {
   MARKER_CALIBRATION_PROTOCOL,
   MAX_MARKER_CALIBRATION_TARGETS,
   type MarkerCalibrationCreateResult,
   type MarkerCalibrationDetectionResponse,
-  type MarkerCalibrationDiagnostics,
   type MarkerCalibrationTarget,
   type ScreenDeviceSummary,
   type TargetDisplaySession,
+  markerNoiseAllowancePx,
 } from '@midscene/robotics-shared/marker-contracts';
 import { nextScreenName } from '../screen-naming.js';
 import type { PlaygroundDevices } from './devices.js';
 import { phoneFingerprint } from './preview-perspectives.js';
 export { nextScreenName } from '../screen-naming.js';
 
-const MARKER_CAPTURE_ATTEMPTS = 3;
 /**
  * A detected frame stays valid evidence for the mapping of the same page while
  * the phone and camera are untouched. Older frames are re-captured so a scene
  * that moved after detection cannot publish a stale mapping.
  */
 const MARKER_EVIDENCE_MAX_AGE_MS = 2 * 60_000;
+type MarkerCaptureResult = Awaited<ReturnType<typeof recognizeScreenMarkers>>;
 
 type SavedPage = {
   id: string;
@@ -1147,148 +1152,23 @@ export class ScreenCalibration {
       throw new RobotArmError('INVALID_ARGUMENT', 'Select calibration screens');
     session.detecting = true;
     try {
-      // Every target sees the same fresh eight-frame batch. One bad phone cannot
-      // invalidate another target's passing evidence or make it retry needlessly.
       const camera = (await this.devices.open(session.cameraId)).camera;
-      const observations = new Map<string, CalibrationPageUpdate>();
-      for (const id of selected) {
-        const host = await this.devices.ensureHost(id);
-        const request = session.requests.get(id);
-        const observed = request && host.service.markerObservation(request);
-        if (observed) observations.set(id, structuredClone(observed));
-      }
       const detector = new MarkerCalibrationDetector();
-      const groups = [...observations.values()].map(
-        ({ layout }) => new Set(layout.markers.map((marker) => marker.code)),
+      const targets = new Map(
+        selected.map((id) => [id, session.targets.find((t) => t.id === id)!]),
       );
-      const layouts = [...observations.values()].map(({ layout }) =>
-        screenMarkerLayout(layout),
-      );
-      const expectedIds = new Set(groups.flatMap((ids) => [...ids]));
-      let frames: Buffer[] = [];
-      let decoded: Array<
-        | Awaited<ReturnType<MarkerCalibrationDetector['decodeFrame']>>
-        | undefined
-      > = [];
-      const captureAttempts: NonNullable<
-        MarkerCalibrationDiagnostics['markerCapture']
-      >['attempts'] = [];
-      /*
-       * Focus search ground truth: the frame must produce a valid plane for
-       * every observed page. The autofocus value is probed first and the scan
-       * stops at the first hit, so a readable frame is not improved away by a
-       * focus score and the remaining candidates are never visited.
-       */
-      const probeMarkers = groups.length
-        ? async (frame: Buffer) => {
-            const frameMarkers = await detector.decodeFrame(
-              frame,
-              expectedIds,
-              groups,
-              layouts,
-            );
-            return layouts.every((layout) => {
-              try {
-                detector.detectDecodedFrame(frameMarkers, layout);
-                return true;
-              } catch {
-                return false;
-              }
-            });
-          }
-        : undefined;
-      for (let attempt = 0; attempt < MARKER_CAPTURE_ATTEMPTS; attempt++) {
-        const focusStrategy = attempt === 0 ? 'auto' : 'coarse';
-        frames = await camera.withMarkerImaging(
-          async () => {
-            const batch: Buffer[] = [];
-            for (let index = 0; index < 8; index++)
-              batch.push(await camera.rawFrame());
-            return batch;
-          },
-          {
-            focusStrategy,
-            retainFocus: true,
-            ...(probeMarkers ? { probe: probeMarkers } : {}),
-          },
-        );
-        decoded = groups.length
-          ? await Promise.all(
-              frames.map((frame) =>
-                detector
-                  .decodeFrame(frame, expectedIds, groups, layouts)
-                  .catch(() => undefined),
-              ),
-            )
-          : [];
-        const imaging = camera.markerImagingDiagnostics();
-        const countsByTarget = Object.fromEntries(
-          [...observations].map(([id, { layout }]) => {
-            const ids = new Set(layout.markers.map((marker) => marker.code));
-            return [
-              id,
-              decoded.map(
-                (frame) =>
-                  new Set(
-                    frame?.markers
-                      .map((marker) => marker.id)
-                      .filter((code) => ids.has(code)),
-                  ).size,
-              ),
-            ];
-          }),
-        );
-        captureAttempts.push({
-          focusStrategy,
-          autofocusTriggered: imaging?.autofocusTriggered ?? false,
-          autofocusStable: imaging?.autofocusStable,
-          focusBefore: imaging?.focusBefore,
-          focusAfter: imaging?.focusAfter,
-          markerProbePassed: imaging?.markerProbePassed,
-          coarseCandidates: imaging?.coarseFocus?.candidates,
-          selectedFocus: imaging?.coarseFocus?.selected,
-          frameMarkerCounts: decoded.map((frame) => frame?.markers.length ?? 0),
-          markerCountsByTarget: countsByTarget,
-          maxMarkerSidePx: decoded.map((frame) =>
-            frame?.markers.length
-              ? Math.max(
-                  ...frame.markers.map((marker) =>
-                    Math.max(
-                      ...marker.corners.map((point, index) => {
-                        const next = marker.corners[(index + 1) % 4]!;
-                        return Math.hypot(point.x - next.x, point.y - next.y);
-                      }),
-                    ),
-                  ),
-                )
-              : 0,
-          ),
-          warnings: imaging?.warnings ?? [],
-        });
-        const enoughFramesForEveryTarget = layouts.every((layout) => {
-          let passing = 0;
-          for (const frame of decoded) {
-            if (!frame) continue;
-            try {
-              detector.detectDecodedFrame(frame, layout);
-              passing += 1;
-            } catch {
-              // This frame has no independently valid plane for this screen.
-            }
-          }
-          return passing >= 4;
-        });
-        const anyMarkerVisible = Object.values(countsByTarget).some((counts) =>
-          counts.some((count) => count > 0),
-        );
-        // Focus can only change a capture that has no readable marker at all.
-        // If some codes are visible, retry the affected phone after restoring
-        // its marker page rather than spending two more focus sweeps.
-        if (enoughFramesForEveryTarget || !groups.length || anyMarkerVisible)
-          break;
-      }
+      const pages = new Map<
+        string,
+        {
+          host: CalibrationHost;
+          request: string;
+          before: CalibrationPageUpdate;
+        }
+      >();
+      const groups = new Map<string, Set<number>>();
+      const layouts = new Map<string, ReturnType<typeof screenMarkerLayout>>();
       for (const id of selected) {
-        const target = session.targets.find((t) => t.id === id)!;
+        const target = targets.get(id)!;
         session.applied.delete(id);
         target.state = 'detecting';
         target.error = undefined;
@@ -1296,103 +1176,253 @@ export class ScreenCalibration {
         delete session.frames[id];
         session.corrections.delete(id);
         session.observations.delete(id);
+        const host = await this.devices.ensureHost(id);
+        const request = session.requests.get(id);
+        const observed = request && host.service.markerObservation(request);
+        if (!request || !observed) continue;
+        const before = structuredClone(observed);
+        pages.set(id, { host, request, before });
+        groups.set(
+          id,
+          new Set(before.layout.markers.map((marker) => marker.code)),
+        );
+        layouts.set(id, screenMarkerLayout(before.layout));
+      }
+      const pending = new Set(pages.keys());
+      const steps: Array<{ value: number; targets: string[] }> = [];
+      const completed = new Map<string, number>();
+      let autofocus: number | undefined;
+
+      const checkPage = (id: string) => {
+        const page = pages.get(id)!;
+        const current = page.host.service.markerObservation(page.request);
+        if (
+          !current ||
+          current.pageId !== page.before.pageId ||
+          !sameLayout(current.layout, page.before.layout)
+        )
+          throw new RobotArmError(
+            'PAGE_CHANGED',
+            'The phone display changed during marker detection',
+            409,
+          );
+      };
+      const checkPages = () => {
+        for (const id of pending) checkPage(id);
+      };
+      const finish = async (id: string, capture: MarkerCaptureResult) => {
+        const page = pages.get(id)!;
+        const before = page.before;
+        const jpeg = Buffer.from(capture.jpeg, 'base64');
+        const correction = await this.refinePaddedTopEdge(
+          camera,
+          capture.correction,
+          jpeg,
+          before.layout,
+        );
+        const after = page.host.service.markerObservation(page.request);
+        if (
+          !after ||
+          after.pageId !== before.pageId ||
+          !sameLayout(after.layout, before.layout)
+        )
+          throw new RobotArmError(
+            'PAGE_CHANGED',
+            'The phone display changed during marker detection',
+            409,
+          );
+        const output = {
+          width: Math.max(
+            180,
+            Math.min(4096, Math.round(before.layout.screen.width)),
+          ),
+          height: Math.max(
+            180,
+            Math.min(4096, Math.round(before.layout.screen.height)),
+          ),
+        };
+        targets.get(id)!.result = {
+          protocol: MARKER_CALIBRATION_PROTOCOL,
+          points: correction.points,
+          screenWidthPx: output.width,
+          screenHeightPx: output.height,
+          rotation: 0,
+          imageWidth: capture.correction.sourceWidth,
+          imageHeight: capture.correction.sourceHeight,
+          frameCount: capture.frameCount,
+          validFrames: capture.validFrames,
+          cornerJitterPx: capture.jitterPx,
+          reprojectionRmsePx: capture.errorPx,
+          markerIds: capture.markerIds,
+          durationMs: 0,
+        };
+        session.corrections.set(id, correction);
+        session.observations.set(id, before);
+        session.frames[id] = {
+          id: 0,
+          capturedAt: Date.now(),
+          jpegBase64: capture.jpeg,
+        };
+        targets.get(id)!.state = 'succeeded';
+      };
+
+      /*
+       * Focus is shared by the camera, but each phone only needs to be readable
+       * once. Start at the autofocus value, visit focus values outward, and
+       * finish a screen as soon as two frames at one focus agree. Completed
+       * screens are skipped, so the sweep stops as soon as every phone has its
+       * own ROI, even when the phones live at different depths.
+       */
+      if (pending.size) {
         try {
-          const host = await this.devices.ensureHost(id);
-          const request = session.requests.get(id);
-          const observed = observations.get(id);
-          if (!observed)
-            throw new RobotArmError(
-              'PAGE_CHANGED',
-              'Keep the device page visible and in fullscreen.',
-              409,
-            );
-          const before = structuredClone(observed);
-          let index = 0;
-          const result = await recognizeScreenMarkers(
-            async () => {
-              const current = host.service.markerObservation(request!);
-              if (
-                !current ||
-                current.pageId !== before.pageId ||
-                !sameLayout(current.layout, before.layout)
-              )
-                throw new RobotArmError(
-                  'PAGE_CHANGED',
-                  'The phone display changed during marker detection',
-                  409,
+          await camera.withMarkerImaging(
+            async (focus) => {
+              if (!focus) {
+                await this.detectSharedMarkerBatch(
+                  camera,
+                  detector,
+                  pages,
+                  pending,
+                  groups,
+                  layouts,
+                  finish,
+                  checkPage,
                 );
-              return frames[index++];
+                return;
+              }
+              autofocus = focus.autofocus;
+              for (const value of focus.candidates) {
+                if (!pending.size) break;
+                checkPages();
+                await focus.set(value);
+                checkPages();
+                const frame = await camera.rawFrame();
+                const pendingIds = [...pending];
+                const decoded = await detector.decodeFrame(
+                  frame,
+                  new Set(pendingIds.flatMap((id) => [...groups.get(id)!])),
+                  pendingIds.map((id) => groups.get(id)!),
+                  pendingIds.map((id) => layouts.get(id)!),
+                );
+                const fits = new Map<
+                  string,
+                  ReturnType<MarkerCalibrationDetector['detectDecodedFrame']>
+                >();
+                for (const id of pendingIds) {
+                  try {
+                    fits.set(
+                      id,
+                      detector.detectDecodedFrame(decoded, layouts.get(id)!),
+                    );
+                  } catch {
+                    // This phone is not readable at this focus.
+                  }
+                }
+                if (!fits.size) {
+                  steps.push({ value, targets: [] });
+                  continue;
+                }
+                const hits = [...fits.keys()];
+                const confirmation = await camera.rawFrame();
+                const confirmed = await detector
+                  .decodeFrame(
+                    confirmation,
+                    new Set(hits.flatMap((id) => [...groups.get(id)!])),
+                    hits.map((id) => groups.get(id)!),
+                    hits.map((id) => layouts.get(id)!),
+                  )
+                  .catch(() => undefined);
+                const done: string[] = [];
+                for (const id of hits) {
+                  try {
+                    const first = fits.get(id)!;
+                    if (!confirmed)
+                      throw new Error(
+                        'Marker confirmation frame was not readable',
+                      );
+                    const second = detector.detectDecodedFrame(
+                      confirmed,
+                      layouts.get(id)!,
+                    );
+                    if (
+                      first.imageWidth !== second.imageWidth ||
+                      first.imageHeight !== second.imageHeight
+                    )
+                      throw new Error(
+                        'Camera dimensions changed during detection',
+                      );
+                    const points = quadMedian([first.points, second.points]);
+                    const reference = quadToArray(points);
+                    const jitterPx = Math.max(
+                      ...[first.points, second.points].map((quad) =>
+                        Math.max(
+                          ...quadToArray(quad).map((point, index) =>
+                            pointDistance(point, reference[index]!),
+                          ),
+                        ),
+                      ),
+                    );
+                    if (
+                      jitterPx >
+                      markerNoiseAllowancePx(
+                        first.imageWidth,
+                        first.imageHeight,
+                      )
+                    )
+                      throw new Error('Marker corners moved between frames');
+                    const best =
+                      first.reprojectionRmsePx <= second.reprojectionRmsePx
+                        ? { fit: first, jpeg: frame }
+                        : { fit: second, jpeg: confirmation };
+                    await finish(id, {
+                      correction: {
+                        points,
+                        sourceWidth: best.fit.imageWidth,
+                        sourceHeight: best.fit.imageHeight,
+                        rotation: 0 as const,
+                      },
+                      jpeg: best.jpeg.toString('base64'),
+                      markerIds: best.fit.markerIds,
+                      frameCount: 2,
+                      validFrames: 2,
+                      jitterPx,
+                      errorPx: best.fit.reprojectionRmsePx,
+                    });
+                    pending.delete(id);
+                    completed.set(id, value);
+                    done.push(id);
+                  } catch {
+                    // Keep this phone pending and try the next focus.
+                  }
+                }
+                steps.push({ value, targets: done });
+              }
             },
-            before.layout,
-            { detector, frames: decoded },
+            { focusStrategy: 'af', retainFocus: true },
           );
-          const correction = await this.refinePaddedTopEdge(
-            camera,
-            result.correction,
-            Buffer.from(result.jpeg, 'base64'),
-            before.layout,
-          );
-          const output = {
-            width: Math.max(
-              180,
-              Math.min(4096, Math.round(before.layout.screen.width)),
-            ),
-            height: Math.max(
-              180,
-              Math.min(4096, Math.round(before.layout.screen.height)),
-            ),
-          };
-          const after = host.service.markerObservation(request!);
-          if (
-            !after ||
-            after.pageId !== before.pageId ||
-            !sameLayout(after.layout, before.layout)
-          )
-            throw new RobotArmError(
-              'PAGE_CHANGED',
-              'The phone display changed during marker detection',
-              409,
-            );
-          target.result = {
-            protocol: MARKER_CALIBRATION_PROTOCOL,
-            points: correction.points,
-            screenWidthPx: output.width,
-            screenHeightPx: output.height,
-            rotation: 0,
-            imageWidth: result.correction.sourceWidth,
-            imageHeight: result.correction.sourceHeight,
-            frameCount: result.frameCount,
-            validFrames: result.validFrames,
-            cornerJitterPx: result.jitterPx,
-            reprojectionRmsePx: result.errorPx,
-            markerIds: result.markerIds,
-            durationMs: 0,
-          };
-          session.corrections.set(id, correction);
-          session.observations.set(id, before);
-          session.frames[id] = {
-            id: 0,
-            capturedAt: Date.now(),
-            jpegBase64: result.jpeg,
-          };
-          target.state = 'succeeded';
         } catch (error) {
-          target.state = 'failed';
-          target.error = error instanceof Error ? error.message : String(error);
-          const lastCapture = captureAttempts.at(-1);
-          if (lastCapture?.frameMarkerCounts.every((count) => count === 0)) {
-            const focus = lastCapture.focusAfter
-              ? `${lastCapture.focusAfter.mode} ${lastCapture.focusAfter.value}${lastCapture.focusAfter.score === undefined ? '' : ` score ${lastCapture.focusAfter.score.toFixed(2)}`}`
-              : 'unavailable';
-            target.error += ` Camera focus: ${focus}; AF triggered: ${lastCapture.autofocusTriggered ? 'yes' : 'no'}; markers per frame: ${lastCapture.frameMarkerCounts.join(', ')}.`;
+          const message =
+            error instanceof Error ? error.message : String(error);
+          for (const id of pending) {
+            targets.get(id)!.state = 'failed';
+            targets.get(id)!.error = message;
           }
-          session.requests.set(
-            id,
-            (await this.devices.ensureHost(id)).service.requestMarkerDisplay(
-              true,
-            ),
-          );
         }
+      }
+
+      for (const id of selected) {
+        const target = targets.get(id)!;
+        if (target.state === 'succeeded') continue;
+        target.state = 'failed';
+        target.error ??= pages.has(id)
+          ? 'No focus produced four readable calibration markers. Keep the page visible and adjust the camera or phone placement, then retry.'
+          : 'Keep the device page visible and in fullscreen.';
+        session.requests.set(
+          id,
+          (await this.devices.ensureHost(id)).service.requestMarkerDisplay(
+            true,
+          ),
+        );
       }
       session.state = session.targets.every((t) => t.state === 'succeeded')
         ? 'succeeded'
@@ -1404,8 +1434,14 @@ export class ScreenCalibration {
       return {
         session: this.snapshot(session),
         frames: { ...session.frames },
-        diagnostics: captureAttempts.length
-          ? { markerCapture: { attempts: captureAttempts } }
+        diagnostics: steps.length
+          ? {
+              markerFocusSweep: {
+                autofocus,
+                steps,
+                completed: Object.fromEntries(completed),
+              },
+            }
           : undefined,
       };
     } catch (error) {
@@ -1417,6 +1453,58 @@ export class ScreenCalibration {
       session.detecting = false;
     }
   }
+
+  /** Cameras without focus control keep the original shared eight-frame batch. */
+  private async detectSharedMarkerBatch(
+    camera: Awaited<ReturnType<PlaygroundDevices['open']>>['camera'],
+    detector: MarkerCalibrationDetector,
+    pages: Map<
+      string,
+      { host: CalibrationHost; request: string; before: CalibrationPageUpdate }
+    >,
+    pending: Set<string>,
+    groups: Map<string, Set<number>>,
+    layouts: Map<string, ReturnType<typeof screenMarkerLayout>>,
+    finish: (id: string, capture: MarkerCaptureResult) => Promise<void>,
+    checkPage: (id: string) => void,
+  ) {
+    const ids = [...pending];
+    if (!ids.length) return;
+    const frames: Buffer[] = [];
+    for (let index = 0; index < 8; index += 1)
+      frames.push(await camera.rawFrame());
+    const decoded = await Promise.all(
+      frames.map((frame) =>
+        detector
+          .decodeFrame(
+            frame,
+            new Set(ids.flatMap((id) => [...groups.get(id)!])),
+            ids.map((id) => groups.get(id)!),
+            ids.map((id) => layouts.get(id)!),
+          )
+          .catch(() => undefined),
+      ),
+    );
+    for (const id of ids) {
+      try {
+        const page = pages.get(id)!;
+        let index = 0;
+        const result = await recognizeScreenMarkers(
+          async () => {
+            checkPage(id);
+            return frames[index++];
+          },
+          page.before.layout,
+          { detector, frames: decoded },
+        );
+        await finish(id, result);
+        pending.delete(id);
+      } catch {
+        // The target stays pending and is reported as failed below.
+      }
+    }
+  }
+
   private async apply(session: MarkerSession, allowMismatch: boolean) {
     const targets = session.targets.filter(
       (t) =>

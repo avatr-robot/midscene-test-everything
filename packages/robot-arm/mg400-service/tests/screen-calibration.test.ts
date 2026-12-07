@@ -202,6 +202,38 @@ async function fixture({ screens = true }: { screens?: boolean } = {}) {
       .jpeg()
       .toBuffer();
   }
+  /** One frame with only the named phones; others are out of focus/absent. */
+  async function renderTargets(ids: readonly string[]) {
+    if (!session) throw new Error('No marker session in fixture');
+    const selected = new Set(ids);
+    const chunks = session.targets
+      .map((target, index) => ({ target, index }))
+      .filter(({ target }) => selected.has(target.id))
+      .map(
+        ({ target, index }) =>
+          `<g transform="translate(${index * 480 + 30},50)"><rect width="400" height="800" fill="white"/>${calibrationPageMarkers(
+            400,
+            800,
+          )
+            .map((m, i) => ({ ...m, code: devices.markerCodes(target.id)[i] }))
+            .map((m) =>
+              markerSvg(m.code).replace(
+                '<svg ',
+                `<svg x="${m.x - m.size / 2}" y="${m.y - m.size / 2}" width="${m.size}" height="${m.size}" `,
+              ),
+            )
+            .join('')}</g>`,
+      )
+      .join('');
+    image = await sharp(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="900"><rect width="100%" height="100%" fill="#888"/>${chunks}</svg>`,
+      ),
+    )
+      .jpeg()
+      .toBuffer();
+    return image;
+  }
   return {
     arm,
     adapter,
@@ -212,6 +244,7 @@ async function fixture({ screens = true }: { screens?: boolean } = {}) {
     session: session!,
     connect,
     render,
+    renderTargets,
     blankFrame,
     host,
   };
@@ -260,62 +293,108 @@ it('binds each phone once, gives it distinct markers and applies all passing per
   );
   expect(f.adapter.movements).toHaveLength(0);
 });
-it('retries a zero-marker capture with coarse focusing and returns diagnostics', async () => {
+it('completes each phone at its own focus during one sweep', async () => {
   const f = await fixture();
-  await f.connect();
-  await f.connect();
-  await f.render();
+  const first = await f.connect();
+  const second = await f.connect();
   const camera = f.devices.entries.get('cam')!.camera;
-  const original = camera.withMarkerImaging.bind(camera);
-  const blank = await sharp({
-    create: {
-      width: 1000,
-      height: 900,
-      channels: 3,
-      background: '#888',
-    },
-  })
-    .jpeg()
-    .toBuffer();
-  let attempts = 0;
-  const focusOptions: Array<{ retainFocus?: boolean; probe?: unknown }> = [];
-  camera.withMarkerImaging = async (capture, options) => {
-    attempts += 1;
-    focusOptions.push(options);
-    if (attempts < 3) return Array(8).fill(blank) as Buffer[];
-    return original(capture, options);
-  };
+  const frames = new Map<number, Buffer>();
+  frames.set(50, await f.renderTargets([]));
+  frames.set(40, await f.renderTargets([first.targetId]));
+  frames.set(60, await f.renderTargets([second.targetId]));
+  let focus = 50;
+  camera.withMarkerImaging = async (capture) =>
+    capture({
+      autofocus: 50,
+      candidates: [50, 40, 60],
+      set: async (value) => {
+        focus = value;
+      },
+    });
+  camera.rawFrame = async () => frames.get(focus)!;
+  const command = { cameraId: 'cam', id: f.session.id, token: f.session.token };
 
   const result = (await f.service.markerAction({
+    ...command,
     action: 'detect',
-    cameraId: 'cam',
-    id: f.session.id,
-    token: f.session.token,
   })) as MarkerCalibrationDetectionResponse;
 
-  expect(attempts).toBe(3);
-  expect(focusOptions.every((options) => options.retainFocus === true)).toBe(
-    true,
-  );
-  // Focus is searched against the real marker decode, not only a focus score.
-  expect(
-    focusOptions.every((options) => typeof options.probe === 'function'),
-  ).toBe(true);
   expect(result.session.targets.map((target) => target.state)).toEqual([
     'succeeded',
     'succeeded',
   ]);
-  expect(result.diagnostics?.markerCapture?.attempts).toMatchObject([
-    { focusStrategy: 'auto', frameMarkerCounts: Array(8).fill(0) },
-    { focusStrategy: 'coarse', frameMarkerCounts: Array(8).fill(0) },
-    { focusStrategy: 'coarse' },
+  expect(result.diagnostics?.markerFocusSweep).toMatchObject({
+    autofocus: 50,
+    steps: [
+      { value: 50, targets: [] },
+      { value: 40, targets: [first.targetId] },
+      { value: 60, targets: [second.targetId] },
+    ],
+    completed: {
+      [first.targetId]: 40,
+      [second.targetId]: 60,
+    },
+  });
+  expect(result.frames[first.targetId]).toBeDefined();
+  expect(result.frames[second.targetId]).toBeDefined();
+  expect(
+    await f.service.markerAction({ ...command, action: 'apply' }),
+  ).toMatchObject({ mappingErrors: {} });
+  expect(
+    f.devices.entries.get(first.targetId)!.camera.getCorrection(),
+  ).toBeDefined();
+  expect(
+    f.devices.entries.get(second.targetId)!.camera.getCorrection(),
+  ).toBeDefined();
+}, 30_000);
+
+it('keeps a recognized phone when another one never becomes readable', async () => {
+  const f = await fixture();
+  const first = await f.connect();
+  const second = await f.connect();
+  const camera = f.devices.entries.get('cam')!.camera;
+  const frames = new Map<number, Buffer>();
+  frames.set(50, await f.renderTargets([]));
+  frames.set(40, await f.renderTargets([first.targetId]));
+  let focus = 50;
+  camera.withMarkerImaging = async (capture) =>
+    capture({
+      autofocus: 50,
+      candidates: [50, 40],
+      set: async (value) => {
+        focus = value;
+      },
+    });
+  camera.rawFrame = async () => frames.get(focus)!;
+  const command = { cameraId: 'cam', id: f.session.id, token: f.session.token };
+
+  const result = (await f.service.markerAction({
+    ...command,
+    action: 'detect',
+  })) as MarkerCalibrationDetectionResponse;
+
+  expect(result.session.state).toBe('partially-succeeded');
+  expect(result.session.targets.map((target) => target.state)).toEqual([
+    'succeeded',
+    'failed',
   ]);
   expect(
-    result.diagnostics?.markerCapture?.attempts[2]?.frameMarkerCounts.some(
-      (count) => count > 0,
-    ),
-  ).toBe(true);
-}, 20_000);
+    result.session.targets.find((target) => target.id === second.targetId)
+      ?.error,
+  ).toContain('No focus produced four readable');
+  expect(result.frames[first.targetId]).toBeDefined();
+  expect(result.frames[second.targetId]).toBeUndefined();
+  expect(
+    await f.service.markerAction({ ...command, action: 'apply' }),
+  ).toMatchObject({ mappingErrors: {} });
+  expect(
+    f.devices.entries.get(first.targetId)!.camera.getCorrection(),
+  ).toBeDefined();
+  expect(
+    f.devices.entries.get(second.targetId)!.camera.getCorrection(),
+  ).toBeUndefined();
+}, 30_000);
+
 it('clears every perspective and mapping for one camera', async () => {
   const f = await fixture();
   const phones = [await f.connect(), await f.connect()];

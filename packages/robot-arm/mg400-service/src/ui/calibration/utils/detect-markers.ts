@@ -57,6 +57,12 @@ export async function detectMarkersWithRetry(
         ...response,
         frames: { ...previous?.frames, ...response.frames },
       };
+      /*
+       * A focus sweep already visited every useful focus value. Repeating it
+       * for the failed screens only costs another full pass; the multi-screen
+       * review offers a per-screen retry instead.
+       */
+      if (response.diagnostics?.markerFocusSweep) return previous;
       const failedIds = response.session.targets
         .filter(
           (target) =>
