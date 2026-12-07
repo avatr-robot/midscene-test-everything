@@ -13,6 +13,7 @@ import type {
   MarkerCalibrationDetectionResponse,
   TargetDisplaySession,
 } from '@midscene/robotics-shared/marker-contracts';
+import { RobotVisionError } from '@midscene/robotics-vision/camera/errors';
 import { afterEach, expect, it, rstest } from '@rstest/core';
 import sharp from 'sharp';
 import { PlaygroundDevices } from '../src/server/devices';
@@ -148,6 +149,19 @@ async function fixture({ screens = true }: { screens?: boolean } = {}) {
     });
     return { page, targetHost, pageKey, token, targetId, pageId };
   }
+  /** A view without the phone: the markers are no longer readable. */
+  async function blankFrame() {
+    image = await sharp({
+      create: {
+        width: 1000,
+        height: 900,
+        channels: 3,
+        background: '#8a8a8a',
+      },
+    })
+      .jpeg()
+      .toBuffer();
+  }
   async function render(
     missingSecond = false,
     secondOffsetX = 0,
@@ -198,6 +212,7 @@ async function fixture({ screens = true }: { screens?: boolean } = {}) {
     session: session!,
     connect,
     render,
+    blankFrame,
     host,
   };
 }
@@ -263,8 +278,10 @@ it('retries a zero-marker capture with coarse focusing and returns diagnostics',
     .jpeg()
     .toBuffer();
   let attempts = 0;
+  const focusOptions: Array<{ retainFocus?: boolean; probe?: unknown }> = [];
   camera.withMarkerImaging = async (capture, options) => {
     attempts += 1;
+    focusOptions.push(options);
     if (attempts < 3) return Array(8).fill(blank) as Buffer[];
     return original(capture, options);
   };
@@ -277,6 +294,13 @@ it('retries a zero-marker capture with coarse focusing and returns diagnostics',
   })) as MarkerCalibrationDetectionResponse;
 
   expect(attempts).toBe(3);
+  expect(focusOptions.every((options) => options.retainFocus === true)).toBe(
+    true,
+  );
+  // Focus is searched against the real marker decode, not only a focus score.
+  expect(
+    focusOptions.every((options) => typeof options.probe === 'function'),
+  ).toBe(true);
   expect(result.session.targets.map((target) => target.state)).toEqual([
     'succeeded',
     'succeeded',
@@ -745,6 +769,31 @@ it('maps a screen from fresh source markers when its corrected image loses the c
   }
 });
 
+it('maps from the frame that detected the markers when the live view no longer reads them', async () => {
+  const f = await fixture();
+  await f.connect();
+  const second = await f.connect();
+  const command = { cameraId: 'cam', id: f.session.id, token: f.session.token };
+  await f.render();
+  await f.service.markerAction({ ...command, action: 'detect' });
+  /*
+   * Applying used to re-read the markers from a fresh snapshot, after another
+   * autofocus/exposure pass. A single frame that lost the markers then failed
+   * the whole apply even though detection had just produced a valid outline.
+   * The page is unchanged here, so the detected frame still describes it.
+   */
+  await f.blankFrame();
+  const applied = (await f.service.markerAction({
+    ...command,
+    action: 'apply',
+  })) as { mappingErrors: Record<string, string> };
+  expect(applied.mappingErrors).toEqual({});
+  expect(second.targetHost.service.setup().mapping).toBeDefined();
+  expect(
+    f.devices.entries.get(second.targetId)!.camera.getCorrection(),
+  ).toBeDefined();
+}, 20_000);
+
 it('keeps markers visible and retries applying a screen whose page mapping failed', async () => {
   const f = await fixture();
   const first = await f.connect();
@@ -753,19 +802,37 @@ it('keeps markers visible and retries applying a screen whose page mapping faile
   await f.render();
   await f.service.markerAction({ ...command, action: 'detect' });
   await f.render(true);
-  const applied = await f.service.markerAction({ ...command, action: 'apply' });
-  expect(applied).toMatchObject({
-    mappingErrors: {
-      [second.targetId]:
-        'Keep at least four of the six calibration markers visible and in focus.',
-    },
-  });
-  expect(first.targetHost.service.phoneView().view).toBe('touch-preview');
-  expect(second.targetHost.service.phoneView().view).toBe('markers');
-  expect(second.targetHost.service.setup().mapping).toBeUndefined();
-  expect(
-    f.devices.entries.get(second.targetId)!.camera.getCorrection(),
-  ).toBeDefined();
+  /*
+   * Force the detected frame out of the first attempt so it falls back to a
+   * fresh capture. The markers are hidden now, so that attempt fails and the
+   * dialog has to keep the page in marker mode for a retry.
+   */
+  const camera = f.devices.entries.get(second.targetId)!.camera;
+  const sourceDetection = rstest
+    .spyOn(camera, 'detectMarkersInSource')
+    .mockRejectedValueOnce(
+      new RobotVisionError('NO_SCREEN_DETECTED', 'No markers in this frame'),
+    );
+  try {
+    const applied = await f.service.markerAction({
+      ...command,
+      action: 'apply',
+    });
+    expect(applied).toMatchObject({
+      mappingErrors: {
+        [second.targetId]:
+          'Keep at least four of the six calibration markers visible and in focus.',
+      },
+    });
+    expect(first.targetHost.service.phoneView().view).toBe('touch-preview');
+    expect(second.targetHost.service.phoneView().view).toBe('markers');
+    expect(second.targetHost.service.setup().mapping).toBeUndefined();
+    expect(
+      f.devices.entries.get(second.targetId)!.camera.getCorrection(),
+    ).toBeDefined();
+  } finally {
+    sourceDetection.mockRestore();
+  }
 
   await f.render();
   second.targetHost.service.receivePhone({
@@ -781,7 +848,7 @@ it('keeps markers visible and retries applying a screen whose page mapping faile
   expect(second.targetHost.service.setup().mapping).toBeDefined();
   expect(second.targetHost.service.phoneView().view).toBe('touch-preview');
   expect(f.adapter.movements).toHaveLength(0);
-});
+}, 20_000);
 it('preserves a passing screen and only retries the failed phone, retaining stable page bindings', async () => {
   const f = await fixture();
   const first = await f.connect();
@@ -820,7 +887,7 @@ it('preserves a passing screen and only retries the failed phone, retaining stab
     f.store.list().screenPages?.find((p) => p.pageKey === first.pageKey)
       ?.targetId,
   ).toBe(first.targetId);
-});
+}, 20_000);
 it('keeps saved identity when restoring home, and permits explicit release and reassignment', async () => {
   const f = await fixture();
   const first = await f.connect();

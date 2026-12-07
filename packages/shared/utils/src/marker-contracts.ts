@@ -151,6 +151,8 @@ export interface MarkerCalibrationDiagnostics {
       autofocusStable?: boolean;
       focusBefore?: { mode: 'auto' | 'manual'; value: number; score?: number };
       focusAfter?: { mode: 'auto' | 'manual'; value: number; score?: number };
+      /** A probed focus frame already supplied a valid marker plane. */
+      markerProbePassed?: boolean;
       coarseCandidates?: Array<{ value: number; score: number }>;
       selectedFocus?: number;
       frameMarkerCounts: number[];

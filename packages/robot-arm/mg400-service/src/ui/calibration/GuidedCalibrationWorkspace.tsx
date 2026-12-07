@@ -120,6 +120,7 @@ import {
   RobotVisionClient,
   ScreenCalibClient,
   identifyScreen,
+  isTransientMarkerRequestError,
   markerRequest,
 } from './marker-client';
 import { hasMultipleCalibrationTargets } from './multi-screen-review';
@@ -972,6 +973,13 @@ function GuidedContent({
       } catch (cause) {
         opened = false;
         if (obsolete()) return;
+        /*
+         * This poll shares the screen transport with marker detection. A
+         * timeout while a capture owns the connection is transport pressure,
+         * not a screen-load failure; retry quietly instead of flashing
+         * "signal timed out" over the calibration step.
+         */
+        if (isTransientMarkerRequestError(cause)) return;
         const message = cause instanceof Error ? cause.message : String(cause);
         if (requestedId !== displayedScreen.current) {
           requestScreen(displayedScreen.current);

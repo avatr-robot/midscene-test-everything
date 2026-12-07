@@ -489,6 +489,10 @@ export class CameraSession implements CalibrationVision {
     return this.imaging?.markerImagingDiagnostics();
   }
 
+  releaseMarkerFocusHandoff(): Promise<void> {
+    return this.imaging?.releaseMarkerFocusHandoff() ?? Promise.resolve();
+  }
+
   /** Entry point for capture workflows that need a fresh exposure precheck. */
   async prepareCaptureExposure(): Promise<void> {
     await this.imaging?.beforeCapture(this.imagingScopeId);

@@ -1,6 +1,8 @@
 import { expect, it, rstest } from '@rstest/core';
 import {
+  RobotVisionClient,
   ScreenCalibClient,
+  isTransientMarkerRequestError,
   markerRequest,
 } from '../../src/ui/calibration/marker-client';
 
@@ -95,6 +97,99 @@ it('requests installation teaching reset with a single-camera perspective clear'
       resetInstallationTeaching: true,
     });
   } finally {
+    fetchMock.mockRestore();
+  }
+});
+
+it('polls marker status while a detect request still holds the screen transport', async () => {
+  let finishDetection: ((response: Response) => void) | undefined;
+  const fetchMock = rstest
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation((_input, init) => {
+      const action = JSON.parse(String(init?.body ?? '{}')).action;
+      if (action === 'detect')
+        return new Promise<Response>((resolve) => {
+          finishDetection = resolve;
+        });
+      return Promise.resolve(
+        new Response(JSON.stringify({ id: 'session', targets: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    });
+  const client = new RobotVisionClient('camera');
+  const detection = client.detectMarkerCalibration('session', 'token');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  try {
+    await expect(
+      client.markerCalibrationStatus('session', 'token'),
+    ).resolves.toMatchObject({ id: 'session' });
+  } finally {
+    finishDetection?.(
+      new Response(
+        JSON.stringify({
+          session: { id: 'session', targets: [] },
+          frames: {},
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await detection.catch(() => undefined);
+    fetchMock.mockRestore();
+  }
+});
+
+it('treats a starved poll as transport noise, not a calibration failure', () => {
+  expect(
+    isTransientMarkerRequestError(
+      new DOMException('signal timed out', 'TimeoutError'),
+    ),
+  ).toBe(true);
+  expect(
+    isTransientMarkerRequestError(new Error('Screen request failed')),
+  ).toBe(false);
+});
+
+it('allows marker detection time to finish its focus sweep', async () => {
+  const timeout = rstest.spyOn(AbortSignal, 'timeout');
+  const fetchMock = rstest.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  );
+
+  try {
+    await new RobotVisionClient('camera').detectMarkerCalibration(
+      'session',
+      'token',
+    );
+    expect(timeout).toHaveBeenCalledWith(120_000);
+  } finally {
+    timeout.mockRestore();
+    fetchMock.mockRestore();
+  }
+});
+
+it('allows marker apply time to finish mapping and imaging handoff', async () => {
+  const timeout = rstest.spyOn(AbortSignal, 'timeout');
+  const fetchMock = rstest.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ screenIds: [], mappingErrors: {} }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  );
+
+  try {
+    await new RobotVisionClient('camera').applyMarkerCalibration(
+      'session',
+      'token',
+    );
+    expect(timeout).toHaveBeenCalledWith(60_000);
+  } finally {
+    timeout.mockRestore();
     fetchMock.mockRestore();
   }
 });

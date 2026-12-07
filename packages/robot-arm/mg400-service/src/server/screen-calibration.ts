@@ -38,6 +38,12 @@ import { phoneFingerprint } from './preview-perspectives.js';
 export { nextScreenName } from '../screen-naming.js';
 
 const MARKER_CAPTURE_ATTEMPTS = 3;
+/**
+ * A detected frame stays valid evidence for the mapping of the same page while
+ * the phone and camera are untouched. Older frames are re-captured so a scene
+ * that moved after detection cannot publish a stale mapping.
+ */
+const MARKER_EVIDENCE_MAX_AGE_MS = 2 * 60_000;
 
 type SavedPage = {
   id: string;
@@ -1055,6 +1061,8 @@ export class ScreenCalibration {
           display.state !== 'closed'
         )
           await this.updatePage({ action: 'close-display', id: display.id });
+      const camera = (await this.devices.open(session.cameraId)).camera;
+      await camera.releaseMarkerFocusHandoff().catch(() => undefined);
       session.state = 'cancelled';
       return {};
     }
@@ -1165,6 +1173,30 @@ export class ScreenCalibration {
       const captureAttempts: NonNullable<
         MarkerCalibrationDiagnostics['markerCapture']
       >['attempts'] = [];
+      /*
+       * Focus search ground truth: the frame must produce a valid plane for
+       * every observed page. The autofocus value is probed first and the scan
+       * stops at the first hit, so a readable frame is not improved away by a
+       * focus score and the remaining candidates are never visited.
+       */
+      const probeMarkers = groups.length
+        ? async (frame: Buffer) => {
+            const frameMarkers = await detector.decodeFrame(
+              frame,
+              expectedIds,
+              groups,
+              layouts,
+            );
+            return layouts.every((layout) => {
+              try {
+                detector.detectDecodedFrame(frameMarkers, layout);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+          }
+        : undefined;
       for (let attempt = 0; attempt < MARKER_CAPTURE_ATTEMPTS; attempt++) {
         const focusStrategy = attempt === 0 ? 'auto' : 'coarse';
         frames = await camera.withMarkerImaging(
@@ -1174,7 +1206,11 @@ export class ScreenCalibration {
               batch.push(await camera.rawFrame());
             return batch;
           },
-          { focusStrategy },
+          {
+            focusStrategy,
+            retainFocus: true,
+            ...(probeMarkers ? { probe: probeMarkers } : {}),
+          },
         );
         decoded = groups.length
           ? await Promise.all(
@@ -1208,6 +1244,7 @@ export class ScreenCalibration {
           autofocusStable: imaging?.autofocusStable,
           focusBefore: imaging?.focusBefore,
           focusAfter: imaging?.focusAfter,
+          markerProbePassed: imaging?.markerProbePassed,
           coarseCandidates: imaging?.coarseFocus?.candidates,
           selectedFocus: imaging?.coarseFocus?.selected,
           frameMarkerCounts: decoded.map((frame) => frame?.markers.length ?? 0),
@@ -1362,6 +1399,8 @@ export class ScreenCalibration {
         : session.targets.some((t) => t.state === 'succeeded')
           ? 'partially-succeeded'
           : 'failed';
+      if (session.state === 'failed')
+        await camera.releaseMarkerFocusHandoff().catch(() => undefined);
       return {
         session: this.snapshot(session),
         frames: { ...session.frames },
@@ -1369,6 +1408,11 @@ export class ScreenCalibration {
           ? { markerCapture: { attempts: captureAttempts } }
           : undefined,
       };
+    } catch (error) {
+      await (await this.devices.open(session.cameraId)).camera
+        .releaseMarkerFocusHandoff()
+        .catch(() => undefined);
+      throw error;
     } finally {
       session.detecting = false;
     }
@@ -1488,6 +1532,12 @@ export class ScreenCalibration {
             false,
           );
       }
+      const evidence = session.frames[target.id];
+      const sourceFrame =
+        evidence?.jpegBase64 &&
+        Date.now() - evidence.capturedAt <= MARKER_EVIDENCE_MAX_AGE_MS
+          ? Buffer.from(evidence.jpegBase64, 'base64')
+          : undefined;
       const mappingError = await host.applyMarkerCorrection(
         session.corrections.get(target.id)!,
         allowMismatch,
@@ -1496,6 +1546,7 @@ export class ScreenCalibration {
           height: target.result!.screenHeightPx,
         },
         () => assertObservation(target.id),
+        sourceFrame,
       );
       session.applied.set(target.id, mappingError);
       if (mappingError === undefined)
@@ -1512,17 +1563,23 @@ export class ScreenCalibration {
         page.changed();
       }
     }
+    let imagingScheduled = false;
     if (
       targets.every((target) => session.applied.get(target.id) === undefined)
     ) {
       // Imaging can run longer than the marker request budget. The workbench
       // polls setup.imaging until it reaches ready or error.
+      imagingScheduled = true;
       void this.devices
         .calibrateCameraImaging(
           session.cameraId,
           targets.map((target) => target.id),
         )
         .catch(() => undefined);
+    }
+    if (!imagingScheduled) {
+      const camera = (await this.devices.open(session.cameraId)).camera;
+      await camera.releaseMarkerFocusHandoff().catch(() => undefined);
     }
     return response();
   }

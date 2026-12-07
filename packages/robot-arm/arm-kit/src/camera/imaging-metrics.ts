@@ -1500,14 +1500,31 @@ function focusScreen(image: GrayImage, correction: CameraCorrection) {
         for (let x = Math.max(1, x0); x < Math.min(width - 1, x1); x += 1) {
           const index = y * width + x;
           const value = pixels[index]!;
-          const gx = (pixels[index + 1]! - pixels[index - 1]!) / 2;
-          const gy = (pixels[index + width]! - pixels[index - width]!) / 2;
-          const laplacian =
-            4 * value -
-            pixels[index - 1]! -
-            pixels[index + 1]! -
-            pixels[index - width]! -
-            pixels[index + width]!;
+          const left = pixels[index - 1]!;
+          const right = pixels[index + 1]!;
+          const top = pixels[index - width]!;
+          const bottom = pixels[index + width]!;
+          const topLeft = pixels[index - width - 1]!;
+          const topRight = pixels[index - width + 1]!;
+          const bottomLeft = pixels[index + width - 1]!;
+          const bottomRight = pixels[index + width + 1]!;
+          const gx =
+            (topRight +
+              2 * right +
+              bottomRight -
+              topLeft -
+              2 * left -
+              bottomLeft) /
+            4;
+          const gy =
+            (bottomLeft +
+              2 * bottom +
+              bottomRight -
+              topLeft -
+              2 * top -
+              topRight) /
+            4;
+          const laplacian = 4 * value - left - right - top - bottom;
           energy += gx * gx + gy * gy;
           laplacianEnergy += laplacian * laplacian;
           horizontal += gx * gx;
@@ -1525,17 +1542,24 @@ function focusScreen(image: GrayImage, correction: CameraCorrection) {
       const localContrast = Math.sqrt(localVariance);
       const tenengrad = count ? Math.sqrt(energy / count) : 0;
       const laplacian = count ? Math.sqrt(laplacianEnergy / count) : 0;
-      const contrastWeight = 0.35 + 0.65 * Math.min(1, localContrast / 48);
-      tileScores.push((0.7 * tenengrad + 0.3 * laplacian) * contrastWeight);
+      const contrastFloor = Math.max(12, localContrast);
+      const normalizedTenengrad = tenengrad / contrastFloor;
+      const normalizedLaplacian = laplacian / Math.max(20, localContrast);
+      const reliability = 0.45 + 0.55 * Math.min(1, localContrast / 40);
+      tileScores.push(
+        (0.72 * normalizedTenengrad + 0.28 * normalizedLaplacian) * reliability,
+      );
     }
   }
   const lowerQuartile = percentile(tileScores, 0.25);
+  const upperQuartile = percentile(tileScores, 0.75);
   const topBandEnd = FOCUS_TILE_COLUMNS * 3;
   const topBandMean =
     tileScores.slice(0, topBandEnd).reduce((sum, value) => sum + value, 0) /
     Math.max(1, topBandEnd);
-  const score =
-    0.55 * median(tileScores) + 0.25 * lowerQuartile + 0.2 * topBandMean;
+  const overall =
+    0.5 * upperQuartile + 0.3 * median(tileScores) + 0.2 * lowerQuartile;
+  const score = 0.65 * overall + 0.35 * topBandMean;
   const anisotropy =
     Math.min(horizontal, vertical) /
     Math.max(1, Math.max(horizontal, vertical));

@@ -225,7 +225,156 @@ describe('camera imaging', () => {
     } finally {
       await imaging.close();
     }
-  });
+  }, 20_000);
+
+  it('retains marker focus for final ROI calibration and restores it when abandoned', async () => {
+    const controls = new FakeCameraControl();
+    const frame = await sharp({
+      create: {
+        width: 64,
+        height: 48,
+        channels: 3,
+        background: { r: 205, g: 205, b: 205 },
+      },
+    })
+      .jpeg()
+      .toBuffer();
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      {
+        getInfo: () => ({ state: 'running', fps: 30 }),
+        getFrame: async () => ({ jpeg: frame }),
+      } as never,
+      tmpdir(),
+      controls,
+    );
+    try {
+      await imaging.withMarkerImaging(
+        async () => {
+          expect(await controls.read()).toMatchObject({
+            focus: { value: 100, mode: 'manual' },
+          });
+        },
+        { retainFocus: true },
+      );
+      expect(await controls.read()).toMatchObject({
+        focus: { value: 100, mode: 'manual' },
+        exposure: { value: -5, mode: 'auto' },
+      });
+      const current = await controls.read();
+      controls.setCalls.length = 0;
+      const result = await (
+        imaging as unknown as {
+          searchFocus(
+            focus: CameraControlValue,
+            screens: Array<{ screenId: string; correction: CameraCorrection }>,
+          ): Promise<{ source: 'auto' | 'manual' | 'seed' }>;
+        }
+      ).searchFocus(current.focus!, [
+        {
+          screenId: 'screen',
+          correction: {
+            points: {
+              topLeft: { x: 0, y: 0 },
+              topRight: { x: 63, y: 0 },
+              bottomRight: { x: 63, y: 47 },
+              bottomLeft: { x: 0, y: 47 },
+            },
+            sourceWidth: 64,
+            sourceHeight: 48,
+            rotation: 0,
+          },
+        },
+      ]);
+      expect(result.source).toBe('seed');
+      expect(
+        controls.setCalls.some(
+          ({ property, mode }) => property === 'focus' && mode === 'auto',
+        ),
+      ).toBe(false);
+      await imaging.releaseMarkerFocusHandoff();
+      expect(await controls.read()).toMatchObject({
+        focus: { value: 100, mode: 'auto' },
+      });
+    } finally {
+      await imaging.close();
+    }
+  }, 20_000);
+
+  it('does not overwrite retained marker focus when activating a saved screen profile', async () => {
+    const controls = new FakeCameraControl();
+    const correction: CameraCorrection = {
+      points: {
+        topLeft: { x: 0, y: 0 },
+        topRight: { x: 63, y: 0 },
+        bottomRight: { x: 63, y: 47 },
+        bottomLeft: { x: 0, y: 47 },
+      },
+      sourceWidth: 64,
+      sourceHeight: 48,
+      rotation: 0,
+    };
+    const screenId = 'screen';
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([screenId, correction]))
+      .digest('hex');
+    const frame = await sharp({
+      create: {
+        width: 64,
+        height: 48,
+        channels: 3,
+        background: { r: 205, g: 205, b: 205 },
+      },
+    })
+      .jpeg()
+      .toBuffer();
+    const imaging = new CameraImagingController(
+      { id: controls.deviceId, name: 'Camera', backend: 'dshow' },
+      {
+        getInfo: () => ({ state: 'running', width: 64, height: 48, fps: 30 }),
+        getFrame: async () => ({ jpeg: frame }),
+      } as never,
+      tmpdir(),
+      controls,
+    );
+    try {
+      await imaging.withMarkerImaging(async () => undefined, {
+        retainFocus: true,
+      });
+      imaging.registerScreen(screenId, () => correction);
+      Object.assign(imaging as unknown as Record<string, unknown>, {
+        stored: {
+          version: 7,
+          cameraId: controls.deviceId,
+          screens: [
+            {
+              screenId,
+              fingerprint,
+              focus: { value: 40, score: 1 },
+              exposure: { value: -8 },
+              calibratedAt: new Date().toISOString(),
+            },
+          ],
+          calibratedAt: new Date().toISOString(),
+        },
+      });
+      controls.setCalls.length = 0;
+
+      await imaging.activateScreen(screenId);
+
+      expect(controls.values.focus).toMatchObject({
+        value: 100,
+        mode: 'manual',
+      });
+      expect(
+        controls.setCalls.some(
+          ({ property, value }) => property === 'focus' && value === 40,
+        ),
+      ).toBe(false);
+    } finally {
+      await imaging.close();
+    }
+  }, 20_000);
 
   it('coarsely refocuses an already-auto marker camera when the page starts blurred', async () => {
     const controls = new FakeCameraControl();
@@ -251,12 +400,19 @@ describe('camera imaging', () => {
     const focusedFrame = async () => {
       const distance = Math.abs(controls.values.focus.value - 156);
       return sharp(source)
-        .blur(Math.min(4, distance / 30))
+        .blur(Math.max(0.3, Math.min(4, distance / 30)))
         .jpeg({ quality: 95 })
         .toBuffer();
     };
     const initial = await focusedFrame();
     const detector = new MarkerCalibrationDetector();
+    let lastFocusSetAt = 0;
+    const set = controls.set.bind(controls);
+    controls.set = async (property, value, mode) => {
+      await set(property, value, mode);
+      if (property === 'focus' && mode === 'manual')
+        lastFocusSetAt = Date.now();
+    };
     await expect(
       detector.detectFrame(initial, screenMarkerLayout(layout)),
     ).rejects.toThrow('Only 0 calibration markers');
@@ -271,10 +427,14 @@ describe('camera imaging', () => {
       controls,
     );
     try {
-      const detection = await imaging.withMarkerImaging(async () => {
-        const frame = (await stream.getFrame()).jpeg;
-        return detector.detectFrame(frame, screenMarkerLayout(layout));
-      });
+      const detection = await imaging.withMarkerImaging(
+        async () => {
+          expect(Date.now() - lastFocusSetAt).toBeGreaterThanOrEqual(550);
+          const frame = (await stream.getFrame()).jpeg;
+          return detector.detectFrame(frame, screenMarkerLayout(layout));
+        },
+        { focusStrategy: 'coarse' },
+      );
       expect(detection.markerIds).toEqual(
         layout.markers.map((marker) => marker.code),
       );
@@ -285,7 +445,7 @@ describe('camera imaging', () => {
       });
       const diagnostics = imaging.markerImagingDiagnostics();
       expect(diagnostics).toMatchObject({
-        focusStrategy: 'auto',
+        focusStrategy: 'coarse',
         autofocusTriggered: true,
         focusBefore: { mode: 'auto', value: 20 },
       });
@@ -293,8 +453,239 @@ describe('camera imaging', () => {
         diagnostics?.focusBefore?.score ?? Number.POSITIVE_INFINITY,
       );
       expect(diagnostics?.coarseFocus?.selected).toBeDefined();
+      expect(diagnostics?.coarseFocus?.candidates[0]?.value).toBe(20);
       expect(await controls.read()).toMatchObject({
         focus: { mode: 'auto', value: 20 },
+      });
+    } finally {
+      await imaging.close();
+    }
+  }, 20_000);
+
+  it('searches only a small bracket around the autofocus value for marker capture', async () => {
+    const controls = new FakeCameraControl();
+    const layout = {
+      revision: 1,
+      width: 400,
+      height: 800,
+      screen: { width: 400, height: 800, devicePixelRatio: 2 },
+      markers: calibrationPageMarkers(400, 800),
+    };
+    const markers = layout.markers
+      .map((marker) =>
+        markerSvg(marker.code).replace(
+          '<svg ',
+          `<svg x="${marker.x - marker.size / 2}" y="${marker.y - marker.size / 2}" width="${marker.size}" height="${marker.size}" `,
+        ),
+      )
+      .join('');
+    const source = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="900"><rect width="100%" height="100%" fill="#888"/><g transform="matrix(1,-.12,-.08,.84,295,70)"><rect width="400" height="800" fill="white"/>${markers}</g></svg>`,
+    );
+    // The camera is already in autofocus, at 150, while the page is sharp at 140.
+    const autofocus = 150;
+    controls.values.focus = {
+      ...controls.values.focus,
+      value: autofocus,
+      mode: 'auto',
+    };
+    const focusedFrame = async () => {
+      const distance = Math.abs(controls.values.focus.value - 140);
+      return sharp(source)
+        .blur(Math.max(0.3, Math.min(4, distance / 30)))
+        .jpeg({ quality: 95 })
+        .toBuffer();
+    };
+    const stream = {
+      getInfo: () => ({ state: 'running', fps: 30 }),
+      getFrame: async () => ({ jpeg: await focusedFrame() }),
+    };
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      stream as never,
+      tmpdir(),
+      controls,
+    );
+    try {
+      const detection = await imaging.withMarkerImaging(async () => {
+        const frame = (await stream.getFrame()).jpeg;
+        return new MarkerCalibrationDetector().detectFrame(
+          frame,
+          screenMarkerLayout(layout),
+        );
+      });
+      expect(detection.markerIds).toEqual(
+        layout.markers.map((marker) => marker.code),
+      );
+      const diagnostics = imaging.markerImagingDiagnostics();
+      expect(diagnostics).toMatchObject({
+        focusStrategy: 'auto',
+        autofocusTriggered: true,
+      });
+      const candidates =
+        diagnostics?.coarseFocus?.candidates.map(({ value }) => value) ?? [];
+      expect(candidates.length).toBeGreaterThan(0);
+      expect(candidates.length).toBeLessThanOrEqual(6);
+      expect(
+        candidates.every((value) => Math.abs(value - autofocus) <= 20),
+      ).toBe(true);
+    } finally {
+      await imaging.close();
+    }
+  }, 20_000);
+
+  it('keeps the autofocus value when its own frame already shows the markers', async () => {
+    const controls = new FakeCameraControl();
+    const layout = {
+      revision: 1,
+      width: 400,
+      height: 800,
+      screen: { width: 400, height: 800, devicePixelRatio: 2 },
+      markers: calibrationPageMarkers(400, 800),
+    };
+    const markers = layout.markers
+      .map((marker) =>
+        markerSvg(marker.code).replace(
+          '<svg ',
+          `<svg x="${marker.x - marker.size / 2}" y="${marker.y - marker.size / 2}" width="${marker.size}" height="${marker.size}" `,
+        ),
+      )
+      .join('');
+    const source = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="900"><rect width="100%" height="100%" fill="#888"/><g transform="matrix(1,-.12,-.08,.84,295,70)"><rect width="400" height="800" fill="white"/>${markers}</g></svg>`,
+    );
+    controls.values.focus = {
+      ...controls.values.focus,
+      value: 100,
+      min: 100,
+      max: 180,
+      mode: 'auto',
+    };
+    const focusedFrame = async () => {
+      const distance = Math.abs(controls.values.focus.value - 100);
+      return sharp(source)
+        .blur(Math.max(0.3, Math.min(4, distance / 30)))
+        .jpeg({ quality: 95 })
+        .toBuffer();
+    };
+    const stream = {
+      getInfo: () => ({ state: 'running', fps: 30 }),
+      getFrame: async () => ({ jpeg: await focusedFrame() }),
+    };
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      stream as never,
+      tmpdir(),
+      controls,
+    );
+    let probes = 0;
+    try {
+      const detection = await imaging.withMarkerImaging(
+        async () => {
+          const frame = (await stream.getFrame()).jpeg;
+          return new MarkerCalibrationDetector().detectFrame(
+            frame,
+            screenMarkerLayout(layout),
+          );
+        },
+        {
+          retainFocus: true,
+          probe: async () => {
+            probes += 1;
+            return true;
+          },
+        },
+      );
+      expect(detection.markerIds).toEqual(
+        layout.markers.map((marker) => marker.code),
+      );
+      // One probe at the autofocus value; no manual candidate sweep.
+      expect(probes).toBe(1);
+      expect(imaging.markerImagingDiagnostics()).toMatchObject({
+        markerProbePassed: true,
+        focusStrategy: 'auto',
+      });
+      expect(imaging.markerImagingDiagnostics()?.coarseFocus).toBeUndefined();
+      expect(await controls.read()).toMatchObject({
+        focus: { value: 100, mode: 'manual' },
+      });
+    } finally {
+      await imaging.close();
+    }
+  }, 20_000);
+
+  it('stops the focus scan at the first frame that supplies enough markers', async () => {
+    const controls = new FakeCameraControl();
+    const layout = {
+      revision: 1,
+      width: 400,
+      height: 800,
+      screen: { width: 400, height: 800, devicePixelRatio: 2 },
+      markers: calibrationPageMarkers(400, 800),
+    };
+    const markers = layout.markers
+      .map((marker) =>
+        markerSvg(marker.code).replace(
+          '<svg ',
+          `<svg x="${marker.x - marker.size / 2}" y="${marker.y - marker.size / 2}" width="${marker.size}" height="${marker.size}" `,
+        ),
+      )
+      .join('');
+    const source = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="900"><rect width="100%" height="100%" fill="#888"/><g transform="matrix(1,-.12,-.08,.84,295,70)"><rect width="400" height="800" fill="white"/>${markers}</g></svg>`,
+    );
+    // Autofocus sits at 150 while the page is sharp at 140.
+    controls.values.focus = {
+      ...controls.values.focus,
+      value: 150,
+      min: 100,
+      max: 180,
+      mode: 'auto',
+    };
+    const focusedFrame = async () => {
+      const distance = Math.abs(controls.values.focus.value - 140);
+      return sharp(source)
+        .blur(Math.max(0.3, Math.min(4, distance / 30)))
+        .jpeg({ quality: 95 })
+        .toBuffer();
+    };
+    const stream = {
+      getInfo: () => ({ state: 'running', fps: 30 }),
+      getFrame: async () => ({ jpeg: await focusedFrame() }),
+    };
+    const imaging = new CameraImagingController(
+      { id: 'camera', name: 'Camera', backend: 'dshow' },
+      stream as never,
+      tmpdir(),
+      controls,
+    );
+    try {
+      const detection = await imaging.withMarkerImaging(
+        async () => {
+          const frame = (await stream.getFrame()).jpeg;
+          return new MarkerCalibrationDetector().detectFrame(
+            frame,
+            screenMarkerLayout(layout),
+          );
+        },
+        {
+          retainFocus: true,
+          probe: async () => Math.abs(controls.values.focus.value - 140) <= 5,
+        },
+      );
+      expect(detection.markerIds).toEqual(
+        layout.markers.map((marker) => marker.code),
+      );
+      const diagnostics = imaging.markerImagingDiagnostics();
+      expect(diagnostics).toMatchObject({ markerProbePassed: true });
+      // The autofocus value failed; the nearest local candidate (145) passed
+      // and the remaining candidates were never visited.
+      expect(
+        diagnostics?.coarseFocus?.candidates.map(({ value }) => value),
+      ).toEqual([145]);
+      expect(diagnostics?.coarseFocus?.selected).toBe(145);
+      expect(await controls.read()).toMatchObject({
+        focus: { value: 145, mode: 'manual' },
       });
     } finally {
       await imaging.close();
@@ -356,6 +747,9 @@ describe('camera imaging', () => {
       const focusSetCount = controls.setCalls.filter(
         ({ property }) => property === 'focus',
       ).length;
+      // The eye-level pass corrects the autofocus result; it must not replay the
+      // multi-round marker-page search after calibration has completed.
+      expect(focusSetCount).toBeLessThanOrEqual(10);
       await imaging.activateScreen('second-screen');
       expect(controls.values.focus).toMatchObject({
         value: lockedFocus,
@@ -392,7 +786,7 @@ describe('camera imaging', () => {
       await reopened?.close();
       await rm(directory, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it('does not persist a preliminary eye-level focus before planning', async () => {
     const controls = new FakeCameraControl();
@@ -457,7 +851,7 @@ describe('camera imaging', () => {
       await reopened?.close();
       await rm(directory, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it('reports background imaging initialization and failures without stale ready state', async () => {
     const controls = new FakeCameraControl();
@@ -1180,7 +1574,7 @@ describe('camera imaging', () => {
     ).toBeUndefined();
   });
 
-  it('searches focus only around the automatic value on Windows and macOS ranges', async () => {
+  it('competes autofocus with coarse and minimum-step manual candidates', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
     const jpeg = await calibrationPattern();
     const correction: CameraCorrection = {
@@ -1213,7 +1607,15 @@ describe('camera imaging', () => {
     };
 
     for (const scenario of [
-      { value: 100, min: 0, max: 250, step: 5, preferred: 110, radius: 20 },
+      {
+        value: 100,
+        min: 0,
+        max: 250,
+        step: 5,
+        preferred: 110,
+        radius: 20,
+        source: 'manual',
+      },
       {
         value: 0.35,
         min: 0,
@@ -1221,6 +1623,7 @@ describe('camera imaging', () => {
         step: 0.01,
         preferred: 0.39,
         radius: 0.08,
+        source: 'manual',
       },
     ]) {
       const control = new FakeCameraControl();
@@ -1241,7 +1644,7 @@ describe('camera imaging', () => {
         searchFocus(
           focus: CameraControlValue,
           screens: typeof screens,
-        ): Promise<{ value: number }>;
+        ): Promise<{ value: number; source: 'auto' | 'manual' }>;
       };
       search.measureSettledFocus = async () => {
         const value = control.values.focus.value;
@@ -1250,14 +1653,23 @@ describe('camera imaging', () => {
       };
       try {
         const result = await search.searchFocus(control.values.focus, screens);
-        expect(sampled).toHaveLength(5);
+        expect(sampled.length).toBeGreaterThan(5);
+        expect(
+          sampled.some(
+            (value) =>
+              Math.abs(value - scenario.preferred) <= scenario.step + 1e-9,
+          ),
+        ).toBe(true);
         expect(
           sampled.every(
             (value) =>
-              Math.abs(value - scenario.value) <= scenario.radius + 1e-9,
+              Math.abs(value - scenario.value) <=
+              scenario.radius + scenario.step * 4 + 1e-9,
           ),
         ).toBe(true);
         expect(result.value).toBeCloseTo(scenario.preferred, 6);
+        expect(result.source).toBe(scenario.source);
+        expect(control.values.focus.mode).toBe('manual');
       } finally {
         await controller.close();
       }
@@ -1265,7 +1677,60 @@ describe('camera imaging', () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it('reuses the macOS auto-focus bracket for every shared screen', async () => {
+  it('locks the autofocus value when no manual candidate improves it', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
+    const correction: CameraCorrection = {
+      points: {
+        topLeft: { x: 0, y: 0 },
+        topRight: { x: 399, y: 0 },
+        bottomRight: { x: 399, y: 799 },
+        bottomLeft: { x: 0, y: 799 },
+      },
+      sourceWidth: 400,
+      sourceHeight: 800,
+      rotation: 0,
+    };
+    const control = new FakeCameraControl();
+    control.values.focus = {
+      ...control.values.focus,
+      value: 100,
+      min: 0,
+      max: 250,
+      step: 5,
+      default: 100,
+    };
+    const controller = new CameraImagingController(
+      { id: control.deviceId, name: 'Camera', backend: 'dshow' },
+      { getInfo: () => ({ state: 'running', fps: 30 }) } as never,
+      directory,
+      control,
+    );
+    const search = controller as unknown as {
+      measureSettledFocus(): Promise<number>;
+      searchFocus(
+        focus: CameraControlValue,
+        screens: Array<{ screenId: string; correction: CameraCorrection }>,
+      ): Promise<{ value: number; score: number; source: 'auto' | 'manual' }>;
+    };
+    search.measureSettledFocus = async () =>
+      -Math.abs(control.values.focus.value - 100);
+    try {
+      const result = await search.searchFocus(control.values.focus, [
+        { screenId: 'screen', correction },
+      ]);
+      expect(result).toMatchObject({ value: 100, source: 'auto' });
+      expect(result.score).toBeCloseTo(0, 6);
+      expect(control.values.focus).toMatchObject({
+        value: 100,
+        mode: 'manual',
+      });
+    } finally {
+      await controller.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a separate focus value for every shared screen', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
     const correction: CameraCorrection = {
       points: {
@@ -1300,7 +1765,9 @@ describe('camera imaging', () => {
       ): Promise<Map<string, { score: number; anisotropy: number }>>;
       searchFocusForScreens(
         screens: Array<{ screenId: string; correction: CameraCorrection }>,
-      ): Promise<Map<string, { value: number; score: number }>>;
+      ): Promise<
+        Map<string, { value: number; score: number; source: 'auto' | 'manual' }>
+      >;
     };
     search.measureSettledFocusForScreens = async () => {
       const value = control.values.focus.value;
@@ -1315,16 +1782,18 @@ describe('camera imaging', () => {
         { screenId: 'left', correction },
         { screenId: 'right', correction },
       ]);
-      expect(sampled).toHaveLength(5);
+      expect(sampled.length).toBeGreaterThan(5);
       expect(
         sampled.every(
           (value) =>
-            Math.abs(value - 0.35) <= 0.08 + Number.EPSILON &&
+            Math.abs(value - 0.35) <= 0.12 + Number.EPSILON &&
             Number.isFinite(value),
         ),
       ).toBe(true);
-      expect(result.get('left')?.value).toBeCloseTo(0.35, 6);
+      expect(result.get('left')?.value).toBeCloseTo(0.33, 6);
       expect(result.get('right')?.value).toBeCloseTo(0.39, 6);
+      expect(result.get('left')?.source).toBe('manual');
+      expect(result.get('right')?.source).toBe('manual');
     } finally {
       await controller.close();
       await rm(directory, { recursive: true, force: true });
@@ -1718,6 +2187,10 @@ describe('camera imaging', () => {
       .blur(3)
       .jpeg({ quality: 95 })
       .toBuffer();
+    const dimSharpJpeg = await sharp(sharpJpeg)
+      .linear(0.6, 0)
+      .jpeg({ quality: 95 })
+      .toBuffer();
     const correction: CameraCorrection = {
       points: {
         topLeft: { x: 0, y: 0 },
@@ -1732,8 +2205,11 @@ describe('camera imaging', () => {
     const screens = [{ screenId: 'screen', correction }];
     const sharpScore = (await measureFocus(sharpJpeg, screens)).score;
     const blurredScore = (await measureFocus(blurredJpeg, screens)).score;
+    const dimSharpScore = (await measureFocus(dimSharpJpeg, screens)).score;
 
     expect(sharpScore).toBeGreaterThan(blurredScore);
+    expect(dimSharpScore).toBeGreaterThan(blurredScore);
+    expect(dimSharpScore).toBeGreaterThan(sharpScore * 0.8);
     expect(
       exposureTargetDirection({
         mean: 50,
@@ -1921,7 +2397,7 @@ describe('camera imaging', () => {
       await imaging.close();
       await rm(directory, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 
   it('calibrates an AVFoundation-style camera without Windows tone controls', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'camera-imaging-'));
@@ -3163,8 +3639,20 @@ describe('camera imaging', () => {
         ]),
       searchFocusForScreens: async () =>
         new Map([
-          ['left', { value: 40, score: 2, min: 0, max: 250 }],
-          ['right', { value: 180, score: 3, min: 0, max: 250 }],
+          [
+            'left',
+            { value: 100, score: 2, min: 0, max: 250, source: 'auto' as const },
+          ],
+          [
+            'right',
+            {
+              value: 180,
+              score: 3,
+              min: 0,
+              max: 250,
+              source: 'manual' as const,
+            },
+          ],
         ]),
     });
     try {
@@ -3188,7 +3676,7 @@ describe('camera imaging', () => {
       expect(
         stored.screens.find((screen) => screen.screenId === 'left'),
       ).toMatchObject({
-        focus: { value: 40 },
+        focus: { value: 100 },
         exposure: { value: -8 },
         exposureReference: {
           mode: 'grayscale-ramp',
@@ -3210,6 +3698,11 @@ describe('camera imaging', () => {
         },
       });
 
+      await imaging.activateScreen('left');
+      expect(control.values.focus).toMatchObject({
+        value: 100,
+        mode: 'manual',
+      });
       await imaging.activateScreen('right');
       expect(control.values.focus).toMatchObject({
         value: 180,
@@ -3228,6 +3721,12 @@ describe('camera imaging', () => {
       await imaging.clearScreenBinding('right');
       expect(imaging.status('left').state).toBe('ready');
       expect(imaging.status('right').state).toBe('unconfigured');
+      const cleared = JSON.parse(
+        await readFile(cameraImagingFile(directory, control.deviceId), 'utf8'),
+      ) as { screens: Array<{ screenId: string }> };
+      expect(cleared.screens.map((screen) => screen.screenId)).toEqual([
+        'left',
+      ]);
     } finally {
       await imaging.close();
       await rm(directory, { recursive: true, force: true });

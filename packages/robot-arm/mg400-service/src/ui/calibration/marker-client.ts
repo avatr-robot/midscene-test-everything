@@ -29,6 +29,24 @@ export class RobotVisionApiError extends Error {
  * per-origin connections are gone and the arm/camera requests time out.
  */
 const MAX_SCREEN_REQUESTS = 1;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * The service captures up to three focus/exposure attempts before it answers.
+ * Abandoning the request earlier loses a result the camera already produced.
+ */
+const MARKER_DETECTION_TIMEOUT_MS = 120_000;
+const MARKER_APPLY_TIMEOUT_MS = 60_000;
+const STATUS_POLL_TIMEOUT_MS = 15_000;
+/**
+ * Background polls share the screen transport with long capture requests.
+ * Their timeout is transport pressure, not a calibration failure, so callers
+ * keep the previous state instead of showing "signal timed out" to the user.
+ */
+export function isTransientMarkerRequestError(error: unknown) {
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
 let activeScreenRequests = 0;
 const screenRequestWaiters: Array<{
   resolve(): void;
@@ -99,10 +117,13 @@ export function markerRequest<T>(
   path: string,
   body?: unknown,
   signal?: AbortSignal,
+  options: { timeoutMs?: number } = {},
 ): Promise<T> {
   // Start the timeout before waiting for a request slot so one stuck screen
   // request cannot queue the rest of the calibration UI indefinitely.
-  const timeout = AbortSignal.timeout(15_000);
+  const timeout = AbortSignal.timeout(
+    options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+  );
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   return withScreenRequestSlot(
     () => performMarkerRequest(path, body, requestSignal),
@@ -126,12 +147,21 @@ export function priorityMarkerRequest<T>(
 /** Local transport for the original marker-calibration UI. */
 export class RobotVisionClient {
   constructor(readonly cameraId: string) {}
-  private request<T>(action: string, body: unknown) {
-    return markerRequest<T>('/api/marker-calibrations', {
-      cameraId: this.cameraId,
-      action,
-      ...(body as object),
-    });
+  private request<T>(
+    action: string,
+    body: unknown,
+    options?: { timeoutMs?: number },
+  ) {
+    return markerRequest<T>(
+      '/api/marker-calibrations',
+      {
+        cameraId: this.cameraId,
+        action,
+        ...(body as object),
+      },
+      undefined,
+      options,
+    );
   }
   createMarkerCalibration(
     _streamId: string,
@@ -145,7 +175,13 @@ export class RobotVisionClient {
     });
   }
   markerCalibrationStatus(id: string, token: string) {
-    return this.request<MarkerCalibrationSession>('status', { id, token });
+    // The service answers status from its snapshot while detection runs, so a
+    // poll must not queue behind the capture request that holds the slot.
+    return priorityMarkerRequest<MarkerCalibrationSession>(
+      '/api/marker-calibrations',
+      { cameraId: this.cameraId, action: 'status', id, token },
+      STATUS_POLL_TIMEOUT_MS,
+    );
   }
   cancelMarkerCalibration(id: string, token: string) {
     return this.request<void>('cancel', { id, token });
@@ -163,18 +199,26 @@ export class RobotVisionClient {
     targetIds?: string[],
     options?: { temporal?: boolean },
   ) {
-    return this.request<MarkerCalibrationDetectionResponse>('detect', {
-      id,
-      token,
-      targetIds,
-      ...options,
-    });
+    return this.request<MarkerCalibrationDetectionResponse>(
+      'detect',
+      {
+        id,
+        token,
+        targetIds,
+        ...options,
+      },
+      { timeoutMs: MARKER_DETECTION_TIMEOUT_MS },
+    );
   }
   applyMarkerCalibration(id: string, token: string, allowMismatch = false) {
     return this.request<{
       screenIds: string[];
       mappingErrors: Record<string, string>;
-    }>('apply', { id, token, allowMismatch });
+    }>(
+      'apply',
+      { id, token, allowMismatch },
+      { timeoutMs: MARKER_APPLY_TIMEOUT_MS },
+    );
   }
 }
 export function screenDeviceUrl(publicUrl: string, address?: string) {

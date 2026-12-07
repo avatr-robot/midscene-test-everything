@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, rstest } from '@rstest/core';
-import { CameraSessionManager } from '../src/camera/session.js';
+import { CameraSession, CameraSessionManager } from '../src/camera/session.js';
 import type { CameraBackend, CameraSource } from '../src/camera/types.js';
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -474,6 +474,42 @@ it('persists and clears a screen correction without touching the base camera', a
   expect(base.getCorrection()).toEqual(correction);
   await manager.clearPerspective('camera');
   expect(await manager.persistedPerspective('camera')).toBeUndefined();
+});
+
+it('preserves the active imaging binding while applying a marker perspective', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'arm-camera-test-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  const imaging = {
+    clearScreenBinding: rstest.fn(async () => {}),
+    rebindPerspective: rstest.fn(async () => {}),
+  };
+  const session = new CameraSession(
+    { id: 'camera', name: 'Camera', backend: 'avfoundation' },
+    { getInfo: () => ({ state: 'running' }) } as never,
+    directory,
+    undefined,
+    imaging as never,
+  );
+  const correction = {
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    rotation: 0 as const,
+    points: {
+      topLeft: { x: 100, y: 100 },
+      topRight: { x: 500, y: 100 },
+      bottomRight: { x: 500, y: 900 },
+      bottomLeft: { x: 100, y: 900 },
+    },
+  };
+
+  await session.setPerspective(
+    correction,
+    { width: 400, height: 800, rotation: 0 },
+    { preserveImaging: true },
+  );
+
+  expect(imaging.clearScreenBinding).not.toHaveBeenCalled();
+  expect(imaging.rebindPerspective).toHaveBeenCalledWith('camera', correction);
 });
 
 it('rejects accepted vision evidence after the perspective changes or the camera identity differs', async () => {
