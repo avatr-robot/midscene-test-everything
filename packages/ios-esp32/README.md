@@ -116,3 +116,4 @@ try {
 | `No online, paired iPhone boards found` | Power on the board, run `esp32agent pair` if needed, and verify with `esp32agent devices`. |
 | Stale screenshot timeout | Confirm Screen Mirroring is active on the iPhone and `esp32agent screenshot` succeeds, or increase `--stale-retry-ms`. |
 | Non-ASCII text rejected | Only printable ASCII is supported for reliable HID input; for other text, tap the on-screen keyboard. |
+| Taps land in the wrong place or new keys don't work after updating ESP32 firmware | iOS caches the Bluetooth HID report map per bonded device. After changing the HID report descriptor in firmware, forget the board in iPhone Bluetooth settings and pair again (or change the advertised name/address during firmware development). |
