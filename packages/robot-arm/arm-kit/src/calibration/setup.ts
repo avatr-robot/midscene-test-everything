@@ -294,6 +294,11 @@ export class CalibrationSetup {
     output?: AssistedMappingInput,
     beforeCapture?: () => Promise<void>,
     signal?: AbortSignal,
+    /**
+     * A frame captured by the marker pass that produced this correction.
+     * Mapping from it avoids a second focus/exposure pass over the scene.
+     */
+    sourceFrame?: Buffer,
   ) {
     signal?.throwIfAborted();
     this.inputSnapshot();
@@ -377,8 +382,19 @@ export class CalibrationSetup {
           409,
         );
     };
-    const captureMarkers = async () => {
+    const captureMarkers = async (source?: Buffer) => {
       checkPage();
+      if (source && this.vision.detectMarkersInSource) {
+        const binding = await this.vision.binding(this.visionOptions());
+        checkPage();
+        const body = await this.vision.detectMarkersInSource(
+          binding,
+          layout,
+          source,
+        );
+        checkPage();
+        return { binding, body };
+      }
       let shot = await this.vision.snapshot(this.visionOptions());
       const initialBinding = shot.binding!;
       for (let attempt = 1; ; attempt++) {
@@ -408,7 +424,7 @@ export class CalibrationSetup {
                 throw sourceError;
               }
             });
-          return { shot, body };
+          return { binding: shot.binding!, body };
         } catch (error) {
           checkPage();
           if (
@@ -427,24 +443,42 @@ export class CalibrationSetup {
         }
       }
     };
-    const { shot, body } = await (this.vision.withMarkerImaging?.(
-      captureMarkers,
+    /*
+     * Detection already captured a batch whose geometry it trusted. Fitting the
+     * page mapping from that frame keeps the result independent of a second
+     * autofocus or exposure pass, which can otherwise lose the codes on one
+     * fresh snapshot even though the outline itself is correct.
+     */
+    let captured: Awaited<ReturnType<typeof captureMarkers>> | undefined;
+    if (sourceFrame) {
+      try {
+        captured = await captureMarkers(sourceFrame);
+      } catch (error) {
+        if (
+          !(error instanceof RobotVisionError) ||
+          !['NO_SCREEN_DETECTED', 'CALIBRATION_MISMATCH'].includes(error.code)
+        )
+          throw error;
+      }
+    }
+    captured ??= await (this.vision.withMarkerImaging?.(() =>
+      captureMarkers(),
     ) ?? captureMarkers());
     checkPage();
-    const accuracy = checkedMappingAccuracy(body);
+    const accuracy = checkedMappingAccuracy(captured.body);
     const latest = await this.vision.binding(this.visionOptions());
     checkPage();
-    if (!sameVisionMapping(latest, shot.binding!))
+    if (!sameVisionMapping(latest, captured.binding))
       throw new RobotArmError(
         'VISION_BINDING_CHANGED',
         'Camera correction changed during marker detection',
         409,
       );
     this.mapping = {
-      vision: shot.binding!,
+      vision: captured.binding,
       layout,
-      webToImage: body.webToImage,
-      markerErrorPx: body.markerErrorPx,
+      webToImage: captured.body.webToImage,
+      markerErrorPx: captured.body.markerErrorPx,
       accuracy,
     };
     try {

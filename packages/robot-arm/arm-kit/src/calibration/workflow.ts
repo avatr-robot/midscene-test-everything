@@ -1539,6 +1539,8 @@ export class CalibrationWorkflow {
       reuseVisibleMarkers?: boolean;
       deferImagingCalibration?: boolean;
       reuseAppliedPerspective?: boolean;
+      /** A frame captured by the marker pass that produced this correction. */
+      sourceFrame?: Buffer;
       signal?: AbortSignal;
     } = {},
   ) {
@@ -1597,6 +1599,7 @@ export class CalibrationWorkflow {
             }
           },
           options.signal,
+          options.sourceFrame,
         );
         mapped = Boolean(result.mapping);
         const mappingChanged =

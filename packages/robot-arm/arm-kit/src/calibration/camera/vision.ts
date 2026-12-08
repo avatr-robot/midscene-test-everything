@@ -39,5 +39,7 @@ export interface CalibrationVision {
   detectMarkersInSource?(
     binding: VisionBinding,
     layout: CalibrationPageLayout,
+    /** Reuse an already captured frame instead of reading a new one. */
+    source?: Buffer,
   ): Promise<DetectedMarkerMapping>;
 }

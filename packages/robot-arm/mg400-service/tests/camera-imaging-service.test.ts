@@ -27,6 +27,7 @@ it('publishes camera imaging setup failures before calibration starts', async ()
             beginScreensImaging,
             failScreensImaging,
             calibrateScreens,
+            releaseMarkerFocusHandoff: rstest.fn(() => Promise.resolve()),
           },
         },
       ],

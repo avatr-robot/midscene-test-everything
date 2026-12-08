@@ -397,6 +397,7 @@ export class PlaygroundDevices {
       result = await entry.camera.calibrateScreens(targetIds, calibrationToken);
     } catch (error) {
       entry.camera.failScreensImaging(calibrationToken, targetIds, error);
+      await entry.camera.releaseMarkerFocusHandoff().catch(() => undefined);
       throw error;
     } finally {
       patternCleared = await this.setCameraImagingPattern(

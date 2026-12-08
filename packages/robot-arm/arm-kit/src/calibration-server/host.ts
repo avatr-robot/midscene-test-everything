@@ -1309,6 +1309,8 @@ export class CalibrationHost {
     allowMismatch = false,
     output?: { width: number; height: number },
     assertCurrent?: () => void,
+    /** The frame whose markers produced the correction, when still available. */
+    sourceFrame?: Buffer,
   ) {
     this.editable();
     const validity = await this.saveCorrection(
@@ -1316,6 +1318,7 @@ export class CalibrationHost {
       allowMismatch,
       output,
       assertCurrent,
+      { preserveImaging: true },
     );
     if (validity?.state === 'invalid') {
       await this.service.clearMapping();
@@ -1326,6 +1329,7 @@ export class CalibrationHost {
         await this.service.mapSetup(undefined, {
           reuseVisibleMarkers: true,
           deferImagingCalibration: true,
+          ...(sourceFrame ? { sourceFrame } : {}),
         });
       } catch (error) {
         return error instanceof Error ? error.message : String(error);

@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
-import type { ScreenCalibClient as RobotArmApi } from '../marker-client';
+import {
+  type ScreenCalibClient as RobotArmApi,
+  isTransientMarkerRequestError,
+} from '../marker-client';
 import { isRequiredPhonePage } from '../utils/phone-readiness';
 interface CameraProfile {
   id: string;
@@ -113,6 +116,9 @@ export function useCameraPhoneReadiness(input: {
         setError(undefined);
       } catch (cause) {
         if (!current) return;
+        // Detection owns the screen transport; keep the last readiness state
+        // instead of declaring the phones unready on a poll timeout.
+        if (isTransientMarkerRequestError(cause)) return;
         setConnection(undefined);
         setError(cause instanceof Error ? cause.message : String(cause));
       } finally {

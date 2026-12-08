@@ -238,19 +238,89 @@ test('recovers a blurry marker layout from one readable anchor marker', async ()
   const detection = await detector.detectFrame(
     await photograph(),
     screenMarkerLayout(layout),
-    { recoverFromSingleMarker: true },
   );
   expect(detection.markerIds).toEqual(
     layout.markers.map((marker) => marker.code),
   );
 });
 
-test('keeps single-marker recovery disabled for the default dual-camera path', async () => {
+test('recovers multiple screens from separate anchors without crossing layouts', async () => {
+  const second = {
+    ...layout,
+    markers: layout.markers.map((marker) => ({
+      ...marker,
+      code: marker.code + 10,
+    })),
+  };
+  const firstLayout = screenMarkerLayout(layout);
+  const secondLayout = screenMarkerLayout(second);
+  const render = (markers: typeof layout.markers, offsetX: number) =>
+    markers
+      .map((marker) =>
+        markerSvg(marker.code).replace(
+          '<svg ',
+          `<svg x="${marker.x - marker.size / 2}" y="${marker.y - marker.size / 2}" width="${marker.size}" height="${marker.size}" `,
+        ),
+      )
+      .join('')
+      .replace(
+        /^/,
+        `<g transform="matrix(1,-.12,-.08,.84,${95 + offsetX},70)"><rect width="400" height="800" fill="white"/>`,
+      )
+      .concat('</g>');
+  const frame = await sharp(
+    Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="800"><rect width="100%" height="100%" fill="#ccc"/>${render(layout.markers, 0)}${render(second.markers, 500)}</svg>`,
+    ),
+  )
+    .jpeg()
+    .toBuffer();
   const detector = new MarkerCalibrationDetector();
-  restrictToMarkers(detector, [layout.markers[0]]);
-  await expect(
-    detector.detectFrame(await photograph(), screenMarkerLayout(layout)),
-  ).rejects.toThrow('Only 1 calibration markers');
+  let detectCalls = 0;
+  const anchors = [
+    { marker: layout.markers[0]!, offsetX: 0 },
+    { marker: second.markers[0]!, offsetX: 500 },
+  ].map(({ marker, offsetX }) => {
+    const radius = marker.size * 0.4;
+    return {
+      id: marker.code,
+      corners: [
+        [marker.x - radius, marker.y - radius],
+        [marker.x + radius, marker.y - radius],
+        [marker.x + radius, marker.y + radius],
+        [marker.x - radius, marker.y + radius],
+      ].map(([x, y]) => ({
+        x: x - 0.08 * y + 95 + offsetX,
+        y: -0.12 * x + 0.84 * y + 70,
+      })),
+    };
+  });
+  (
+    detector as unknown as {
+      detector: { detect(): typeof anchors };
+    }
+  ).detector = {
+    detect: () => {
+      detectCalls++;
+      return anchors;
+    },
+  };
+  const firstIds = new Set(firstLayout.markers.map((marker) => marker.id));
+  const secondIds = new Set(secondLayout.markers.map((marker) => marker.id));
+  const decoded = await detector.decodeFrame(
+    frame,
+    new Set([...firstIds, ...secondIds]),
+    [firstIds, secondIds],
+    [firstLayout, secondLayout],
+  );
+
+  expect(detector.detectDecodedFrame(decoded, firstLayout).markerIds).toEqual(
+    firstLayout.markers.map((marker) => marker.id),
+  );
+  expect(detector.detectDecodedFrame(decoded, secondLayout).markerIds).toEqual(
+    secondLayout.markers.map((marker) => marker.id),
+  );
+  expect(detectCalls).toBeGreaterThanOrEqual(2);
 });
 
 test('does not replace a missing layout marker with a different visible code', async () => {

@@ -32,7 +32,11 @@ import {
 import { createPortal } from 'react-dom';
 import { nextScreenName } from '../../../screen-naming';
 import { t, useLanguage } from '../i18n';
-import { RobotVisionApiError, type RobotVisionClient } from '../marker-client';
+import {
+  RobotVisionApiError,
+  type RobotVisionClient,
+  isTransientMarkerRequestError,
+} from '../marker-client';
 import {
   type LanAddress,
   ScreenCalibClient,
@@ -227,6 +231,7 @@ export function MarkerCalibrationDialog({
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [detecting, setDetecting] = useState(false);
   const [handoffPending, setHandoffPending] = useState(false);
+  const failureStage = useRef<'detect' | 'apply'>('detect');
   const [countdown, setCountdown] = useState<{
     seconds: number;
     retry: boolean;
@@ -322,7 +327,10 @@ export function MarkerCalibrationDialog({
             stream?.deviceId,
           );
         } catch (cause) {
-          if (generation.current === start)
+          if (
+            generation.current === start &&
+            !isTransientMarkerRequestError(cause)
+          )
             setDeviceError(
               cause instanceof Error ? cause.message : String(cause),
             );
@@ -406,7 +414,7 @@ export function MarkerCalibrationDialog({
       );
       setDeviceError(restoreError);
     } catch (cause) {
-      if (devicesActive.current)
+      if (devicesActive.current && !isTransientMarkerRequestError(cause))
         setDeviceError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       devicesRefreshing.current = false;
@@ -878,23 +886,22 @@ export function MarkerCalibrationDialog({
             }),
           );
       } catch (cause) {
-        if (!cancelled) {
-          if (
-            cause instanceof RobotVisionApiError &&
-            [
-              'MARKER_CALIBRATION_EXPIRED',
-              'MARKER_CALIBRATION_NOT_FOUND',
-            ].includes(cause.code ?? '')
-          ) {
-            autoScreenCreated.current = true;
-            activeToken.current = undefined;
-            activeSessionId.current = undefined;
-            clearDisplays(false);
-            setSession(undefined);
-            onSessionCancelled?.(id);
-          }
-          setError(cause instanceof Error ? cause.message : String(cause));
+        if (cancelled || isTransientMarkerRequestError(cause)) return;
+        if (
+          cause instanceof RobotVisionApiError &&
+          [
+            'MARKER_CALIBRATION_EXPIRED',
+            'MARKER_CALIBRATION_NOT_FOUND',
+          ].includes(cause.code ?? '')
+        ) {
+          autoScreenCreated.current = true;
+          activeToken.current = undefined;
+          activeSessionId.current = undefined;
+          clearDisplays(false);
+          setSession(undefined);
+          onSessionCancelled?.(id);
         }
+        setError(cause instanceof Error ? cause.message : String(cause));
       } finally {
         running = false;
       }
@@ -976,6 +983,7 @@ export function MarkerCalibrationDialog({
         return;
       setDetecting(true);
       setHandoffPending(false);
+      failureStage.current = 'detect';
       setError(undefined);
       const controller = new AbortController();
       detectionController.current = controller;
@@ -1048,12 +1056,35 @@ export function MarkerCalibrationDialog({
             target.state === 'succeeded',
         );
         robotCue.play(succeeded ? 'found' : 'click');
+        if (!succeeded) {
+          /*
+           * A failed pass has no mapping to apply. Handing it to the apply step
+           * reported a page-mapping failure for a screen that never produced a
+           * result; keep the marker capture failure and its own target errors.
+           */
+          failureStage.current = 'detect';
+          const detail = response.session.targets
+            .filter(
+              (target) =>
+                detectionTargetIds.includes(target.id) &&
+                target.state === 'failed',
+            )
+            .map((target) => target.error)
+            .filter((error): error is string => Boolean(error))
+            .join('\n');
+          setError(
+            detail || t('No screen produced a usable calibration result'),
+          );
+          speakCalibration('markerFailed');
+          return;
+        }
         // Keep the calibration displays after success: the console hands each
         // assigned page over to page mapping without a second scan.
         if (controller.signal.aborted || activeSessionId.current !== session.id)
           return;
         handingOff.current = true;
         setHandoffPending(true);
+        failureStage.current = 'apply';
         await onDetected(response.session, response, detectionTargetIds, token);
         setSession(
           mergeSession(session, {
@@ -1836,7 +1867,11 @@ export function MarkerCalibrationDialog({
                   error
                     ? {
                         tone: 'error',
-                        title: t('Marker detection failed'),
+                        title: t(
+                          failureStage.current === 'apply'
+                            ? 'Page mapping failed'
+                            : 'Marker detection failed',
+                        ),
                         description: t(error),
                       }
                     : undefined,

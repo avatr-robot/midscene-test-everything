@@ -140,6 +140,13 @@ export interface FocusReading {
   }>;
 }
 
+export interface MarkerFocusReading {
+  /** High-frequency detail concentrated on bright, marker-like scene tiles. */
+  score: number;
+  selectedTiles: number;
+  meanLuma: number;
+}
+
 export interface WhiteBalanceReading {
   score: number;
   redGreenRatio: number;
@@ -1493,14 +1500,31 @@ function focusScreen(image: GrayImage, correction: CameraCorrection) {
         for (let x = Math.max(1, x0); x < Math.min(width - 1, x1); x += 1) {
           const index = y * width + x;
           const value = pixels[index]!;
-          const gx = (pixels[index + 1]! - pixels[index - 1]!) / 2;
-          const gy = (pixels[index + width]! - pixels[index - width]!) / 2;
-          const laplacian =
-            4 * value -
-            pixels[index - 1]! -
-            pixels[index + 1]! -
-            pixels[index - width]! -
-            pixels[index + width]!;
+          const left = pixels[index - 1]!;
+          const right = pixels[index + 1]!;
+          const top = pixels[index - width]!;
+          const bottom = pixels[index + width]!;
+          const topLeft = pixels[index - width - 1]!;
+          const topRight = pixels[index - width + 1]!;
+          const bottomLeft = pixels[index + width - 1]!;
+          const bottomRight = pixels[index + width + 1]!;
+          const gx =
+            (topRight +
+              2 * right +
+              bottomRight -
+              topLeft -
+              2 * left -
+              bottomLeft) /
+            4;
+          const gy =
+            (bottomLeft +
+              2 * bottom +
+              bottomRight -
+              topLeft -
+              2 * top -
+              topRight) /
+            4;
+          const laplacian = 4 * value - left - right - top - bottom;
           energy += gx * gx + gy * gy;
           laplacianEnergy += laplacian * laplacian;
           horizontal += gx * gx;
@@ -1518,17 +1542,24 @@ function focusScreen(image: GrayImage, correction: CameraCorrection) {
       const localContrast = Math.sqrt(localVariance);
       const tenengrad = count ? Math.sqrt(energy / count) : 0;
       const laplacian = count ? Math.sqrt(laplacianEnergy / count) : 0;
-      const contrastWeight = 0.35 + 0.65 * Math.min(1, localContrast / 48);
-      tileScores.push((0.7 * tenengrad + 0.3 * laplacian) * contrastWeight);
+      const contrastFloor = Math.max(12, localContrast);
+      const normalizedTenengrad = tenengrad / contrastFloor;
+      const normalizedLaplacian = laplacian / Math.max(20, localContrast);
+      const reliability = 0.45 + 0.55 * Math.min(1, localContrast / 40);
+      tileScores.push(
+        (0.72 * normalizedTenengrad + 0.28 * normalizedLaplacian) * reliability,
+      );
     }
   }
   const lowerQuartile = percentile(tileScores, 0.25);
+  const upperQuartile = percentile(tileScores, 0.75);
   const topBandEnd = FOCUS_TILE_COLUMNS * 3;
   const topBandMean =
     tileScores.slice(0, topBandEnd).reduce((sum, value) => sum + value, 0) /
     Math.max(1, topBandEnd);
-  const score =
-    0.55 * median(tileScores) + 0.25 * lowerQuartile + 0.2 * topBandMean;
+  const overall =
+    0.5 * upperQuartile + 0.3 * median(tileScores) + 0.2 * lowerQuartile;
+  const score = 0.65 * overall + 0.35 * topBandMean;
   const anisotropy =
     Math.min(horizontal, vertical) /
     Math.max(1, Math.max(horizontal, vertical));
@@ -1582,5 +1613,70 @@ export async function measureFocus(
       anisotropy: round(reading.anisotropy, 4),
       overExposedRatio: round(reading.overExposedRatio, 4),
     })),
+  };
+}
+
+/**
+ * Score marker-page focus without a screen ROI. The marker page is normally the
+ * brightest textured object in the frame, so tiles with both luminance and
+ * local contrast dominate while the desk, shadows and clipped glare do not.
+ */
+export async function measureMarkerFocus(
+  jpeg: Buffer,
+): Promise<MarkerFocusReading> {
+  const image = await decodeFocusFrame(jpeg);
+  const tileSize = 32;
+  const tileStep = 16;
+  const tiles: Array<{ score: number; mean: number }> = [];
+  for (let top = 0; top + tileSize <= image.height; top += tileStep) {
+    for (let left = 0; left + tileSize <= image.width; left += tileStep) {
+      let energy = 0;
+      let laplacianEnergy = 0;
+      let sum = 0;
+      let sumSquares = 0;
+      let count = 0;
+      for (let y = Math.max(1, top + 1); y < top + tileSize - 1; y += 1) {
+        for (let x = Math.max(1, left + 1); x < left + tileSize - 1; x += 1) {
+          const index = y * image.width + x;
+          const value = image.data[index]!;
+          const gx = (image.data[index + 1]! - image.data[index - 1]!) / 2;
+          const gy =
+            (image.data[index + image.width]! -
+              image.data[index - image.width]!) /
+            2;
+          const laplacian =
+            4 * value -
+            image.data[index - 1]! -
+            image.data[index + 1]! -
+            image.data[index - image.width]! -
+            image.data[index + image.width]!;
+          energy += gx * gx + gy * gy;
+          laplacianEnergy += laplacian * laplacian;
+          sum += value;
+          sumSquares += value * value;
+          count += 1;
+        }
+      }
+      if (!count) continue;
+      const mean = sum / count;
+      if (mean < 72) continue;
+      const contrast = Math.sqrt(Math.max(0, sumSquares / count - mean * mean));
+      if (contrast < 6) continue;
+      const tenengrad = Math.sqrt(energy / count);
+      const laplacian = Math.sqrt(laplacianEnergy / count);
+      const contrastWeight = 0.25 + 0.75 * Math.min(1, contrast / 40);
+      const score = (0.7 * tenengrad + 0.3 * laplacian) * contrastWeight;
+      if (score > 0) tiles.push({ score, mean });
+    }
+  }
+  if (!tiles.length) return { score: 0, selectedTiles: 0, meanLuma: 0 };
+  tiles.sort((left, right) => right.score - left.score);
+  const selected = tiles.slice(0, Math.max(1, Math.ceil(tiles.length * 0.2)));
+  return {
+    score:
+      selected.reduce((sum, tile) => sum + tile.score, 0) / selected.length,
+    selectedTiles: selected.length,
+    meanLuma:
+      selected.reduce((sum, tile) => sum + tile.mean, 0) / selected.length,
   };
 }
