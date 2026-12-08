@@ -134,3 +134,28 @@ jobs:
             -import-objc-header "$native/macos-camera-uvc.h" \
             -framework IOKit \
             -o "$RUNNER_TEMP/midscene-camera"
+
+  ios-simulator:
+    name: iOS AirLink simulator
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          run_install: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @midscene/ios-airlink... -r build
+      - name: Boot an iPhone and verify AirLink touch input
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available --json | jq -er 'first(.devices | to_entries[] | select(.key | contains("SimRuntime.iOS-")) | .value[] | select(.name | startswith("iPhone")) | .udid)')
+          xcrun simctl bootstatus "$udid" -b
+          AIRLINK_SIMULATOR_UDID="$udid" pnpm --filter @midscene/ios-airlink exec rstest run tests/simulator/tap.test.ts

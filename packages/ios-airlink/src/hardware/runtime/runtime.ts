@@ -2,9 +2,14 @@ import { join } from 'node:path';
 import { CameraStreamManager, cameraBackend } from '@midscene/robotics-vision';
 import type { CameraSetupPreview } from '@midscene/robotics-vision/setup';
 import { directory } from '../../settings.js';
-import { HIDInputManager, type HIDInputSession } from '../input/session.js';
+import { HIDInputManager } from '../input/session.js';
+import {
+  type DeviceInputSession,
+  SimulatorInputSession,
+} from '../input/simulator-session.js';
 import { AirPlayScreenSession } from '../screen/airplay.js';
 import { CameraScreenSession } from '../screen/camera.js';
+import { SimulatorScreenSession } from '../screen/simulator.js';
 import type { ScreenSession } from '../screen/source.js';
 import { USBScreenSession, closeUSBDiscovery } from '../screen/usb.js';
 import type { DeviceConfig } from '../types.js';
@@ -47,6 +52,10 @@ export class IPhoneRuntime {
       if (!config.camera) throw new Error('Configure the camera first');
       return `camera:${config.camera.cameraId}`;
     }
+    if (config.screen.source === 'simulator') {
+      if (!config.screen.udid) throw new Error('Select an iOS simulator first');
+      return `simulator:${config.screen.udid}`;
+    }
     // UxPlay currently uses one receiver's default ports per device service.
     return 'airplay';
   }
@@ -75,6 +84,8 @@ export class IPhoneRuntime {
               cameraPreview.release,
             )
           : await CameraScreenSession.open(this.cameras, config.camera!);
+      else if (config.screen.source === 'simulator')
+        source = await SimulatorScreenSession.open(config.screen.udid!);
       else source = await AirPlayScreenSession.open(config.id, config.name);
       this.lifetime.signal.throwIfAborted();
       const opened = source;
@@ -134,24 +145,31 @@ export class IPhoneRuntime {
       : this.lifetime.signal;
     let release: (() => void) | undefined;
     let screen = existingScreen;
-    let input: HIDInputSession | undefined;
+    let input: DeviceInputSession | undefined;
     let session: DeviceSession | undefined;
     const cancelInput = () => input?.cancel();
+    const isSimulator = config.screen.source === 'simulator';
     try {
       signal.throwIfAborted();
-      release = this.reserve([
-        `device:${config.id}`,
-        `bluetooth:${config.bluetoothPeerId}`,
-      ]);
+      release = this.reserve(
+        isSimulator
+          ? [`device:${config.id}`]
+          : [`device:${config.id}`, `bluetooth:${config.bluetoothPeerId}`],
+      );
       if (screen && this.screens.get(screen) !== this.screenKey(config))
         throw new Error('Preview does not belong to this device source');
       screen ??= await this.openScreen(config);
       onScreen?.(screen);
       signal.throwIfAborted();
-      if (!config.bluetoothPeerId)
-        throw new Error('Select a Bluetooth peer first');
-      input = await this.input.open(config.bluetoothPeerId, signal);
-      input.configureMotion(config, persistConfig);
+      if (config.screen.source === 'simulator') {
+        input = await SimulatorInputSession.open(config.screen.udid!, signal);
+      } else {
+        if (!config.bluetoothPeerId)
+          throw new Error('Select a Bluetooth peer first');
+        const hidInput = await this.input.open(config.bluetoothPeerId, signal);
+        hidInput.configureMotion(config, persistConfig);
+        input = hidInput;
+      }
       signal.addEventListener('abort', cancelInput, { once: true });
       signal.throwIfAborted();
       session = new DeviceSession(config, screen, input, () => {
@@ -160,7 +178,7 @@ export class IPhoneRuntime {
         release!();
       });
       this.sessions.add(session);
-      await session.verifyPointer();
+      if (!isSimulator) await session.verifyPointer();
       signal.throwIfAborted();
       return session;
     } catch (error) {

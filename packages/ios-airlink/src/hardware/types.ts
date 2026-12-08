@@ -15,7 +15,8 @@ export type {
 export type ScreenOptions =
   | { source: 'usb'; deviceId?: string }
   | { source: 'airplay' }
-  | { source: 'camera'; cameraId?: string };
+  | { source: 'camera'; cameraId?: string }
+  | { source: 'simulator'; udid?: string };
 export interface IPhoneDeviceOptions {
   /** Set false to repeat setup instead of reusing saved calibration. */
   reuseConfiguration?: boolean;

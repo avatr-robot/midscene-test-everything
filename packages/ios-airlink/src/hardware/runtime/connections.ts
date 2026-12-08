@@ -5,6 +5,7 @@ import {
   type DeviceConfigStore,
   DeviceSelectionRequired,
 } from '../config/store.js';
+import { listSimulators } from '../screen/simulator.js';
 import type { ScreenSession } from '../screen/source.js';
 import { listUSBDevices } from '../screen/usb.js';
 import type {
@@ -37,7 +38,11 @@ export class ConnectionManager {
   private watchBluetooth() {
     this.unsubscribeBluetooth ??= this.runtime.input.subscribe((status) => {
       for (const connection of this.entries.values()) {
-        if (connection.state.phase !== 'ready') continue;
+        if (
+          connection.state.phase !== 'ready' ||
+          connection.config.screen?.source === 'simulator'
+        )
+          continue;
         const peer = status.hosts.find(
           (peer) => peer.id === connection.config.bluetoothPeerId,
         );
@@ -96,7 +101,7 @@ export class ConnectionManager {
       lifetime: new AbortController(),
     };
     this.entries.set(id, c);
-    this.watchBluetooth();
+    if (config.screen.source !== 'simulator') this.watchBluetooth();
     c.opening = this.open(c, options, choices, restore).catch(
       async (error: Error) => {
         let message = error.message;
@@ -154,17 +159,31 @@ export class ConnectionManager {
     }
     const config = c.config;
     let preview: ScreenSession | undefined;
+    const isSimulator = config.screen.source === 'simulator';
     if (
       restore &&
-      (!config.bluetoothPeerId ||
-        (config.screen.source === 'usb' && !config.screen.deviceId) ||
-        (config.screen.source === 'camera' &&
-          (!config.camera ||
-            (config.screen.cameraId &&
-              config.screen.cameraId !== config.camera.cameraId))))
+      (config.screen.source === 'simulator'
+        ? !config.screen.udid
+        : !config.bluetoothPeerId ||
+          (config.screen.source === 'usb' && !config.screen.deviceId) ||
+          (config.screen.source === 'camera' &&
+            (!config.camera ||
+              (config.screen.cameraId &&
+                config.screen.cameraId !== config.camera.cameraId))))
     )
       throw new Error('原设备配置不完整，请移除设备后重新添加。');
     if (!restore) {
+      if (config.screen.source === 'simulator' && !config.screen.udid) {
+        const simulators = await listSimulators();
+        if (simulators.length === 1) {
+          config.screen.udid = simulators[0].id;
+          if (!options.name) config.name = simulators[0].name;
+        } else if (simulators.length === 0) {
+          throw new Error('未检测到运行中的 iOS 模拟器，请先在 Xcode 中启动。');
+        } else {
+          throw new Error('检测到多个运行中的 iOS 模拟器，请选择一台。');
+        }
+      }
       if (config.screen.source === 'usb' && !config.screen.deviceId) {
         const devices = await listUSBDevices();
         if (devices.length === 1) config.screen.deviceId = devices[0].id;
@@ -223,7 +242,7 @@ export class ConnectionManager {
     }
     // Restoring AirPlay also requires the person to reconnect screen mirroring.
     // Reuse the original setup and transfer its live receiver into the session.
-    if (!restore || config.screen.source === 'airplay') {
+    if (!isSimulator && (!restore || config.screen.source === 'airplay')) {
       if (
         config.screen.source === 'airplay' ||
         !config.bluetoothPeerId ||
@@ -263,11 +282,23 @@ export class ConnectionManager {
       await this.store.save(config);
     };
     try {
-      const peer = (await this.runtime.input.listPeers()).find(
-        (peer) => peer.id === config.bluetoothPeerId,
-      );
-      if (peer) config.name = peer.name;
-      config.modelName = undefined;
+      if (config.screen.source === 'simulator') {
+        const sim = (await listSimulators()).find(
+          (item) =>
+            config.screen.source === 'simulator' &&
+            item.id === config.screen.udid,
+        );
+        if (sim) {
+          config.name = sim.name;
+          config.modelName = sim.modelName;
+        }
+      } else {
+        const peer = (await this.runtime.input.listPeers()).find(
+          (peer) => peer.id === config.bluetoothPeerId,
+        );
+        if (peer) config.name = peer.name;
+        config.modelName = undefined;
+      }
       c.previewScreen = preview;
       session = await this.runtime.open(config, preview, signal, save, (s) => {
         c.previewScreen = s;

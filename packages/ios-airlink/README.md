@@ -49,7 +49,7 @@ Traditional iOS automation tools (such as Appium / WebDriverAgent) typically req
 
 ## 📋 Prerequisites
 
-- **Hardware:** A Mac running macOS 14 or later with Bluetooth on, and an iPhone you can unlock.
+- **Hardware:** A Mac running macOS 14 or later. For a physical iPhone, turn on Bluetooth on the Mac and have an iPhone you can unlock. For a simulator, install Xcode and an iOS Simulator runtime on the Mac.
 - **Node.js:** `20.19+` (20.x), `22.12+` (22.x), or `24+` (`node --version`).
 - **Xcode Command Line Tools:** AirLink builds and caches native helpers on first use. Run `xcode-select --install` if the tools are missing.
 - **macOS permissions:** Allow Bluetooth and camera access when macOS prompts you. For USB capture, grant camera access to **Midscene iOS AirLink Capture**.
@@ -103,6 +103,9 @@ pnpm ios-airlink start
 ```
 
 </details>
+
+> [!TIP]
+> You can also try AirLink with an existing **iOS Simulator** on your Mac. Start it in Xcode, select it under **Screen Source → Simulator** in the manager, and click **Connect Device** to run your [first test](#-first-test).
 
 ### 2. Bluetooth Pairing & AssistiveTouch
 

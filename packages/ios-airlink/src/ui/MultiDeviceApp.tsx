@@ -5,7 +5,12 @@ import {
   type Connection,
   ConnectionPanel,
 } from './ConnectionPanel';
-import { ManagerLayout } from './ManagerLayout';
+import {
+  ManagerLayout,
+  cachedAccessToken,
+  copyText,
+  fetchAccessToken,
+} from './ManagerLayout';
 import { LiveScreenshot, Spinner } from './ScreenPreview';
 import { useI18n } from './i18n';
 import { type Route, navigate } from './routes';
@@ -73,7 +78,9 @@ function sourceLabel(source: string, t: (zh: string, en: string) => string) {
     ? t('独立摄像头', 'Camera')
     : source === 'airplay'
       ? 'AirPlay'
-      : 'USB';
+      : source === 'simulator'
+        ? t('模拟器', 'Simulator')
+        : 'USB';
 }
 
 function workspaceName(item: Workspace, list: Workspace[]) {
@@ -379,19 +386,28 @@ function DeviceCard({
     return response.json();
   }, [item.apiBase, t]);
 
-  const copyId = () => {
+  const copyDeviceValue = async (kind: 'id' | 'playground') => {
     if (!deviceId) return;
-    void navigator.clipboard
-      .writeText(deviceId)
-      .then(() => message.success(t('已复制设备 ID', 'Copied device ID')))
-      .catch(() =>
-        message.warning(
-          t(
-            '复制失败，请手动选择设备 ID。',
-            'Copy failed. Please copy the device ID manually.',
-          ),
-        ),
+    const isCommand = kind === 'playground';
+    const url = new URL(
+      `/devices/${encodeURIComponent(deviceId)}`,
+      window.location.origin,
+    );
+    try {
+      const text = isCommand
+        ? `npx -y @midscene/connect@latest playground --url "${url.href}" --token "${cachedAccessToken() ?? (await fetchAccessToken())}"`
+        : deviceId;
+      await copyText(text);
+      void message.success(
+        isCommand
+          ? t('已复制 Playground 命令', 'Copied Playground command')
+          : t('已复制设备 ID', 'Copied device ID'),
       );
+    } catch {
+      void message.warning(
+        t('复制失败，请重试', 'Copy failed. Please try again.'),
+      );
+    }
   };
 
   const statusPopover = (
@@ -420,24 +436,41 @@ function DeviceCard({
               : t('不可用', 'Unavailable')}
         </span>
       </div>
-      <div className="ios-airlink-kv-row">
-        <span className="ios-airlink-kv-label">
-          {t('蓝牙键鼠', 'Bluetooth HID')}
-        </span>
-        <span className="ios-airlink-kv-value">
-          {item.state?.phase === 'ready'
-            ? t('已连接', 'Connected')
-            : t('已断开', 'Disconnected')}
-        </span>
-      </div>
-      <div className="ios-airlink-kv-row">
-        <span className="ios-airlink-kv-label">{t('指针验证', 'Pointer')}</span>
-        <span className="ios-airlink-kv-value">
-          {ready
-            ? t('已通过', 'Verified')
-            : t('等待重新验证', 'Needs re-verification')}
-        </span>
-      </div>
+      {item.source === 'simulator' ? (
+        <div className="ios-airlink-kv-row">
+          <span className="ios-airlink-kv-label">
+            {t('控制通道', 'Control')}
+          </span>
+          <span className="ios-airlink-kv-value">
+            {item.state?.phase === 'ready'
+              ? 'Simulator HID'
+              : t('已断开', 'Disconnected')}
+          </span>
+        </div>
+      ) : (
+        <>
+          <div className="ios-airlink-kv-row">
+            <span className="ios-airlink-kv-label">
+              {t('蓝牙键鼠', 'Bluetooth HID')}
+            </span>
+            <span className="ios-airlink-kv-value">
+              {item.state?.phase === 'ready'
+                ? t('已连接', 'Connected')
+                : t('已断开', 'Disconnected')}
+            </span>
+          </div>
+          <div className="ios-airlink-kv-row">
+            <span className="ios-airlink-kv-label">
+              {t('指针验证', 'Pointer')}
+            </span>
+            <span className="ios-airlink-kv-value">
+              {ready
+                ? t('已通过', 'Verified')
+                : t('等待重新验证', 'Needs re-verification')}
+            </span>
+          </div>
+        </>
+      )}
       <div className="ios-airlink-kv-row">
         <span className="ios-airlink-kv-label">
           {t('设备 ID', 'Device ID')}
@@ -546,7 +579,7 @@ function DeviceCard({
               aria-label={t('复制设备 ID', 'Copy Device ID')}
               className="ios-airlink-icon-btn"
               disabled={!deviceId}
-              onClick={copyId}
+              onClick={() => void copyDeviceValue('id')}
               icon={
                 <svg
                   width="14"
@@ -561,6 +594,32 @@ function DeviceCard({
                 >
                   <rect x="9" y="9" width="12" height="12" rx="2.5" />
                   <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg>
+              }
+            />
+          </Tooltip>
+          <Tooltip title={t('复制 Playground 命令', 'Copy Playground command')}>
+            <Button
+              size="small"
+              type="text"
+              aria-label={t('复制 Playground 命令', 'Copy Playground command')}
+              className="ios-airlink-icon-btn"
+              disabled={!deviceId}
+              onClick={() => void copyDeviceValue('playground')}
+              icon={
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="2" y="4" width="20" height="16" rx="3" />
+                  <path d="m6 9 3 3-3 3m6 0h5" />
                 </svg>
               }
             />
@@ -688,26 +747,41 @@ function DeviceCard({
                       : t('不可用', 'Unavailable')}
                 </span>
               </div>
-              <div className="ios-airlink-kv-row">
-                <span className="ios-airlink-kv-label">
-                  {t('蓝牙键鼠', 'Bluetooth HID')}
-                </span>
-                <span className="ios-airlink-kv-value">
-                  {item.state?.phase === 'ready'
-                    ? t('已连接', 'Connected')
-                    : t('已断开', 'Disconnected')}
-                </span>
-              </div>
-              <div className="ios-airlink-kv-row">
-                <span className="ios-airlink-kv-label">
-                  {t('指针验证', 'Pointer')}
-                </span>
-                <span className="ios-airlink-kv-value">
-                  {ready
-                    ? t('已通过', 'Verified')
-                    : t('等待重新验证', 'Needs re-verification')}
-                </span>
-              </div>
+              {item.source === 'simulator' ? (
+                <div className="ios-airlink-kv-row">
+                  <span className="ios-airlink-kv-label">
+                    {t('控制通道', 'Control')}
+                  </span>
+                  <span className="ios-airlink-kv-value">
+                    {item.state?.phase === 'ready'
+                      ? 'Simulator HID'
+                      : t('已断开', 'Disconnected')}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="ios-airlink-kv-row">
+                    <span className="ios-airlink-kv-label">
+                      {t('蓝牙键鼠', 'Bluetooth HID')}
+                    </span>
+                    <span className="ios-airlink-kv-value">
+                      {item.state?.phase === 'ready'
+                        ? t('已连接', 'Connected')
+                        : t('已断开', 'Disconnected')}
+                    </span>
+                  </div>
+                  <div className="ios-airlink-kv-row">
+                    <span className="ios-airlink-kv-label">
+                      {t('指针验证', 'Pointer')}
+                    </span>
+                    <span className="ios-airlink-kv-value">
+                      {ready
+                        ? t('已通过', 'Verified')
+                        : t('等待重新验证', 'Needs re-verification')}
+                    </span>
+                  </div>
+                </>
+              )}
               <div className="ios-airlink-kv-row">
                 <span className="ios-airlink-kv-label">
                   {t('设备 ID', 'Device ID')}
@@ -715,7 +789,11 @@ function DeviceCard({
                 <span className="ios-airlink-kv-value ios-airlink-detail-id">
                   <code>{deviceId ?? t('等待连接', 'Pending')}</code>
                   {deviceId && (
-                    <Button size="small" type="text" onClick={copyId}>
+                    <Button
+                      size="small"
+                      type="text"
+                      onClick={() => void copyDeviceValue('id')}
+                    >
                       {t('复制', 'Copy')}
                     </Button>
                   )}

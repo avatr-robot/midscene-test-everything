@@ -1,4 +1,4 @@
-import type { HIDInputSession } from '../input/session.js';
+import type { DeviceInputSession } from '../input/simulator-session.js';
 import { settledFrame } from '../screen/settled-frame.js';
 import type { PreviewReader, ScreenSession } from '../screen/source.js';
 import type { DeviceConfig, InputAction } from '../types.js';
@@ -14,11 +14,11 @@ export class DeviceSession {
   constructor(
     readonly config: DeviceConfig,
     private screen: ScreenSession,
-    private input: HIDInputSession,
+    private input: DeviceInputSession,
     private release: () => void,
   ) {}
-  verifyPointer() {
-    return this.input.verify(this.screen);
+  async verifyPointer() {
+    await this.input.verify?.(this.screen);
   }
   openPreview(signal: AbortSignal): PreviewReader {
     if (this.closed) throw new Error('Device session closed');

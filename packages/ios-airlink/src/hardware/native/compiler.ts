@@ -9,7 +9,7 @@ import { directory as configDirectory } from '../../settings.js';
 const execute = promisify(execFile);
 const compiling = new Map<string, Promise<string>>();
 export function nativeHelper(
-  name: 'usb-capture' | 'hid' | 'airplay-launcher',
+  name: 'usb-capture' | 'hid' | 'airplay-launcher' | 'simulator-hid',
 ): Promise<string> {
   if (process.platform !== 'darwin')
     return Promise.reject(new Error('iOS AirLink requires macOS'));
@@ -24,13 +24,19 @@ export function nativeHelper(
   return result;
 }
 async function compile(name: string) {
+  const extension =
+    name === 'hid' || name === 'simulator-hid'
+      ? 'm'
+      : name === 'airplay-launcher'
+        ? 'c'
+        : 'swift';
   const source = new URL(
-    `../../../native/${name}.${name === 'hid' ? 'm' : name === 'airplay-launcher' ? 'c' : 'swift'}`,
+    `../../../native/${name}.${extension}`,
     import.meta.url,
   );
   const plist = new URL('../../../native/helper.plist', import.meta.url);
   const sources =
-    name === 'airplay-launcher'
+    name === 'airplay-launcher' || name === 'simulator-hid'
       ? [source]
       : name === 'hid'
         ? [
@@ -62,7 +68,7 @@ async function compile(name: string) {
       [
         ...(name === 'airplay-launcher'
           ? ['clang', '-O2', '-Wall', '-Wextra', fileURLToPath(source)]
-          : name === 'hid'
+          : name === 'simulator-hid'
             ? [
                 'clang',
                 '-fobjc-arc',
@@ -72,17 +78,30 @@ async function compile(name: string) {
                 '-framework',
                 'Foundation',
                 '-framework',
-                'CoreBluetooth',
-                '-framework',
-                'IOBluetooth',
+                'CoreGraphics',
                 fileURLToPath(source),
               ]
-            : [
-                'swiftc',
-                '-parse-as-library',
-                '-O',
-                ...sources.map((file) => fileURLToPath(file)),
-              ]),
+            : name === 'hid'
+              ? [
+                  'clang',
+                  '-fobjc-arc',
+                  '-O2',
+                  '-Wall',
+                  '-Wextra',
+                  '-framework',
+                  'Foundation',
+                  '-framework',
+                  'CoreBluetooth',
+                  '-framework',
+                  'IOBluetooth',
+                  fileURLToPath(source),
+                ]
+              : [
+                  'swiftc',
+                  '-parse-as-library',
+                  '-O',
+                  ...sources.map((file) => fileURLToPath(file)),
+                ]),
         '-o',
         candidate,
         '-Xlinker',

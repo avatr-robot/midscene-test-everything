@@ -5,6 +5,7 @@ import type { Router } from 'express';
 import type { DeviceConnection } from './device-connection.js';
 import { CameraPreviews } from './hardware/runtime/camera-previews.js';
 import type { IPhoneRuntime } from './hardware/runtime/runtime.js';
+import { listSimulators } from './hardware/screen/simulator.js';
 import { listUSBDevices } from './hardware/screen/usb.js';
 
 export function mountSetupRoutes(
@@ -72,6 +73,7 @@ export function mountSetupRoutes(
   const discover = {
     usb: listUSBDevices,
     camera: () => listCameras({ includeBuiltIn: true }),
+    simulator: listSimulators,
     bluetooth: () => runtime.input.status(),
   };
   app.get('/ios-airlink/discover/:source', (req, res) => {
