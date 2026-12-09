@@ -3,3 +3,21 @@ packages:
   - packages/robot-arm/*
   - packages/shared/*
   - examples
+
+strictPeerDependencies: false
+savePrefix: ''
+saveWorkspaceProtocol: rolling
+
+allowBuilds:
+  '@biomejs/biome': true
+  '@ffmpeg-installer/darwin-arm64': true
+  '@ffmpeg-installer/darwin-x64': true
+  '@ffmpeg-installer/linux-arm': true
+  '@ffmpeg-installer/linux-arm64': true
+  '@ffmpeg-installer/linux-ia32': true
+  '@ffmpeg-installer/linux-x64': true
+  '@scarf/scarf': false
+  core-js: false
+  esbuild: true
+  nx: true
+  sharp: true

@@ -15,6 +15,7 @@ import {
 } from '../dist/hardware/pointer/mapping.js';
 import {
   planRelativeDrag,
+  planRelativePath,
   predictMovement,
 } from '../dist/hardware/pointer/motion-model.js';
 import {
@@ -260,42 +261,53 @@ const phoneConfig = (): DeviceConfig => ({
   screen: { source: 'usb', deviceId: 'usb-a' },
 });
 
-test('a 5000 ms swipe can be cancelled after movement and releases the button', async () => {
-  fastTimers();
-  const cancel = new AbortController();
-  const buttons: number[] = [];
-  const input = new HIDInputSession(
-    {
-      send: async (_peer: string, report: number, bytes: number[]) => {
-        if (report === 3) {
-          buttons.push(bytes[0]);
-          if (bytes[0] && (bytes[1] || bytes[2])) cancel.abort();
-        }
-      },
-      sendBatch: async () => assert.fail('gesture must remain interruptible'),
-    } as unknown as ConstructorParameters<typeof HIDInputSession>[0],
-    'peer-a',
-  );
-  Object.assign(input, {
-    mapping: { width: 800, height: 1200, turn: 0 },
-    motion: linear,
-  });
-  const { screen } = simulatedPhone(phoneConfig());
-  await assert.rejects(
-    input.execute(
+for (const type of ['swipe', 'swipePath'] as const)
+  test(`a 5000 ms ${type} can be cancelled after movement and releases the button`, async () => {
+    fastTimers();
+    const cancel = new AbortController();
+    const buttons: number[] = [];
+    const input = new HIDInputSession(
       {
-        type: 'swipe',
-        from: { x: 100, y: 100 },
-        to: { x: 700, y: 1000 },
-        durationMs: 5000,
-      },
-      screen,
-      cancel.signal,
-    ),
-    { name: 'AbortError' },
-  );
-  assert.equal(buttons.at(-1), 0);
-});
+        send: async (_peer: string, report: number, bytes: number[]) => {
+          if (report === 3) {
+            buttons.push(bytes[0]);
+            if (bytes[0] && (bytes[1] || bytes[2])) cancel.abort();
+          }
+        },
+        sendBatch: async () => assert.fail('gesture must remain interruptible'),
+      } as unknown as ConstructorParameters<typeof HIDInputSession>[0],
+      'peer-a',
+    );
+    Object.assign(input, {
+      mapping: { width: 800, height: 1200, turn: 0 },
+      motion: linear,
+    });
+    const { screen } = simulatedPhone(phoneConfig());
+    await assert.rejects(
+      input.execute(
+        type === 'swipePath'
+          ? {
+              type,
+              points: [
+                { x: 100, y: 100 },
+                { x: 700, y: 100 },
+                { x: 700, y: 1000 },
+              ],
+              durationMs: 5000,
+            }
+          : {
+              type: 'swipe',
+              from: { x: 100, y: 100 },
+              to: { x: 700, y: 1000 },
+              durationMs: 5000,
+            },
+        screen,
+        cancel.signal,
+      ),
+      { name: 'AbortError' },
+    );
+    assert.equal(buttons.at(-1), 0);
+  });
 
 test('connection measures and persists movement before the first swipe; reconnect reuses saved data without probes', async () => {
   fastTimers();
@@ -569,4 +581,64 @@ test('absolute nudges by one raw unit on first call and after relative motion', 
   assert.equal(sent.length, 5);
   assert.notEqual(sent[3].x, sent[4].x);
   assert.equal(sent[4].x, Math.round(0.75 * 32767));
+});
+
+test('closed stroke follows bends through unevenly spaced vertices', () => {
+  const points = [
+    { x: 20, y: 20 },
+    { x: 21, y: 20 },
+    { x: 60, y: 20 },
+    { x: 60, y: 60 },
+    { x: 20, y: 60 },
+    { x: 20, y: 20 },
+  ];
+  const { reports } = planRelativePath(points, 640, linear, 1);
+  for (const [i, p] of points.slice(2).entries()) {
+    const d = displacement(reports.slice(0, (i + 1) * 10), linear, 1);
+    assert.ok(Math.hypot(d.x + 20 - p.x, d.y + 20 - p.y) <= 1);
+  }
+});
+
+test('rejects a reversal that would disappear between reports', () => {
+  const points = Array.from({ length: 15 }, (_, i) => ({
+    x: 100 + i + (i % 2) * 20,
+    y: 100,
+  }));
+  assert.throws(
+    () => planRelativePath(points, 112, linear, 0),
+    /Increase duration/,
+  );
+});
+
+test('a slow path moves immediately and stays pressed through the corner', async () => {
+  fastTimers();
+  const events: string[] = [];
+  const input = new HIDInputSession(
+    {
+      send: async (_peer: string, report: number, bytes: number[]) => {
+        if (report !== 3 || (!bytes[0] && !events.length)) return;
+        events.push(!bytes[0] ? 'up' : bytes[1] || bytes[2] ? 'move' : 'hold');
+      },
+    } as unknown as ConstructorParameters<typeof HIDInputSession>[0],
+    'peer-a',
+  );
+  Object.assign(input, {
+    mapping: { width: 800, height: 1200, turn: 0 },
+    motion: linear,
+  });
+  await input.execute(
+    {
+      type: 'swipePath',
+      points: [
+        { x: 100, y: 100 },
+        { x: 105, y: 100 },
+        { x: 105, y: 105 },
+      ],
+      durationMs: 1000,
+    },
+    simulatedPhone(phoneConfig()).screen,
+  );
+  assert.deepEqual(events.slice(0, 2), ['hold', 'move']);
+  assert.deepEqual(events.slice(-2), ['move', 'up']);
+  assert.equal(events.indexOf('up'), events.length - 1);
 });

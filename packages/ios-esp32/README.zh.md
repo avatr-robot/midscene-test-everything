@@ -116,3 +116,4 @@ try {
 | 提示 `No online, paired iPhone boards found` | 确认板子已上电、按需执行 `esp32agent pair`，并用 `esp32agent devices` 检查状态。 |
 | 过期截图重试超时 | 确认 iPhone 屏幕镜像未断开且 `esp32agent screenshot` 能正常截图，或调大 `--stale-retry-ms`。 |
 | 输入非 ASCII 文本报错 | 为保证 HID 输入稳定，当前仅支持可打印 ASCII；其他字符请通过屏幕键盘点击输入。 |
+| 更新 ESP32 固件后点击偏移或新增按键无效 | iOS 会按已配对设备缓存蓝牙 HID 报告描述符。修改固件中的 HID 描述符后，请在 iPhone 蓝牙设置中「忽略此设备」并重新配对（固件开发调试期间，每次修改描述符后更改蓝牙广播名或地址可避免缓存干扰）。 |

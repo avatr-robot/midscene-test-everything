@@ -4,7 +4,7 @@ import {
   connectPrimitives,
 } from '@midscene/robotics-shared/device-protocol';
 import type { ControlledDevice } from './device-connection.js';
-import type { DeviceConfig } from './hardware/types.js';
+import type { DeviceConfig, Point } from './hardware/types.js';
 
 export const phoneActions: InputActionType[] = [
   'home',
@@ -65,14 +65,48 @@ export function createPhoneConnect({
       description: phoneGuidance,
       pointerType: 'touch',
       screenshot: async () => (await control(id).screenshot()).jpeg,
-      actions: connectPrimitives(
-        (action) =>
-          track(id, () => {
-            const device = control(id);
-            return device.execute(action, device.signal);
-          }),
-        phoneActions,
-      ),
+      actions: {
+        swipePath: {
+          description:
+            'Trace one continuous multi-point stroke through screenshot pixel coordinates (e.g. drawing or custom paths). Repeat the first point to close it. Use swipe for regular two-point swipes.',
+          params: {
+            type: 'object',
+            required: ['points', 'durationMs'],
+            properties: {
+              points: {
+                type: 'array',
+                minItems: 2,
+                maxItems: 2048,
+                items: {
+                  type: 'object',
+                  required: ['x', 'y'],
+                  properties: { x: { type: 'number' }, y: { type: 'number' } },
+                },
+              },
+              durationMs: { type: 'number', minimum: 100, maximum: 15000 },
+            },
+          },
+          call: ({
+            points,
+            durationMs,
+          }: { points: Point[]; durationMs: number }) =>
+            track(id, () => {
+              const device = control(id);
+              return device.execute(
+                { type: 'swipePath', points, durationMs },
+                device.signal,
+              );
+            }),
+        },
+        ...connectPrimitives(
+          (action) =>
+            track(id, () => {
+              const device = control(id);
+              return device.execute(action, device.signal);
+            }),
+          phoneActions,
+        ),
+      },
     }),
   });
   return {

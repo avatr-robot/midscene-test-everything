@@ -245,9 +245,22 @@ test(
       ).status,
       200,
     );
+    const path = {
+      points: [
+        { x: 10, y: 20 },
+        { x: 30, y: 40 },
+      ],
+      durationMs: 500,
+    };
+    assert.ok(info.actions.some(({ name }) => name === 'swipePath'));
+    assert.equal(
+      (await post(`${api}/actions/swipePath`, path, authorization)).status,
+      200,
+    );
     assert.deepEqual(actions, [
       { type: 'home' },
       { type: 'doubleTap', point: { x: 0, y: 0 } },
+      { type: 'swipePath', ...path },
     ]);
     assert.equal(
       (await fetch(url, { method: 'DELETE', headers: workspaceHeaders }))

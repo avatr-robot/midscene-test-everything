@@ -49,7 +49,7 @@
 
 ## 📋 环境要求
 
-- **硬件**：一台运行 macOS 14 或更高版本且已开启蓝牙的 Mac，以及一台可解锁的 iPhone。
+- **硬件**：一台运行 macOS 14 或更高版本的 Mac。测试真机时，开启 Mac 蓝牙并准备一台可解锁的 iPhone；使用模拟器时，在 Mac 上安装 Xcode 和 iOS 模拟器运行时。
 - **Node.js**：`20.19+`（20.x）、`22.12+`（22.x）或 `24+`（通过 `node --version` 检查）。
 - **Xcode Command Line Tools**：AirLink 首次用到原生组件时会在本机编译并缓存。缺少工具时，运行 `xcode-select --install`。
 - **系统权限**：按 macOS 弹窗提示允许访问蓝牙和相机。使用 USB 采集时，请为 **Midscene iOS AirLink Capture** 授予相机权限。
@@ -104,6 +104,9 @@ pnpm ios-airlink start
 ```
 
 </details>
+
+> [!TIP]
+> 除了真机，也可以用 Mac 上已有的 **iOS 模拟器** 快速体验 AirLink。在 Xcode 中启动模拟器，再到管理台的 **画面来源 → 模拟器** 中选中它，点击 **连接设备** 即可[运行测试](#-运行测试)。
 
 ### 2. 配对蓝牙与开启辅助触控
 

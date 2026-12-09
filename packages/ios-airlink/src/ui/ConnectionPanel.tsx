@@ -529,8 +529,11 @@ function PendingScreenPreview({
       ? t('摄像头', 'Camera')
       : source === 'airplay'
         ? 'AirPlay'
-        : 'USB';
-  const calibrating = phase === 'connecting' || Boolean(src);
+        : source === 'simulator'
+          ? t('模拟器', 'Simulator')
+          : 'USB';
+  const isSimulator = source === 'simulator';
+  const calibrating = !isSimulator && (phase === 'connecting' || Boolean(src));
   return (
     <div className="ios-airlink-pending-preview">
       <div className="ios-airlink-phone-bezel ios-airlink-pending-bezel">
@@ -553,24 +556,26 @@ function PendingScreenPreview({
           )}
         </div>
       </div>
-      <div className="ios-airlink-pending-progress">
-        <div className="ios-airlink-progress-step done">
-          <i />
-          <span>{t('蓝牙已连接', 'Bluetooth Ready')}</span>
+      {!isSimulator && (
+        <div className="ios-airlink-pending-progress">
+          <div className="ios-airlink-progress-step done">
+            <i />
+            <span>{t('蓝牙已连接', 'Bluetooth Ready')}</span>
+          </div>
+          <div
+            className={`ios-airlink-progress-step ${calibrating ? 'done' : 'active'}`}
+          >
+            <i />
+            <span>{t(`${sourceText} 画面就绪`, `${sourceText} Ready`)}</span>
+          </div>
+          <div
+            className={`ios-airlink-progress-step ${calibrating ? 'active' : ''}`}
+          >
+            <i />
+            <span>{t('指针校准', 'Pointer Calibrated')}</span>
+          </div>
         </div>
-        <div
-          className={`ios-airlink-progress-step ${calibrating ? 'done' : 'active'}`}
-        >
-          <i />
-          <span>{t(`${sourceText} 画面就绪`, `${sourceText} Ready`)}</span>
-        </div>
-        <div
-          className={`ios-airlink-progress-step ${calibrating ? 'active' : ''}`}
-        >
-          <i />
-          <span>{t('指针校准', 'Pointer Calibrated')}</span>
-        </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -652,7 +657,14 @@ export function ConnectionPanel({
     connection.phase === 'connecting';
   const cameraValue = Form.useWatch('cameraId', state.form);
   const usbValue = Form.useWatch('deviceId', state.form);
-  const selectedSourceId = source === 'usb' ? usbValue : cameraValue;
+  const simulatorValue = Form.useWatch('udid', state.form);
+  const isSimulator = source === 'simulator';
+  const selectedSourceId =
+    source === 'usb'
+      ? usbValue
+      : source === 'camera'
+        ? cameraValue
+        : simulatorValue;
   const selectedAvailable = availableDevices.some(
     (device) => device.id === selectedSourceId,
   );
@@ -668,7 +680,8 @@ export function ConnectionPanel({
     let stopped = false;
     setLoading(true);
     setError('');
-    const field = source === 'usb' ? 'deviceId' : 'cameraId';
+    const field =
+      source === 'usb' ? 'deviceId' : source === 'camera' ? 'cameraId' : 'udid';
     void scopedRequest(`/ios-airlink/discover/${source}`)
       .then((r) => r.json())
       .then((all: Choice[]) => {
@@ -812,84 +825,96 @@ export function ConnectionPanel({
             }
           }}
         >
-          <div className="ios-airlink-step-card">
-            <div className="ios-airlink-step-card-head">
-              <span className="ios-airlink-step-title">
-                <i
-                  className={`ios-airlink-step-index${selectedPeerId ? ' done' : ''}`}
-                >
-                  1
-                </i>
-                {t('蓝牙连接', 'Bluetooth')}
-              </span>
-              <span
-                className="ios-airlink-step-card-meta"
-                title={t(
-                  `设置 → 蓝牙 · ${bluetoothName}`,
-                  `Settings → Bluetooth · ${bluetoothName}`,
-                )}
-              >
-                {t(
-                  `设置 → 蓝牙 · ${bluetoothName}`,
-                  `Settings · ${bluetoothName}`,
-                )}
-              </span>
-            </div>
-            <div className="ios-airlink-bluetooth-status" aria-live="polite">
-              <BluetoothPeers
-                peers={connectedPeers}
-                selected={selectedPeerId}
-                reserved={reservedPeers}
-                disabled={pending || !bluetoothOnline}
-                onSelect={selectPeer}
-              />
-              {!connectedPeers.length && (
-                <span className="ios-airlink-waiting">
+          {!isSimulator && (
+            <>
+              <div className="ios-airlink-step-card">
+                <div className="ios-airlink-step-card-head">
+                  <span className="ios-airlink-step-title">
+                    <i
+                      className={`ios-airlink-step-index${selectedPeerId ? ' done' : ''}`}
+                    >
+                      1
+                    </i>
+                    {t('蓝牙连接', 'Bluetooth')}
+                  </span>
                   <span
-                    className="ios-airlink-waiting-ring"
-                    aria-hidden="true"
+                    className="ios-airlink-step-card-meta"
+                    title={t(
+                      `设置 → 蓝牙 · ${bluetoothName}`,
+                      `Settings → Bluetooth · ${bluetoothName}`,
+                    )}
+                  >
+                    {t(
+                      `设置 → 蓝牙 · ${bluetoothName}`,
+                      `Settings · ${bluetoothName}`,
+                    )}
+                  </span>
+                </div>
+                <div
+                  className="ios-airlink-bluetooth-status"
+                  aria-live="polite"
+                >
+                  <BluetoothPeers
+                    peers={connectedPeers}
+                    selected={selectedPeerId}
+                    reserved={reservedPeers}
+                    disabled={pending || !bluetoothOnline}
+                    onSelect={selectPeer}
                   />
-                  {!bluetoothOnline
-                    ? t('正在连接蓝牙服务…', 'Connecting Bluetooth service…')
-                    : bluetoothState.toLowerCase() === 'bluetooth off'
-                      ? t('请开启 Mac 蓝牙', 'Turn on Mac Bluetooth')
-                      : /not allowed|failed|unavailable/i.test(bluetoothState)
+                  {!connectedPeers.length && (
+                    <span className="ios-airlink-waiting">
+                      <span
+                        className="ios-airlink-waiting-ring"
+                        aria-hidden="true"
+                      />
+                      {!bluetoothOnline
                         ? t(
-                            '蓝牙服务不可用，请检查系统蓝牙权限',
-                            'Bluetooth unavailable. Check system Bluetooth permissions.',
+                            '正在连接蓝牙服务…',
+                            'Connecting Bluetooth service…',
                           )
-                        : t('等待手机连接…', 'Waiting for iPhone…')}
-                </span>
-              )}
-            </div>
-          </div>
+                        : bluetoothState.toLowerCase() === 'bluetooth off'
+                          ? t('请开启 Mac 蓝牙', 'Turn on Mac Bluetooth')
+                          : /not allowed|failed|unavailable/i.test(
+                                bluetoothState,
+                              )
+                            ? t(
+                                '蓝牙服务不可用，请检查系统蓝牙权限',
+                                'Bluetooth unavailable. Check system Bluetooth permissions.',
+                              )
+                            : t('等待手机连接…', 'Waiting for iPhone…')}
+                    </span>
+                  )}
+                </div>
+              </div>
 
-          <Form.Item name="bluetoothPeerId" hidden>
-            <Input />
-          </Form.Item>
+              <Form.Item name="bluetoothPeerId" hidden>
+                <Input />
+              </Form.Item>
 
-          <div className="ios-airlink-step-card">
-            <div className="ios-airlink-step-card-head">
-              <span className="ios-airlink-step-title">
-                <i className="ios-airlink-step-index">2</i>
-                {t('开启辅助触控', 'Enable AssistiveTouch')}
-              </span>
-              <span
-                className="ios-airlink-step-card-meta"
-                title={t(
-                  '手机设置 → 辅助功能 → 触控 → 辅助触控',
-                  'Settings → Accessibility → Touch → AssistiveTouch',
-                )}
-              >
-                {t('辅助功能 → 触控', 'Accessibility → Touch')}
-              </span>
-            </div>
-          </div>
+              <div className="ios-airlink-step-card">
+                <div className="ios-airlink-step-card-head">
+                  <span className="ios-airlink-step-title">
+                    <i className="ios-airlink-step-index">2</i>
+                    {t('开启辅助触控', 'Enable AssistiveTouch')}
+                  </span>
+                  <span
+                    className="ios-airlink-step-card-meta"
+                    title={t(
+                      '手机设置 → 辅助功能 → 触控 → 辅助触控',
+                      'Settings → Accessibility → Touch → AssistiveTouch',
+                    )}
+                  >
+                    {t('辅助功能 → 触控', 'Accessibility → Touch')}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="ios-airlink-step-card ios-airlink-step-card-source">
             <div className="ios-airlink-step-card-head">
               <span className="ios-airlink-step-title">
-                <i className="ios-airlink-step-index">3</i>
+                <i className="ios-airlink-step-index">{isSimulator ? 1 : 3}</i>
                 {t('画面来源', 'Screen Source')}
               </span>
             </div>
@@ -905,11 +930,18 @@ export function ConnectionPanel({
                 { value: 'usb', label: 'USB' },
                 { value: 'airplay', label: 'AirPlay' },
                 { value: 'camera', label: t('独立摄像头', 'Camera') },
+                { value: 'simulator', label: t('模拟器', 'Simulator') },
               ]}
             />
             {source !== 'airplay' && (
               <Form.Item
-                name={source === 'usb' ? 'deviceId' : 'cameraId'}
+                name={
+                  source === 'usb'
+                    ? 'deviceId'
+                    : source === 'camera'
+                      ? 'cameraId'
+                      : 'udid'
+                }
                 className="ios-airlink-device-field"
                 label={
                   <span className="ios-airlink-device-label">
@@ -919,10 +951,15 @@ export function ConnectionPanel({
                             `USB 手机 · ${devices.length} 台设备`,
                             `USB Phone · ${devices.length}`,
                           )
-                        : t(
-                            `摄像头 · ${devices.length} 台设备`,
-                            `Camera · ${devices.length}`,
-                          )}
+                        : source === 'camera'
+                          ? t(
+                              `摄像头 · ${devices.length} 台设备`,
+                              `Camera · ${devices.length}`,
+                            )
+                          : t(
+                              `iOS 模拟器 · ${devices.length} 台设备`,
+                              `iOS Simulator · ${devices.length}`,
+                            )}
                     </span>
                     <RefreshDevices
                       loading={loading}
@@ -943,7 +980,9 @@ export function ConnectionPanel({
                     loading
                       ? t('正在查找设备…', 'Finding devices…')
                       : !devices.length
-                        ? t('未发现设备', 'No devices found')
+                        ? source === 'simulator'
+                          ? t('未发现运行中的模拟器', 'No booted simulators')
+                          : t('未发现设备', 'No devices found')
                         : !availableDevices.length
                           ? t('设备均在使用中', 'All devices in use')
                           : t('请选择设备', 'Select a device')
@@ -956,15 +995,17 @@ export function ConnectionPanel({
                 />
               </Form.Item>
             )}
-            <Form.Item
-              name="reuseConfiguration"
-              valuePropName="checked"
-              className="ios-airlink-reuse-item"
-            >
-              <Checkbox className="ios-airlink-reuse-configuration">
-                {t('使用已保存的校准配置', 'Reuse saved calibration')}
-              </Checkbox>
-            </Form.Item>
+            {!isSimulator && (
+              <Form.Item
+                name="reuseConfiguration"
+                valuePropName="checked"
+                className="ios-airlink-reuse-item"
+              >
+                <Checkbox className="ios-airlink-reuse-configuration">
+                  {t('使用已保存的校准配置', 'Reuse saved calibration')}
+                </Checkbox>
+              </Form.Item>
+            )}
           </div>
           {airplaySetupUrl ? (
             <BindingSetup
@@ -989,8 +1030,9 @@ export function ConnectionPanel({
                 type="primary"
                 block
                 disabled={
-                  !peers.some((peer) => peer.id === selectedPeerId) ||
-                  !bluetoothOnline ||
+                  (!isSimulator &&
+                    (!peers.some((peer) => peer.id === selectedPeerId) ||
+                      !bluetoothOnline)) ||
                   (source !== 'airplay' && (loading || !selectedAvailable))
                 }
               >
@@ -1077,10 +1119,15 @@ export function ConnectionPanel({
                         '控制中心 → 屏幕镜像',
                         'Control Center → Screen Mirroring',
                       )
-                    : t(
-                        '摄像头画面预览（连接后扫码校正）',
-                        'Camera preview (scan QR to calibrate after connecting)',
-                      )}
+                    : source === 'simulator'
+                      ? t(
+                          '在 Xcode 中启动 iOS 模拟器后即可直接连接',
+                          'Boot an iOS Simulator in Xcode to connect directly',
+                        )
+                      : t(
+                          '摄像头画面预览（连接后扫码校正）',
+                          'Camera preview (scan QR to calibrate after connecting)',
+                        )}
               </p>
             </div>,
             previewTarget,

@@ -13,6 +13,7 @@ import {
   correctMotionModel,
   measureMotionModel,
   planRelativeDrag,
+  planRelativePath,
   validateMotionModel,
   warmUpPointer,
 } from '../pointer/motion-model.js';
@@ -537,7 +538,12 @@ export class HIDInputSession {
       signal.throwIfAborted();
       return;
     }
-    if (action.type === 'swipe' || action.type === 'dragAndDrop') {
+    if (
+      action.type === 'swipe' ||
+      action.type === 'dragAndDrop' ||
+      action.type === 'swipePath'
+    ) {
+      const drawing = action.type === 'swipePath';
       const dragging = action.type === 'dragAndDrop';
       if (!this.mapping) await this.verify(screen, signal);
       const frame = await screen.getFrame();
@@ -546,11 +552,26 @@ export class HIDInputSession {
         frame.height !== this.mapping!.height
       )
         throw new Error('Screen geometry changed; reconnect');
-      const duration = action.durationMs ?? (dragging ? 600 : 350);
-      if (!Number.isFinite(duration) || duration < 100 || duration > 5000)
-        throw new Error('Swipe duration must be between 100 and 5000 ms');
-      // Validate both endpoints before pressing any button.
-      for (const p of [action.from, action.to]) {
+      const duration =
+        action.type === 'swipePath'
+          ? action.durationMs
+          : (action.durationMs ?? (dragging ? 600 : 350));
+      const maxDuration = drawing ? 15000 : 5000;
+      if (
+        !Number.isFinite(duration) ||
+        duration < 100 ||
+        duration > maxDuration
+      )
+        throw new Error(
+          drawing
+            ? 'Path duration must be between 100 and 15000 ms'
+            : 'Swipe duration must be between 100 and 5000 ms',
+        );
+      const points =
+        action.type === 'swipePath' ? action.points : [action.from, action.to];
+      if (!Array.isArray(points) || points.length < 2 || points.length > 2048)
+        throw new Error('Expected 2 to 2048 points');
+      for (const p of points) {
         if (
           !p ||
           ![p.x, p.y].every(Number.isFinite) ||
@@ -559,17 +580,29 @@ export class HIDInputSession {
           p.x >= frame.width - 1 ||
           p.y >= frame.height - 1
         )
-          throw new Error('Swipe endpoint outside screen');
+          throw new Error(
+            drawing
+              ? 'Path point outside screen'
+              : 'Swipe endpoint outside screen',
+          );
       }
       if (!this.motion) await this.prepareMotion(screen, signal);
-      const plan = planRelativeDrag(
-        action.from,
-        action.to,
-        duration,
-        this.motion!,
-        this.mapping!.turn,
-      );
-      await this.moveTo(action.from, signal);
+      const plan =
+        action.type === 'swipePath'
+          ? planRelativePath(
+              points,
+              action.durationMs,
+              this.motion!,
+              this.mapping!.turn,
+            )
+          : planRelativeDrag(
+              action.from,
+              action.to,
+              duration,
+              this.motion!,
+              this.mapping!.turn,
+            );
+      await this.moveTo(points[0], signal);
       await pause(120);
       try {
         signal.throwIfAborted();
@@ -585,7 +618,7 @@ export class HIDInputSession {
         await this.relative({ x: 0, y: 0 }, 0);
       }
       signal.throwIfAborted();
-      if (!dragging) await this.moveTo(action.to, signal);
+      if (action.type === 'swipe') await this.moveTo(action.to, signal);
       return;
     }
     throw new Error('Unknown input action');

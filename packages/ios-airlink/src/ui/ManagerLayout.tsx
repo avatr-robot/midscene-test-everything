@@ -3,7 +3,13 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import MidsceneLogo from './assets/midscene-logo.svg?react';
 import { useI18n } from './i18n';
 
-async function fetchAccessToken() {
+let cachedToken: string | undefined;
+
+export function cachedAccessToken() {
+  return cachedToken;
+}
+
+export async function fetchAccessToken() {
   const response = await fetch('/ios-airlink/token', {
     headers: { 'X-Midscene-Playground': 'workspace' },
     cache: 'no-store',
@@ -11,6 +17,7 @@ async function fetchAccessToken() {
   if (!response.ok) throw new Error('Failed to load access token');
   const data = (await response.json()) as { token?: string };
   if (!data.token) throw new Error('Missing access token');
+  cachedToken = data.token;
   return data.token;
 }
 
@@ -29,6 +36,18 @@ function copyWithTextarea(text: string) {
   }
 }
 
+export async function copyText(text: string) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall back when the browser denies an asynchronous clipboard write.
+    }
+  }
+  if (!copyWithTextarea(text)) throw new Error('Clipboard unavailable');
+}
+
 export function ManagerLayout({
   adding,
   onAdd,
@@ -41,40 +60,20 @@ export function ManagerLayout({
   children: ReactNode;
 }) {
   const { locale, toggleLocale, t } = useI18n();
-  const tokenRef = useRef<string | undefined>(undefined);
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<ReturnType<typeof setTimeout>>();
 
   useEffect(() => {
-    let active = true;
-    void fetchAccessToken()
-      .then((value) => {
-        if (active) tokenRef.current = value;
-      })
-      .catch(() => {});
+    void fetchAccessToken().catch(() => {});
     return () => {
-      active = false;
       clearTimeout(copiedTimer.current);
     };
   }, []);
 
   const copyToken = async () => {
     try {
-      let token = tokenRef.current;
-      if (!token) {
-        token = await fetchAccessToken();
-        tokenRef.current = token;
-      }
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(token);
-        } catch {
-          if (!copyWithTextarea(token))
-            throw new Error('Clipboard unavailable');
-        }
-      } else if (!copyWithTextarea(token)) {
-        throw new Error('Clipboard unavailable');
-      }
+      const token = cachedAccessToken() ?? (await fetchAccessToken());
+      await copyText(token);
       setCopied(true);
       clearTimeout(copiedTimer.current);
       copiedTimer.current = setTimeout(() => setCopied(false), 1500);

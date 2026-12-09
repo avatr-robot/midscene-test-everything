@@ -1,10 +1,10 @@
 {
-  "name": "midscene-arm-kit",
-  "version": "0.1.0",
+  "name": "midscene-test-everything",
+  "version": "0.1.1",
   "private": true,
-  "packageManager": "pnpm@9.3.0",
+  "packageManager": "pnpm@12.26.0",
   "engines": {
-    "pnpm": ">=9.3.0",
+    "pnpm": ">=12.26.0",
     "node": "^20.19.0 || ^22.12.0 || >=24.0.0"
   },
   "scripts": {

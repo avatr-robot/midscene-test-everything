@@ -28,7 +28,9 @@ export class DeviceConfigStore {
           (d: DeviceConfig) =>
             typeof d.id === 'string' &&
             typeof d.name === 'string' &&
-            ['usb', 'airplay', 'camera'].includes(d.screen?.source),
+            ['usb', 'airplay', 'camera', 'simulator'].includes(
+              d.screen?.source,
+            ),
         )
       )
         throw new Error('Invalid device configuration');
@@ -76,7 +78,11 @@ export class DeviceConfigStore {
                   (d.screen.source === 'camera'
                     ? d.screen.cameraId
                     : undefined)) === options.screen.cameraId
-              : false
+              : options.screen?.source === 'simulator' &&
+                  d.screen.source === 'simulator' &&
+                  Boolean(options.screen.udid)
+                ? d.screen.udid === options.screen.udid
+                : false
         : options.id
           ? d.id === options.id
           : options.name
@@ -126,7 +132,11 @@ export class DeviceConfigStore {
             next.deviceId !== found.screen.deviceId)) ||
         (next.source === 'camera' &&
           next.cameraId !== undefined &&
-          next.cameraId !== found.camera?.cameraId);
+          next.cameraId !== found.camera?.cameraId) ||
+        (next.source === 'simulator' &&
+          next.udid !== undefined &&
+          (found.screen.source !== 'simulator' ||
+            next.udid !== found.screen.udid));
       config.screen =
         next.source === found.screen.source
           ? { ...found.screen, ...next }
@@ -157,6 +167,12 @@ export class DeviceConfigStore {
               config.bluetoothPeerId &&
               d.bluetoothPeerId === config.bluetoothPeerId &&
               d.screen.source === config.screen.source
+            ) &&
+            !(
+              config.screen.source === 'simulator' &&
+              config.screen.udid &&
+              d.screen.source === 'simulator' &&
+              d.screen.udid === config.screen.udid
             ),
         )
         .concat(structuredClone(config));

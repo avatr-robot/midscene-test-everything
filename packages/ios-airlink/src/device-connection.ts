@@ -39,7 +39,11 @@ export class DeviceConnection {
   private refreshPending?: Promise<ConnectionState | undefined>;
   private recoveryPending?: Promise<void>;
   updateBluetoothStatus(hosts: { id: string; reports: number[] }[]) {
-    if (this.connectionState?.phase !== 'ready') return;
+    if (
+      this.connectionState?.phase !== 'ready' ||
+      this.input.source === 'simulator'
+    )
+      return;
     const peer = hosts.find((peer) => peer.id === this.input.bluetoothPeerId);
     if (!peer || ![1, 2, 3].every((report) => peer.reports.includes(report))) {
       this.connectionState = {
@@ -51,13 +55,23 @@ export class DeviceConnection {
     }
   }
   getSnapshot() {
+    const source = String(this.input.source ?? 'usb');
+    const sourceId =
+      source === 'usb'
+        ? this.input.deviceId
+        : source === 'camera'
+          ? this.input.cameraId
+          : source === 'simulator'
+            ? this.input.udid
+            : undefined;
     return {
       state: this.getConnectionState(),
-      source: this.input.source ?? 'usb',
-      bluetoothPeerId: this.input.bluetoothPeerId as string | undefined,
-      sourceId: (this.input.deviceId ?? this.input.cameraId) as
-        | string
-        | undefined,
+      source,
+      bluetoothPeerId:
+        source === 'simulator'
+          ? undefined
+          : (this.input.bluetoothPeerId as string | undefined),
+      sourceId: typeof sourceId === 'string' ? sourceId : undefined,
       screenError: this.screenError,
       refreshing: Boolean(this.recoveryPending),
     };
@@ -183,7 +197,9 @@ export class DeviceConnection {
     const source = input.source;
     if (
       source &&
-      !['saved', 'usb', 'camera', 'airplay'].includes(String(source))
+      !['saved', 'usb', 'camera', 'airplay', 'simulator'].includes(
+        String(source),
+      )
     )
       throw new Error('Invalid screen source');
     if (
@@ -197,7 +213,13 @@ export class DeviceConnection {
     )
       throw new Error('请选择摄像头');
     if (
+      source === 'simulator' &&
+      (typeof input.udid !== 'string' || !input.udid)
+    )
+      throw new Error('请选择 iOS 模拟器');
+    if (
       !input.id &&
+      source !== 'simulator' &&
       (typeof input.bluetoothPeerId !== 'string' || !input.bluetoothPeerId)
     )
       throw new Error('请选择蓝牙手机');
@@ -215,7 +237,7 @@ export class DeviceConnection {
             : undefined,
         reuseConfiguration: input.reuseConfiguration !== false,
         bluetoothPeerId:
-          typeof input.bluetoothPeerId === 'string'
+          source !== 'simulator' && typeof input.bluetoothPeerId === 'string'
             ? input.bluetoothPeerId
             : undefined,
         screen:
@@ -226,7 +248,9 @@ export class DeviceConnection {
                   ? { deviceId: input.deviceId }
                   : source === 'camera'
                     ? { cameraId: input.cameraId }
-                    : {}),
+                    : source === 'simulator'
+                      ? { udid: input.udid }
+                      : {}),
               } as ScreenOptions)
             : undefined,
       },
