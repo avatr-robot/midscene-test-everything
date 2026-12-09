@@ -55,6 +55,7 @@ import {
   markerProbeTipReader,
   verifyReferenceObservation,
 } from './reference-observation.js';
+import { ReferenceProgressStore } from './reference-progress.js';
 import { screenConnectPage } from './screen-connect-page.js';
 import { ScreenControl } from './screen-control.js';
 import type {
@@ -465,6 +466,8 @@ export async function startPlaygroundHost({
     getArm: () => arm,
     getControls: () => armControls,
   });
+  /** Model rounds of the single-screen reference search, for the running page. */
+  const referenceProgress = new ReferenceProgressStore();
 
   const server = createServer(async (req, res) => {
     const url = URL.parse(req.url ?? '/', 'http://127.0.0.1');
@@ -1061,6 +1064,13 @@ export async function startPlaygroundHost({
         }
         return send(405, { error: 'Method not allowed' });
       }
+      if (url.pathname === '/api/reference-progress') {
+        if (req.method !== 'GET')
+          return send(405, { error: 'Method not allowed' });
+        const screenId = url.searchParams.get('screenId');
+        if (!screenId) return send(400, { error: 'Select a screen' });
+        return send(200, { progress: referenceProgress.get(screenId) ?? null });
+      }
       const calibrationRoute =
         /^\/api\/devices\/([^/]+)\/calibration(?:\/(.*))?$/.exec(url.pathname);
       if (calibrationRoute) {
@@ -1237,6 +1247,13 @@ export async function startPlaygroundHost({
             );
           };
           const telemetry = assertCurrent();
+          /*
+           * The assisted flow reports its search stage through the session, but
+           * the model rounds stay visible only to this request. Publish them so
+           * the single-screen page can show the same observation the batch page
+           * shows while its guidance is live.
+           */
+          const progress = referenceProgress.begin(id, input.sessionId);
           const abort = new AbortController();
           const cancel = () => abort.abort();
           res.once('close', cancel);
@@ -1274,16 +1291,17 @@ export async function startPlaygroundHost({
             let modelRequestCount = 0;
             const onModelRequest = () => {
               modelRequestCount++;
+              referenceProgress.requestStarted(progress, modelRequestCount);
             };
             const readMarkerProbeTips = markerProbeTipReader(
               model,
               onModelRequest,
             );
             let session: Awaited<ReturnType<typeof host.locateReference>>;
-            const verify: Parameters<typeof host.locateReference>[2] = (
+            const verify: Parameters<typeof host.locateReference>[2] = async (
               observation,
-            ) =>
-              logReferenceObservation(
+            ) => {
+              const outcome = await logReferenceObservation(
                 {
                   auditFile: controllerRuntime(registry.arm).auditStore
                     ?.filePath,
@@ -1304,9 +1322,21 @@ export async function startPlaygroundHost({
                       ),
                     landingSession,
                     onModelRequest,
+                    (text) =>
+                      referenceProgress.summarized(progress, {
+                        text,
+                        model: model.modelName,
+                        request: modelRequestCount,
+                      }),
                   ),
                 ),
               );
+              referenceProgress.observed(progress, {
+                debug: outcome.debug,
+                overheadTip: outcome.overheadTip,
+              });
+              return outcome;
+            };
             try {
               assertCurrent();
               abort.signal.throwIfAborted();
@@ -1318,6 +1348,8 @@ export async function startPlaygroundHost({
                     abort.signal,
                     {
                       readModelRequestCount: () => modelRequestCount,
+                      onPhase: (phase) =>
+                        referenceProgress.phase(progress, phase),
                       readMarkerProbeTips: (...args) =>
                         runWithCalibrationTelemetry(telemetry, () =>
                           readMarkerProbeTips(...args),
@@ -1329,12 +1361,19 @@ export async function startPlaygroundHost({
                     sideCamera,
                     verify,
                     abort.signal,
+                    undefined,
+                    {
+                      readModelRequestCount: () => modelRequestCount,
+                      onPhase: (phase) =>
+                        referenceProgress.phase(progress, phase),
+                    },
                   );
             } finally {
               await cameraManager.release(sideId, owner);
             }
             return send(200, { session });
           } finally {
+            referenceProgress.end(id, input.sessionId);
             res.off('close', cancel);
           }
         }
