@@ -2755,6 +2755,7 @@ export class CameraImagingController {
       // not a fully calibrated tone/focus profile.
       if (!this.controls) return;
       await this.ensureExposureForCapture();
+      await this.rememberCaptureExposureUnlocked();
     });
   }
 
@@ -2771,17 +2772,7 @@ export class CameraImagingController {
       if (!this.applied || !this.controls) return this.status(screenId);
 
       await this.ensureExposureForCapture();
-
-      const profile = this.stored?.screens.find(
-        (entry) => entry.screenId === this.activeScreenId,
-      );
-      if (!profile) return this.status(screenId);
-      const controls = await this.controls.read();
-      if (controls.exposure?.mode === 'manual')
-        profile.exposure.value = controls.exposure.value;
-      if (profile.gain && controls.gain?.mode === 'manual')
-        profile.gain.value = controls.gain.value;
-      await this.persist(this.stored!);
+      await this.rememberCaptureExposureUnlocked();
       return this.status(screenId);
     });
   }
@@ -2997,6 +2988,51 @@ export class CameraImagingController {
     for (let index = 0; index < FOCUS_SAMPLE_COUNT; index += 1)
       scores.push((await measureFocus(await this.freshFrame(), screens)).score);
     return medianValue(scores) ?? 0;
+  }
+
+  /**
+   * Keep the capture exposure as this screen's new baseline.
+   *
+   * Calibration locks the first exposure, but a still-photo pass tunes it for
+   * the actual page content. Persisting that value means the next capture (and
+   * any later profile activation) starts from the photo-adjusted exposure
+   * instead of resetting to the calibration-time lock.
+   */
+  private async rememberCaptureExposureUnlocked(): Promise<void> {
+    const stored = this.stored;
+    const screenId = this.activeScreenId;
+    const controls = this.controls;
+    if (!this.applied || !stored || !screenId || !controls) return;
+    const profile = stored.screens.find((entry) => entry.screenId === screenId);
+    if (!profile) return;
+    const values = await controls.read().catch(() => undefined);
+    if (!values) return;
+    let changed = false;
+    if (
+      values.exposure?.mode === 'manual' &&
+      values.exposure.value !== profile.exposure.value
+    ) {
+      profile.exposure.value = values.exposure.value;
+      changed = true;
+    }
+    if (
+      profile.gain &&
+      values.gain?.mode === 'manual' &&
+      values.gain.value !== profile.gain.value
+    ) {
+      profile.gain.value = values.gain.value;
+      changed = true;
+    }
+    if (!changed) return;
+    await this.persist(stored);
+    this.statusValue = {
+      ...this.statusValue,
+      state: 'ready',
+      exposure: profile.exposure.value,
+      ...(profile.gain ? { gain: profile.gain.value } : {}),
+      message: 'Capture exposure kept for the next capture',
+      updatedAt: Date.now(),
+    };
   }
 
   private async ensureExposureForCapture(): Promise<void> {

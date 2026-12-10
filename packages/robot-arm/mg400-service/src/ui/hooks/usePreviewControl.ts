@@ -1,6 +1,7 @@
 import type { ScreenAction } from '@midscene/robotics-shared/contracts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PreviewScreenProjection } from '../preview/projection';
+import { performScreenAction } from '../preview/screen-action';
 
 export type PreviewActionStatus =
   | 'preparing'
@@ -95,24 +96,7 @@ export function usePreviewControl({
       publish('preparing');
       try {
         publish('executing');
-        const response = await fetch(
-          `/api/devices/${encodeURIComponent(target.screen.id)}/actions`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action }),
-          },
-        );
-        const value = await response.json().catch(() => ({}));
-        if (!response.ok)
-          throw Object.assign(
-            new Error(
-              value?.error?.message ??
-                value?.error ??
-                `HTTP ${response.status}`,
-            ),
-            { code: value?.code },
-          );
+        await performScreenAction(target.screen.id, action);
         if (!mounted.current || context.current !== contextKey) return;
         publish('completed');
         scheduleClear('completed');

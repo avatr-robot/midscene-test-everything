@@ -11,10 +11,12 @@ import type {
   TwinSceneSnapshot,
   TwinScreenSnapshot,
 } from '../../server/twin-types.js';
+import { screenTapPoint } from './screen-tap';
 
 const DEG = Math.PI / 180;
 const DEFAULT_FOV = 34;
 const OVERVIEW_FILL = 0.9;
+const TAP_MOVE_TOLERANCE_PX = 5;
 
 /** Base millimetres, Z-up → three.js metres, Y-up. */
 function toWorld(point: { x: number; y: number; z: number }) {
@@ -102,12 +104,19 @@ function hullMaterial(resolution: THREE.Vector2) {
   });
 }
 
+export interface TwinScreenTap {
+  screenId: string;
+  /** Page pixel coordinates used by the screen action contract. */
+  point: { x: number; y: number };
+}
+
 export interface TwinStageOptions {
   container: HTMLElement;
   canvas: HTMLCanvasElement;
   scene: TwinSceneSnapshot;
   screenCanvases: Record<string, HTMLCanvasElement>;
   onProgress?: (loaded: number, total: number) => void;
+  onScreenTap?: (tap: TwinScreenTap) => void;
 }
 
 export type TwinViewPreset =
@@ -121,6 +130,7 @@ export interface TwinStage {
   /** Align the modeled flange with a stationary controller measurement. */
   alignToPose: (positionMm: { x: number; y: number; z: number }) => boolean;
   setViewPreset: (preset: TwinViewPreset, animate?: boolean) => void;
+  setScreenTapEnabled: (enabled: boolean) => void;
   markScreenTexture: (id: string) => void;
   setActive: (active: boolean) => void;
   resetView: () => void;
@@ -204,6 +214,11 @@ export async function mountTwinStage(
     [outline.uniforms.uColor.value, '--twin-outline'],
   );
   const screenTextures = new Map<string, THREE.CanvasTexture>();
+  const screenHits: {
+    screen: TwinScreenSnapshot;
+    group: THREE.Group;
+    mesh: THREE.Mesh;
+  }[] = [];
   const disposeScene = () => {
     controls.dispose();
     for (const texture of screenTextures.values()) texture.dispose();
@@ -416,6 +431,20 @@ export async function mountTwinStage(
       group.add(display);
       screenTextures.set(screen.id, texture);
     }
+
+    // Invisible pick plane: the textured display can be missing while the
+    // screen is still calibrated, and a full-size plane keeps bezel clicks
+    // from resolving to the wrong page coordinate.
+    const pick = new THREE.Mesh(
+      new THREE.PlaneGeometry(width, height),
+      new THREE.MeshBasicMaterial({
+        visible: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    pick.position.z = 0.0006;
+    group.add(pick);
+    screenHits.push({ screen, group, mesh: pick });
 
     const border = new THREE.LineSegments(
       new THREE.EdgesGeometry(bodyGeometry),
@@ -803,6 +832,120 @@ export async function mountTwinStage(
     }
     camera.updateProjectionMatrix();
   };
+
+  const pickMeshes = screenHits.map(({ mesh }) => mesh);
+  let tapEnabled = false;
+  let tapStart:
+    | { pointerId: number; x: number; y: number; screenId: string }
+    | undefined;
+  const raycaster = new THREE.Raycaster();
+  const pointer = new THREE.Vector2();
+  const tapTimers = new Set<number>();
+
+  const pickScreen = (event: PointerEvent) => {
+    const rect = canvas.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0) || !pickMeshes.length)
+      return undefined;
+    scene.updateMatrixWorld();
+    camera.updateMatrixWorld();
+    pointer.set(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    raycaster.setFromCamera(pointer, camera);
+    const hit = raycaster.intersectObjects(pickMeshes, false)[0];
+    if (!hit) return undefined;
+    const target = screenHits.find(({ mesh }) => mesh === hit.object);
+    if (!target) return undefined;
+    const local = hit.point
+      .clone()
+      .applyMatrix4(new THREE.Matrix4().copy(target.group.matrix).invert());
+    const point = screenTapPoint(target.screen, {
+      xMm: local.x * 1000,
+      yMm: local.y * 1000,
+    });
+    return point ? { target, local, point } : undefined;
+  };
+
+  const showTap = (group: THREE.Group, local: THREE.Vector3) => {
+    const marker = new THREE.Mesh(
+      new THREE.RingGeometry(0.0024, 0.0038, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0x2f9bff,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    marker.position.set(local.x, local.y, 0.0015);
+    marker.renderOrder = 10;
+    group.add(marker);
+    const timer = window.setTimeout(() => {
+      tapTimers.delete(timer);
+      group.remove(marker);
+      marker.geometry.dispose();
+      (marker.material as THREE.Material).dispose();
+    }, 900);
+    tapTimers.add(timer);
+  };
+
+  const onPointerDown = (event: PointerEvent) => {
+    if (!tapEnabled || !event.isPrimary || event.button !== 0) return;
+    const picked = pickScreen(event);
+    if (!picked) return;
+    tapStart = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      screenId: picked.target.screen.id,
+    };
+  };
+  const onPointerMove = (event: PointerEvent) => {
+    if (!tapEnabled) return;
+    if (tapStart && tapStart.pointerId === event.pointerId) {
+      if (
+        Math.hypot(event.clientX - tapStart.x, event.clientY - tapStart.y) >
+        TAP_MOVE_TOLERANCE_PX
+      )
+        tapStart = undefined;
+      return;
+    }
+    canvas.style.cursor = pickScreen(event) ? 'pointer' : 'crosshair';
+  };
+  const onPointerUp = (event: PointerEvent) => {
+    if (!tapEnabled) return;
+    const start = tapStart;
+    tapStart = undefined;
+    if (!start || start.pointerId !== event.pointerId) return;
+    if (
+      Math.hypot(event.clientX - start.x, event.clientY - start.y) >
+      TAP_MOVE_TOLERANCE_PX
+    )
+      return;
+    const picked = pickScreen(event);
+    if (!picked || picked.target.screen.id !== start.screenId) return;
+    showTap(picked.target.group, picked.local);
+    options.onScreenTap?.({
+      screenId: picked.target.screen.id,
+      point: picked.point,
+    });
+  };
+  const cancelTap = () => {
+    tapStart = undefined;
+  };
+  const onPointerLeave = () => {
+    tapStart = undefined;
+    if (tapEnabled) canvas.style.cursor = 'crosshair';
+  };
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
+  canvas.addEventListener('pointermove', onPointerMove, { passive: true });
+  canvas.addEventListener('pointerup', onPointerUp, { passive: true });
+  canvas.addEventListener('pointercancel', cancelTap);
+  canvas.addEventListener('pointerleave', onPointerLeave);
+
   renderer.setAnimationLoop(() => {
     if (!active) return;
     const now = performance.now();
@@ -885,6 +1028,11 @@ export async function mountTwinStage(
     setViewPreset(preset, animate) {
       applyViewPreset(preset, animate);
     },
+    setScreenTapEnabled(enabled) {
+      tapEnabled = enabled;
+      tapStart = undefined;
+      canvas.style.cursor = enabled ? 'crosshair' : '';
+    },
     markScreenTexture(id) {
       const texture = screenTextures.get(id);
       if (texture) texture.needsUpdate = true;
@@ -904,6 +1052,14 @@ export async function mountTwinStage(
       scheme.removeEventListener('change', applyTheme);
       observer.disconnect();
       canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', cancelTap);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.style.cursor = '';
+      for (const timer of tapTimers) window.clearTimeout(timer);
+      tapTimers.clear();
       renderer.setAnimationLoop(null);
       disposeScene();
     },

@@ -169,6 +169,52 @@ it('prepares first-time measured setup without inventing tool geometry or replac
       z: -38,
     });
     expect(f.store.deviceBinding('new-device')).toBeUndefined();
+    const teachingInput = restored.input!;
+    const teachingRobot = f.store.getRobot(teachingInput.robotProfileId);
+    const teachingTool = f.store.getTool(teachingInput.toolProfileId);
+    expect(restored.cameraBoundaryTaught).toBe(false);
+    const reference = {
+      frame: 'base' as const,
+      positionMm: { x: 10, y: 20, z: 30 },
+      orientation: { x: 0, y: 0, z: 0, w: 1 },
+    };
+    await f.store.saveInstallationTeaching({
+      id: 'complete-teaching',
+      robotProfileId: teachingRobot.id,
+      toolProfileId: teachingTool.id,
+      cameraId: camera.camera.id,
+      recordedAt: new Date().toISOString(),
+      robotGeometryRevision: teachingRobot.geometryRevision,
+      toolGeometryRevision: teachingTool.geometryRevision,
+      referencePose: reference,
+      poses: {
+        reference,
+        cameraBoundary: {
+          ...reference,
+          positionMm: { x: 10, y: 60, z: 30 },
+        },
+        cameraBoundaryEnd: {
+          ...reference,
+          positionMm: { x: 60, y: 60, z: 30 },
+        },
+      },
+      cameraBoundary: { point: { x: 10, y: 60 }, normal: { x: 0, y: 1 } },
+      corridorConfirmed: true,
+    });
+    expect((await reopened.configuration()).cameraBoundaryTaught).toBe(true);
+    await f.store.saveInstallationTeaching({
+      id: 'reference-only-teaching',
+      robotProfileId: teachingRobot.id,
+      toolProfileId: teachingTool.id,
+      cameraId: camera.camera.id,
+      recordedAt: new Date().toISOString(),
+      robotGeometryRevision: teachingRobot.geometryRevision,
+      toolGeometryRevision: teachingTool.geometryRevision,
+      referencePose: reference,
+      poses: { reference },
+      corridorConfirmed: true,
+    });
+    expect((await reopened.configuration()).cameraBoundaryTaught).toBe(false);
     await reopened.close();
 
     await f.store.saveScreenTarget({

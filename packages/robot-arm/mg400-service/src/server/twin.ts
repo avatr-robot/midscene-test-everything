@@ -11,6 +11,7 @@ import type {
   ProfileData,
 } from '@midscene/robotics-shared/contracts';
 import type { PlaygroundDevices } from './devices.js';
+import { C922_NAME, selectOverheadCameraSource } from './twin-camera-source.js';
 import {
   type TwinCameraPose,
   type TwinCameraProbeSample,
@@ -39,7 +40,6 @@ const STATE_INTERVAL_MS = 2000;
 const HEARTBEAT_MS = 15_000;
 
 /** The installed webcam whose body mesh the twin carries. */
-const C922_NAME = /c922/i;
 const C922_BODY = {
   modelUrl: '/models/mg400/logitech-c922-body.stl',
   assetUnits: 'mm' as const,
@@ -413,10 +413,10 @@ export async function buildTwinScene(
       settings: await devices.cameras.cameraPreferences(id),
     })),
   );
-  const cameraEntry = sources.find(
-    ({ source, settings }) =>
-      settings?.label !== 'front' && C922_NAME.test(source.name),
-  );
+  const cameraEntry = selectOverheadCameraSource(sources, (entry) => ({
+    name: entry.source.name,
+    label: entry.settings?.label,
+  }));
   const cameraPose = cameraEntry
     ? estimateCameraPose(cameraEntry.source.samples)
     : undefined;

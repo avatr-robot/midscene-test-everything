@@ -24,6 +24,8 @@ export interface Configuration {
   capabilities: EffectiveCapabilities;
   input?: AssistedCalibrationInput;
   installationTaught?: boolean;
+  /** The saved teaching carries both hand-taught camera-side boundary points. */
+  cameraBoundaryTaught?: boolean;
   mappingReady?: boolean;
   output?: AssistedMappingInput;
   camera: CameraProfile;

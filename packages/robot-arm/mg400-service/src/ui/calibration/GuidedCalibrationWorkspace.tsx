@@ -380,6 +380,7 @@ function GuidedContent({
     hasCompleteSingleCameraTeaching(
       config?.installationTaught,
       Boolean(config?.previewPositions?.cameraBoundaryLine),
+      config?.cameraBoundaryTaught,
     );
   const flow = useRef<HTMLDivElement>(null);
   const footerShell = useRef<HTMLElement>(null);
@@ -784,6 +785,7 @@ function GuidedContent({
             hasCompleteSingleCameraTeaching(
               next.installationTaught,
               Boolean(next.previewPositions?.cameraBoundaryLine),
+              next.cameraBoundaryTaught,
             );
           setStep(stepAfterCameraMapping(cameraMode, teachingReady));
         }
@@ -816,8 +818,11 @@ function GuidedContent({
       else if (currentStep.current === 3) {
         if (
           !dualCameraMode &&
-          (!next.installationTaught ||
-            !next.previewPositions?.cameraBoundaryLine)
+          !hasCompleteSingleCameraTeaching(
+            next.installationTaught,
+            Boolean(next.previewPositions?.cameraBoundaryLine),
+            next.cameraBoundaryTaught,
+          )
         ) {
           setStep(2);
         } else {
@@ -1815,6 +1820,7 @@ function GuidedContent({
             hasCompleteSingleCameraTeaching(
               config.installationTaught,
               Boolean(config.previewPositions?.cameraBoundaryLine),
+              config.cameraBoundaryTaught,
             ),
         ),
       );
@@ -2804,6 +2810,7 @@ function GuidedContent({
                                         config.previewPositions
                                           ?.cameraBoundaryLine,
                                       ),
+                                      config.cameraBoundaryTaught,
                                     ),
                                 ),
                           )

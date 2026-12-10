@@ -32,6 +32,14 @@ export function showsTeachingPositions(step: number) {
 export function hasCompleteSingleCameraTeaching(
   installationTaught: boolean | undefined,
   cameraBoundaryLine: boolean | undefined,
+  cameraBoundaryTaught: boolean | undefined,
 ) {
-  return Boolean(installationTaught && cameraBoundaryLine);
+  /*
+   * The line is a projection onto the current camera correction and disappears
+   * when that binding has moved on. The saved A/B points are the durable proof;
+   * keep the line as the fallback for teachings saved before it was recorded.
+   */
+  return Boolean(
+    installationTaught && (cameraBoundaryTaught || cameraBoundaryLine),
+  );
 }

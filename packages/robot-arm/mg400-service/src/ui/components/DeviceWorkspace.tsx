@@ -62,6 +62,7 @@ import {
   cameraViewpointAssignments,
   cameraViewpointCandidates,
   cameraViewpointOrDefault,
+  controllableScreenIds,
   inferCameraViewpoints,
   selectCameraScreen,
   updateCameraCaptureSettings,
@@ -77,6 +78,7 @@ import { useRobotArm } from '../hooks/useRobotArm';
 import { usePreferences, useT } from '../i18n';
 import { PreviewControl } from '../preview/PreviewControl';
 import type { PreviewScreenGeometry } from '../preview/projection';
+import { performScreenAction } from '../preview/screen-action';
 import { depthFusionResolutionMismatch } from '../utils/depth-fusion';
 import {
   cameraClearPerspectiveAvailable,
@@ -240,6 +242,10 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
     setCameraSettingsOpen(false);
     setCameraSettingsError(undefined);
   }, [selected?.id]);
+  useEffect(() => {
+    if (calibrationMode === 'single' && twinView === 'eye-level-camera')
+      setTwinView('default');
+  }, [calibrationMode, twinView]);
   const depthProbe = useDepthProbe(selected, selected?.stream);
   const streamState = selected?.stream?.state;
   const robotReady =
@@ -334,6 +340,10 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
         ];
       }),
     [activeScreen?.id, availableScreens],
+  );
+  const twinControlScreenIds = useMemo(
+    () => controllableScreenIds(cameras),
+    [cameras],
   );
   // A missed status poll during motion must not unmount the current attempt.
   const activeWizard = wizard?.session === setupSession ? wizard : undefined;
@@ -501,6 +511,8 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
       : controlScreens;
   const controlAvailable =
     !activeWizard && robotControlReady && visibleControlScreens.length > 0;
+  const twinControlAvailable =
+    !activeWizard && robotControlReady && twinControlScreenIds.size > 0;
   const controlEnabled = enabledControlContext === controlContext;
   const controlUnavailableReason = !connected
     ? language === 'zh'
@@ -554,6 +566,13 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
     // A status poll already in flight may still describe the completed motion.
     await Promise.all([refresh(false), check(true)]);
   }, [check, refresh]);
+  const twinScreenTap = useCallback(
+    async (screenId: string, point: { x: number; y: number }) => {
+      await performScreenAction(screenId, { type: 'tap', point });
+      await refreshAfterControl();
+    },
+    [refreshAfterControl],
+  );
   const saveCameraSettings = useCallback(
     async (update: CameraProfileUpdate) => {
       if (!selectedId) return;
@@ -987,6 +1006,25 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                       }))}
                     />
                   )}
+                  {!depthCamera &&
+                    calibrationMode === 'single' &&
+                    selectedViewpoint && (
+                      <Tag
+                        className="camera-viewpoint-value"
+                        color="blue"
+                        aria-label={
+                          language === 'zh' ? '相机位置' : 'Camera viewpoint'
+                        }
+                      >
+                        {selectedViewpoint === 'front'
+                          ? language === 'zh'
+                            ? '平视'
+                            : 'Eye level'
+                          : language === 'zh'
+                            ? '俯视'
+                            : 'Overhead'}
+                      </Tag>
+                    )}
                   {!depthCamera && viewpointCameras.length > 1 && (
                     <Tooltip
                       title={
@@ -1206,11 +1244,17 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                     label:
                       language === 'zh' ? '俯视相机视角' : 'Overhead camera',
                   },
-                  {
-                    value: 'eye-level-camera',
-                    label:
-                      language === 'zh' ? '平视相机视角' : 'Eye-level camera',
-                  },
+                  ...(calibrationMode === 'dual'
+                    ? [
+                        {
+                          value: 'eye-level-camera',
+                          label:
+                            language === 'zh'
+                              ? '平视相机视角'
+                              : 'Eye-level camera',
+                        },
+                      ]
+                    : []),
                   {
                     value: 'screen',
                     label: language === 'zh' ? '聚焦屏幕' : 'Screen',
@@ -1434,6 +1478,10 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
               ])}
               connected={robotReady}
               viewPreset={twinView}
+              controlAvailable={twinControlAvailable}
+              controlUnavailableReason={controlUnavailableReason}
+              controlScreenIds={twinControlScreenIds}
+              onScreenTap={twinScreenTap}
             />
           </div>
         </main>

@@ -1,12 +1,20 @@
-import { Alert, Button, Empty, Spin, Typography } from 'antd';
-import { Box } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Alert, App, Button, Empty, Spin, Tooltip, Typography } from 'antd';
+import { Box, MousePointerClick } from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type {
   TwinBlockedReason,
   TwinSceneSnapshot,
 } from '../../server/twin-types.js';
 import { usePreferences } from '../i18n';
 import {
+  type TwinScreenTap,
   type TwinStage,
   type TwinViewPreset,
   mountTwinStage,
@@ -44,9 +52,20 @@ const REASON_TEXT: Record<TwinBlockedReason, [string, string]> = {
 export function TwinPanel({
   connected,
   viewPreset,
+  controlAvailable = false,
+  controlUnavailableReason,
+  controlScreenIds,
+  onScreenTap,
 }: {
   connected: boolean;
   viewPreset: TwinViewPreset;
+  controlAvailable?: boolean;
+  controlUnavailableReason?: string;
+  controlScreenIds?: ReadonlySet<string>;
+  onScreenTap?: (
+    screenId: string,
+    point: { x: number; y: number },
+  ) => Promise<void>;
 }) {
   const language = usePreferences((state) => state.language);
   const zh = language === 'zh';
@@ -145,7 +164,15 @@ export function TwinPanel({
         </div>
       )}
       {scene?.ready && (
-        <TwinViewport scene={scene} viewPreset={viewPreset} zh={zh} />
+        <TwinViewport
+          scene={scene}
+          viewPreset={viewPreset}
+          zh={zh}
+          controlAvailable={controlAvailable}
+          controlUnavailableReason={controlUnavailableReason}
+          controlScreenIds={controlScreenIds}
+          onScreenTap={onScreenTap}
+        />
       )}
     </section>
   );
@@ -155,22 +182,103 @@ function TwinViewport({
   scene,
   viewPreset,
   zh,
-}: { scene: TwinSceneSnapshot; viewPreset: TwinViewPreset; zh: boolean }) {
+  controlAvailable,
+  controlUnavailableReason,
+  controlScreenIds,
+  onScreenTap,
+}: {
+  scene: TwinSceneSnapshot;
+  viewPreset: TwinViewPreset;
+  zh: boolean;
+  controlAvailable: boolean;
+  controlUnavailableReason?: string;
+  controlScreenIds?: ReadonlySet<string>;
+  onScreenTap?: (
+    screenId: string,
+    point: { x: number; y: number },
+  ) => Promise<void>;
+}) {
+  const { message } = App.useApp();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [stage, setStage] = useState<TwinStage>();
   const [stageError, setStageError] = useState<string>();
   const [progress, setProgress] = useState<{ loaded: number; total: number }>();
+  const [controlEnabled, setControlEnabled] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string>();
   const shownStage = useRef<TwinStage>();
+  const mounted = useRef(true);
+  const controlEnabledRef = useRef(controlEnabled);
+  controlEnabledRef.current = controlEnabled;
+  const actionBusyRef = useRef(actionBusy);
+  actionBusyRef.current = actionBusy;
+  const controlScreenIdsRef = useRef(controlScreenIds);
+  controlScreenIdsRef.current = controlScreenIds;
+  const onScreenTapRef = useRef(onScreenTap);
+  onScreenTapRef.current = onScreenTap;
+  const controlAvailableRef = useRef(controlAvailable);
+  controlAvailableRef.current = controlAvailable;
+  const tapHandler = useRef<(tap: TwinScreenTap) => void>(() => {});
   const canvases = useMemo(
     () => createScreenCanvases(scene.screens),
     [scene.screens],
   );
 
   useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!controlEnabled) setActionError(undefined);
+  }, [controlEnabled]);
+
+  const handleScreenTap = useCallback(
+    (tap: TwinScreenTap) => {
+      if (
+        !controlEnabledRef.current ||
+        !controlAvailableRef.current ||
+        actionBusyRef.current
+      )
+        return;
+      if (!controlScreenIdsRef.current?.has(tap.screenId)) {
+        message.warning(
+          zh
+            ? '该屏幕尚未完成控制准备'
+            : 'This screen is not ready for control',
+        );
+        return;
+      }
+      const action = onScreenTapRef.current;
+      if (!action) return;
+      actionBusyRef.current = true;
+      setActionBusy(true);
+      setActionError(undefined);
+      void action(tap.screenId, tap.point)
+        .catch((failure) => {
+          const text =
+            failure instanceof Error ? failure.message : String(failure);
+          if (mounted.current) setActionError(text);
+          message.error(text);
+        })
+        .finally(() => {
+          actionBusyRef.current = false;
+          if (mounted.current) setActionBusy(false);
+        });
+    },
+    [message, zh],
+  );
+  useEffect(() => {
+    tapHandler.current = handleScreenTap;
+  }, [handleScreenTap]);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas?.parentElement) return;
     let cancelled = false;
-    let mounted: TwinStage | undefined;
+    let mountedStage: TwinStage | undefined;
     mountTwinStage({
       container: canvas.parentElement,
       canvas,
@@ -179,10 +287,11 @@ function TwinViewport({
       onProgress: (loaded, total) => {
         if (!cancelled) setProgress({ loaded, total });
       },
+      onScreenTap: (tap) => tapHandler.current(tap),
     })
       .then((next) => {
         if (cancelled) return next.dispose();
-        mounted = next;
+        mountedStage = next;
         setProgress(undefined);
         setStage(next);
       })
@@ -196,7 +305,7 @@ function TwinViewport({
       });
     return () => {
       cancelled = true;
-      mounted?.dispose();
+      mountedStage?.dispose();
     };
   }, [scene, canvases]);
 
@@ -211,13 +320,82 @@ function TwinViewport({
       shownStage.current = stage;
     }
   }, [viewPreset, stage, ready]);
+  useEffect(() => {
+    stage?.setScreenTapEnabled(controlEnabled && controlAvailable);
+  }, [controlAvailable, controlEnabled, stage]);
+
+  const controlTitle = controlEnabled
+    ? controlAvailable
+      ? zh
+        ? '退出 3D 屏幕控制'
+        : 'Exit 3D screen control'
+      : (controlUnavailableReason ??
+        (zh ? '3D 屏幕控制当前不可用' : '3D screen control is unavailable'))
+    : controlAvailable
+      ? zh
+        ? '开启 3D 屏幕控制后，点击屏幕位置会驱动机械臂执行点击'
+        : 'Enable 3D screen control to tap screen positions with the robot'
+      : (controlUnavailableReason ??
+        (zh ? '3D 屏幕控制当前不可用' : '3D screen control is unavailable'));
 
   return (
-    <div className="twin-stage" aria-busy={!ready && !stageError}>
+    <div
+      className={`twin-stage${controlEnabled ? ' is-controlling' : ''}`}
+      aria-busy={!ready && !stageError}
+    >
       <canvas
         ref={canvasRef}
         style={{ visibility: ready ? 'visible' : 'hidden' }}
       />
+      {ready && (
+        <div className="twin-control">
+          <Tooltip title={controlTitle}>
+            <span className="twin-control-button-wrap">
+              <Button
+                size="small"
+                type={controlEnabled ? 'primary' : 'default'}
+                danger={controlEnabled}
+                icon={<MousePointerClick size={15} />}
+                aria-pressed={controlEnabled}
+                disabled={!controlAvailable && !controlEnabled}
+                loading={actionBusy}
+                onClick={() => setControlEnabled((value) => !value)}
+              >
+                {zh
+                  ? controlEnabled
+                    ? '退出控制'
+                    : '3D 控制'
+                  : controlEnabled
+                    ? 'Exit control'
+                    : '3D control'}
+              </Button>
+            </span>
+          </Tooltip>
+        </div>
+      )}
+      {controlEnabled && (
+        <div
+          className={`twin-control-hint${actionError ? ' is-error' : ''}`}
+          role={actionError ? 'alert' : undefined}
+        >
+          {actionBusy
+            ? zh
+              ? '正在执行点击…'
+              : 'Sending tap…'
+            : actionError
+              ? zh
+                ? `点击失败：${actionError}`
+                : `Tap failed: ${actionError}`
+              : !controlAvailable
+                ? (controlUnavailableReason ??
+                  (zh
+                    ? '3D 屏幕控制当前不可用'
+                    : '3D screen control is unavailable'))
+                : zh
+                  ? '点击屏幕位置执行点击，拖动仍可旋转视角'
+                  : 'Click a screen position to tap; dragging still orbits'}
+        </div>
+      )}
       {!ready && !stageError && (
         <div className="twin-progress">
           {progress

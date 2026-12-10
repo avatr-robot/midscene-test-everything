@@ -40,6 +40,8 @@ it('keeps teaching positions out of the camera mapping preview', () => {
 });
 
 it('does not treat a reference-only legacy teaching as complete', () => {
-  expect(hasCompleteSingleCameraTeaching(true, false)).toBe(false);
-  expect(hasCompleteSingleCameraTeaching(true, true)).toBe(true);
+  expect(hasCompleteSingleCameraTeaching(true, false, false)).toBe(false);
+  expect(hasCompleteSingleCameraTeaching(true, true, false)).toBe(true);
+  expect(hasCompleteSingleCameraTeaching(true, false, true)).toBe(true);
+  expect(hasCompleteSingleCameraTeaching(false, true, true)).toBe(false);
 });

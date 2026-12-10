@@ -1,12 +1,15 @@
+import type { CameraCorrection } from '@midscene/robotics-shared/contracts';
 import { expect, it } from '@rstest/core';
 import {
   type CameraEntry,
+  type CameraScreen,
   calibrationCameraMode,
   cameraForScreenCalibration,
   cameraViewpointAssignments,
   cameraViewpointCandidates,
   cameraViewpointOf,
   cameraViewpointOrDefault,
+  controllableScreenIds,
 } from '../src/ui/cameras';
 
 it('selects calibration mode from the visible color cameras', () => {
@@ -154,4 +157,38 @@ it('opens screen calibration on the overhead camera from any preview', () => {
   expect(cameraForScreenCalibration([cameras[0]], 'eye-level')?.id).toBe(
     'eye-level',
   );
+});
+
+it('collects controllable screens from every running camera', () => {
+  const screen = (id: string, ready = true) => ({
+    id,
+    name: id,
+    correction: {} as CameraCorrection,
+    control: {
+      id,
+      calibrationAccepted: true,
+      pixelWidth: 100,
+      pixelHeight: 200,
+      ready,
+    },
+  });
+  const camera = (
+    id: string,
+    kind: 'color' | 'depth',
+    state: string,
+    screens: CameraScreen[],
+  ) => ({ id, name: id, kind, stream: { state }, screens });
+
+  expect([
+    ...controllableScreenIds([
+      camera('overhead', 'color', 'running', [
+        screen('ready'),
+        screen('not-ready', false),
+        { id: 'unmapped', name: 'unmapped' },
+      ]),
+      camera('side', 'color', 'running', [screen('side-screen')]),
+      camera('depth', 'depth', 'running', [screen('depth-screen')]),
+      camera('stopped', 'color', 'stopped', [screen('stopped-screen')]),
+    ]),
+  ]).toEqual(['ready', 'side-screen']);
 });

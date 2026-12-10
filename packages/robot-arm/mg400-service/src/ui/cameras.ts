@@ -309,6 +309,38 @@ export function cameraScreenNeedsCalibration(screen: CameraScreen) {
   return screen.hasCorrection !== true;
 }
 
+/**
+ * Screen ids that can accept a manual tap right now.
+ *
+ * The twin can display screens from a camera other than the one selected in
+ * the camera stage, so collect them from every running color camera instead of
+ * only the active preview.
+ */
+export function controllableScreenIds<
+  T extends {
+    kind?: CameraKind;
+    stream?: { state: string };
+    screens?: readonly CameraScreen[];
+  },
+>(cameras: readonly T[]) {
+  const ids = new Set<string>();
+  for (const camera of cameras) {
+    if (camera.kind === 'depth' || camera.stream?.state !== 'running') continue;
+    for (const screen of camera.screens ?? []) {
+      const control = screen.control;
+      if (
+        !screen.correction ||
+        !control?.ready ||
+        !control.pixelWidth ||
+        !control.pixelHeight
+      )
+        continue;
+      ids.add(screen.id);
+    }
+  }
+  return ids;
+}
+
 export function selectCameraScreen(
   screens: readonly CameraScreen[],
   preferredIds: readonly (string | undefined)[],
