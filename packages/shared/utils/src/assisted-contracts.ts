@@ -1034,6 +1034,32 @@ export interface CalibrationReferenceGuidance {
   };
 }
 
+/**
+ * Live progress of the single-screen reference search.
+ *
+ * The assisted session owns its own stage and capture state, so the batch
+ * guidance never reaches it. This is the slice the single-screen page needs to
+ * show the same model observation, request clock and overlay the batch page
+ * has. It is transient: the server removes it when the search ends.
+ */
+export interface SingleReferenceProgress {
+  screenId: string;
+  sessionId: string;
+  phase: CalibrationReferencePhase;
+  updatedAt: number;
+  visionRequest: { count: number; startedAt?: number };
+  /** Operator-facing summary returned alongside the structured vision reading. */
+  modelSummary?: {
+    text: string;
+    model: string;
+    at: string;
+    request?: number;
+  };
+  observation?: ReferenceObservationDebug;
+  /** Latest overhead tip check. Null means the model returned no usable point. */
+  overheadTip?: WebPoint | null;
+}
+
 export type CalibrationBatchStage =
   | 'preparing'
   | 'locating-reference'

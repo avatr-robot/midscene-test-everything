@@ -106,6 +106,7 @@ import { useAssistedCalibration } from './hooks/useAssistedCalibration';
 import { useCameraPhoneReadiness } from './hooks/useCameraPhoneReadiness';
 import { useDualCameraScreens } from './hooks/useDualCameraScreens';
 import { usePerspectiveValidity } from './hooks/usePerspectiveValidity';
+import { useSingleReferenceProgress } from './hooks/useSingleReferenceProgress';
 import {
   CalibrationLanguageProvider,
   calibrationErrorText,
@@ -139,6 +140,7 @@ import {
   needsPhoneConnectionBeforeAddScreen,
   selectableScreens,
 } from './screen-selection';
+import { singleReferenceGuidance } from './single-reference-guidance';
 import { TeachingClient } from './teaching-client';
 import { isRequiredPhonePage } from './utils/phone-readiness';
 import './styles.less';
@@ -1334,7 +1336,17 @@ function GuidedContent({
       ];
     },
   );
-  const guidance =
+  /*
+   * The single-screen search keeps its model rounds on a transient server
+   * snapshot; adapt it to the guidance shape so the running status, preview
+   * overlays and legend match the batch page instead of going blank.
+   */
+  const singleProgress = useSingleReferenceProgress(
+    activeId,
+    step === 3 && singleBusy && !switching,
+  );
+  const singleGuidance = singleReferenceGuidance(singleProgress, activeId);
+  const batchGuidance =
     step === 3 &&
     !batchPollError &&
     referenceGuidance?.screenId === activeId &&
@@ -1342,6 +1354,7 @@ function GuidedContent({
     (batchRunning || referenceGuidance.phase === 'failed')
       ? referenceGuidance
       : undefined;
+  const guidance = batchGuidance ?? singleGuidance;
   const showLiveMotion =
     step === 3 &&
     batch?.cameraId === cameraId &&
@@ -1356,8 +1369,8 @@ function GuidedContent({
       ? guidance.phase
       : undefined;
   const showReferenceTargets =
-    showLiveMotion &&
-    guidance &&
+    (showLiveMotion || (step === 3 && !switching && Boolean(singleGuidance))) &&
+    guidance !== undefined &&
     guidance.phase !== 'ready' &&
     guidance.phase !== 'failed';
   const entryPreview = showReferenceTargets
@@ -1444,11 +1457,11 @@ function GuidedContent({
       ? calibrationSamplingTarget(previewSession, overheadCorrection, cameraId)
       : undefined;
   const referenceProgress =
-    guidance &&
-    (guidance.phase !== 'ready' ||
+    batchGuidance &&
+    (batchGuidance.phase !== 'ready' ||
       !previewSession ||
       ['ready', 'locating-reference'].includes(previewSession.stage))
-      ? guidance
+      ? batchGuidance
       : undefined;
   const hideReferenceMarker =
     step === 3 &&
