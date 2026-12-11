@@ -1,4 +1,4 @@
-import { taughtCameraBoundary } from '../application/teaching-constraints.js';
+﻿import { taughtCameraBoundary } from '../application/teaching-constraints.js';
 import type {
   AssistedCalibrationInput,
   AssistedCalibrationState,
@@ -391,11 +391,14 @@ function previewBoundaries(
 function probeOverheadBoundaries(
   correction: CameraCorrection,
   envelope: InstallationEnvelope,
+  overheadCameraId: string,
 ): CalibrationBoundaryOverlay[] {
-  const overhead = envelope.cameras.find(
-    (camera) =>
-      camera.role === 'overhead' && camera.cameraId === envelope.cameraId,
-  );
+  const overhead =
+    envelope.cameras.find((camera) => camera.cameraId === overheadCameraId) ??
+    envelope.cameras.find(
+      (camera) =>
+        camera.role === 'overhead' && camera.cameraId === envelope.cameraId,
+    );
   const homography = overhead?.probeHomography;
   const reference = overhead?.probeReference;
   const { sourceWidth, sourceHeight } = correction;
@@ -410,13 +413,13 @@ function probeOverheadBoundaries(
     )
   )
     return [];
-  // The stored fit reports 0–1000 in each axis. The preview draws raw pixels.
+  // The stored fit reports 0鈥?000 in each axis. The preview draws raw pixels.
   const h = [
     ...homography.slice(0, 3).map((value) => (value * sourceWidth) / 1000),
     ...homography.slice(3, 6).map((value) => (value * sourceHeight) / 1000),
     ...homography.slice(6),
   ];
-  return previewBoundaries(envelope.boundaries, envelope.cameraId).flatMap(
+  return previewBoundaries(envelope.boundaries, overheadCameraId).flatMap(
     (boundary) => {
       const overlay = projectBoundary(h, boundary, reference, true);
       return overlay ? [overlay] : [];
@@ -581,13 +584,32 @@ export function calibrationPreviewPositions(
           boundaries: verifiedProjection?.boundaries,
         }
       : projected;
-    if (requiresLensFit)
-      return preview?.boundaries?.length
-        ? preview
-        : { ...preview, boundaryPreviewDeferred: true };
+    if (requiresLensFit) {
+      if (preview?.boundaries?.length) return preview;
+      // The probe envelope already measures both camera-side limits. Show them
+      // while the refined lens fit is pending instead of hiding every boundary.
+      const probeOverlays =
+        envelope?.fidelity === 'probe'
+          ? probeOverheadBoundaries(correction, envelope, camera.camera.id)
+          : [];
+      const probePrimary = probeOverlays[0];
+      if (probePrimary) {
+        const { start, end, allowed } = probePrimary;
+        return {
+          ...preview,
+          boundaries: probeOverlays,
+          cameraBoundaryLine: { start, end, allowed },
+        };
+      }
+      return { ...preview, boundaryPreviewDeferred: true };
+    }
     if (envelope?.fidelity !== 'probe' || verifiedBoundaryPreviewKey)
       return preview;
-    const overlays = probeOverheadBoundaries(correction, envelope);
+    const overlays = probeOverheadBoundaries(
+      correction,
+      envelope,
+      camera.camera.id,
+    );
     const primary = overlays[0];
     if (!primary) return projected;
     const { start, end, allowed } = primary;

@@ -293,6 +293,8 @@ const calibrationZh: Record<string, string> = {
   'Waiting for the phone calibration page': '等待手机标定页',
   'Pattern match {0}%': '图案匹配 {0}%',
   'Overhead Preview': '俯视预览',
+  'Camera Preview': '相机预览',
+  'Reconnect preview': '重连预览',
   'Eye-level Preview': '平视预览',
   'Dual-camera preview': '双视角预览',
   Live: '实时',

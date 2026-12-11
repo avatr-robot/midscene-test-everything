@@ -14,6 +14,7 @@ import type {
   CalibrationSession,
   InstallationTeaching,
 } from '../src/contracts.js';
+import { RobotArmError } from '../src/contracts.js';
 import { fixture, pose } from './fixtures.js';
 
 type CameraAvoidanceMove = Parameters<typeof avoidCamera>[0]['move'];
@@ -370,6 +371,64 @@ it('tries the closest point along the group edge and stops after four occluded p
     expect(first.x).toBeCloseTo(210, 1);
     expect(first.y).toBeCloseTo(-112);
     expect(f.session.auto?.observationRecorded).toBe(false);
+  } finally {
+    await f.cleanup();
+  }
+});
+it('prefers parking beside the screen group instead of on the camera axis', async () => {
+  const f = await setup();
+  try {
+    f.session.auto!.batchParking = {
+      obstacles: [
+        [
+          { x: 220, y: 0 },
+          { x: 420, y: 0 },
+          { x: 420, y: -100 },
+          { x: 220, y: -100 },
+        ],
+      ],
+      corridor: { minX: 80, maxX: 500, minY: -140, maxY: 0 },
+      complete: true,
+      preferLateralSide: true,
+    };
+    f.host.verifyCameraVisibility = rstest.fn(async () => ({
+      clear: true,
+      checkedAt: new Date().toISOString(),
+      screens: [],
+    }));
+    const state: CameraAvoidanceState = {
+      ...f.session,
+      screenReferences: [
+        { x: 100, y: -50 },
+        { x: 320, y: -50 },
+      ],
+    };
+
+    expect(await avoidCamera(f.host, state, f.ctx)).toBe(true);
+    const selected = f.session.candidate!.observationPose.positionMm;
+    expect(Math.abs(selected.x - 210)).toBeGreaterThan(100);
+  } finally {
+    await f.cleanup();
+  }
+});
+it('tries the next parking candidate when the controller rejects a target without motion', async () => {
+  const f = await setup();
+  try {
+    f.session.auto!.batchParking = { obstacles: [], complete: true };
+    f.host.verifyCameraVisibility = rstest.fn(async () => ({
+      clear: true,
+      checkedAt: new Date().toISOString(),
+      screens: [],
+    }));
+    f.move.mockRejectedValueOnce(
+      new RobotArmError('UNREACHABLE_TARGET', 'unreachable', 409, {
+        motionOccurred: false,
+      }),
+    );
+
+    expect(await avoidCamera(f.host, f.session, f.ctx)).toBe(true);
+    expect(f.move.mock.calls.length).toBeGreaterThan(1);
+    expect(f.session.auto?.observationRecorded).toBe(true);
   } finally {
     await f.cleanup();
   }

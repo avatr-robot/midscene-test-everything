@@ -141,6 +141,7 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
     useState(false);
   const [cameraSettingsError, setCameraSettingsError] = useState<string>();
   const [twinView, setTwinView] = useState<TwinViewPreset>('default');
+  const [twinResetKey, setTwinResetKey] = useState(0);
   const [previewError, setPreviewError] = useState<string>();
   const [previewRevision, setPreviewRevision] = useState(0);
   const [imagingSwitchError, setImagingSwitchError] = useState<string>();
@@ -638,6 +639,7 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
         if (update.depthControls)
           await updateDepthControls(selectedId, update.depthControls);
         setPreviewRevision((value) => value + 1);
+        setTwinResetKey((value) => value + 1);
         await refresh(false);
         setCameraSettingsOpen(false);
       } catch (error) {
@@ -1224,6 +1226,7 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                   onChanged={async (view) => {
                     setCameraView(view);
                     setPreviewRevision((n) => n + 1);
+                    setTwinResetKey((n) => n + 1);
                     await refresh(false);
                   }}
                 />
@@ -1527,12 +1530,14 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
               key={JSON.stringify([
                 setupSession,
                 previewRevision,
+                twinResetKey,
                 cameras
                   .filter((entry) => entry.stream?.state === 'running')
                   .map(({ id, label }) => [id, label]),
               ])}
               connected={robotReady}
               viewPreset={twinView}
+              resetKey={twinResetKey}
               controlAvailable={twinControlAvailable}
               controlUnavailableReason={controlUnavailableReason}
               controlScreenIds={twinControlScreenIds}

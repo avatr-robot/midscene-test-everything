@@ -28,7 +28,10 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { focusEyeLevelCamera } from '../../../cameras';
+import {
+  focusEyeLevelCamera,
+  isTransientCameraRequestError,
+} from '../../../cameras';
 import {
   loadBackupVlmModelSettings,
   loadVlmModelSettings,
@@ -412,6 +415,47 @@ export const CalibrationBatchPanel = forwardRef<
   latest.current = currentContext;
   const signature = useRef('');
   const mounted = useRef(true);
+  const landingRetries = useRef<{ batchId: string; count: number }>({
+    batchId: '',
+    count: 0,
+  });
+  useEffect(() => {
+    const item = batch?.items[batch.currentIndex];
+    if (
+      !batch ||
+      batch.status !== 'waiting' ||
+      !batch.postponeBoundary ||
+      item?.status !== 'awaiting-placement' ||
+      item.placementFallback !== 'reference'
+    )
+      return;
+    if (landingRetries.current.batchId !== batch.id)
+      landingRetries.current = { batchId: batch.id, count: 0 };
+    if (landingRetries.current.count >= 2) return;
+    landingRetries.current.count += 1;
+    void api
+      .calibrationBatchCommand(
+        batch.id,
+        { action: 'retry', revision: batch.revision },
+        batch.automaticReference ? loadVlmModelSettings() : undefined,
+      )
+      .then((next) => {
+        if (mounted.current) applyBatch(next);
+      })
+      .catch((cause) => {
+        if (mounted.current) setError(describeCause(cause));
+      });
+  }, [
+    api,
+    applyBatch,
+    batch?.automaticReference,
+    batch?.currentIndex,
+    batch?.id,
+    batch?.items,
+    batch?.postponeBoundary,
+    batch?.revision,
+    batch?.status,
+  ]);
   const focusedCamera = useRef<string>();
   const busyBatch = active(batch) || debugging;
   const completedPostCalibrationBoundary =
@@ -486,10 +530,10 @@ export const CalibrationBatchPanel = forwardRef<
     focusedCamera.current = cameraId;
     void focusEyeLevelCamera(cameraId, focusScreenId, true).catch((cause) => {
       if (focusedCamera.current === cameraId) focusedCamera.current = undefined;
-      if (!disposed)
-        setError(
-          t('Eye-level focus adjustment failed: {0}', [describeCause(cause)]),
-        );
+      if (disposed || isTransientCameraRequestError(cause)) return;
+      setError(
+        t('Eye-level focus adjustment failed: {0}', [describeCause(cause)]),
+      );
     });
     return () => {
       disposed = true;

@@ -6,6 +6,21 @@ export interface TwinCameraSourceIdentity {
   label?: string | null;
 }
 
+/** A probe envelope's camera entry for the active side camera. */
+export function envelopeSideCamera<
+  T extends { role: string; cameraId?: string },
+>(envelope: { cameras?: readonly T[] }, sideCameraId: string): T | undefined {
+  const cameras = envelope.cameras ?? [];
+  return (
+    cameras.find(
+      (entry) => entry.role === 'side' && entry.cameraId === sideCameraId,
+    ) ??
+    // Roles can be re-assigned after the probe; the per-camera homography
+    // still belongs to that physical camera.
+    cameras.find((entry) => entry.cameraId === sideCameraId)
+  );
+}
+
 /**
  * Pick the camera whose calibrated screens the twin should draw.
  *

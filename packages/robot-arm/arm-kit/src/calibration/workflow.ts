@@ -6571,7 +6571,7 @@ export class CalibrationWorkflow {
   phoneObservation() {
     return this.phone.update ? structuredClone(this.phone.update) : undefined;
   }
-  async acceptAutomatically() {
+  async acceptAutomatically(options: { allowMissingTeaching?: boolean } = {}) {
     const state = this.status();
     const c = state?.calibration;
     const evidence = c?.auto?.evidence;
@@ -6630,7 +6630,8 @@ export class CalibrationWorkflow {
       ].every(Boolean)
     )
       reasons.push('Complete both boundary verification groups');
-    if (!this.setup().teaching) reasons.push('Installation teaching changed');
+    if (!this.setup().teaching && !options.allowMissingTeaching)
+      reasons.push('Installation teaching changed');
     if (reasons.length) return { accepted: false, reasons };
     const revision = this.attemptRevision;
     const stopRevision = this.runtime.stopRevision;

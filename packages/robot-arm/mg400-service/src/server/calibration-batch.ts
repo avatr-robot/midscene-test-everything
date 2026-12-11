@@ -1338,6 +1338,7 @@ export class CalibrationBatch {
         obstacles,
         estimatedObstacles,
         complete: obstacles.length === otherScreens.length,
+        preferLateralSide: true,
         corridor: confirmedCorridor?.corridor,
         corridorTravelTipZMm: confirmedCorridor?.travelTipZMm,
       },
@@ -5112,7 +5113,12 @@ export class CalibrationBatch {
                   !checkedAcceptance
                 ) {
                   checkedAcceptance = true;
-                  const result = await host.service.acceptAutomatically();
+                  const result = await host.service.acceptAutomatically({
+                    // A postponed-boundary dual-camera batch derives its teaching
+                    // after the screen pass; do not block each screen on that
+                    // transient absence.
+                    allowMissingTeaching: state.postponeBoundary === true,
+                  });
                   if (result.accepted) continue;
                   await this.update(() => {
                     row.note = result.reasons.join(' · ');

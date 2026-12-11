@@ -1179,6 +1179,8 @@ export interface CalibrationSession extends ProfileBinding {
       obstacles: Array<Array<Pick<Vector3, 'x' | 'y'>>>;
       estimatedObstacles?: Array<Array<Pick<Vector3, 'x' | 'y'>>>;
       complete: boolean;
+      /** Prefer a parking point beside the screen group instead of on the camera axis. */
+      preferLateralSide?: boolean;
       /** Additional tip clearance for moving through the confirmed corridor. */
       corridorTravelTipZMm?: number;
       corridor?: NonNullable<
