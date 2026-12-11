@@ -8,7 +8,6 @@ import {
   calibrationPreviewPositions,
   projectPreviewPositions,
   sidePreviewPositions,
-  teachingHasCameraBoundary,
 } from '../src/calibration-server/preview-positions.js';
 import type { CameraSession } from '../src/camera/session.js';
 import type { CameraCorrection } from '../src/contracts.js';
@@ -67,22 +66,6 @@ const stripBoundaries: PreviewBoundary[] = [
     normal: { x: 1, y: 0 },
   },
 ];
-
-it('keeps the taught boundary as the durable completion signal', () => {
-  expect(teachingHasCameraBoundary(undefined)).toBe(false);
-  expect(
-    teachingHasCameraBoundary({ poses: { reference: pose(10, 20, 30) } }),
-  ).toBe(false);
-  expect(
-    teachingHasCameraBoundary({
-      poses: {
-        reference: pose(10, 20, 30),
-        cameraBoundary: pose(10, 40, 30),
-        cameraBoundaryEnd: pose(60, 40, 30),
-      },
-    }),
-  ).toBe(true);
-});
 
 it('uses the perspective centre only for a recorded reference before fitting', () => {
   const trapezoid = {

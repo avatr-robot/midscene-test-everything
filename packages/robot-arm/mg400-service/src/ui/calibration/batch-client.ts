@@ -32,13 +32,14 @@ export class BatchClient {
     cameraId: string,
     firstScreenId?: string,
     signal?: AbortSignal,
+    postponeBoundary = true,
   ) {
     return this.request<CalibrationBatchPlan>(
       'plan',
       {
         cameraId,
         ...(firstScreenId ? { firstScreenId } : {}),
-        postponeBoundary: true,
+        postponeBoundary,
       },
       signal,
     );
@@ -98,15 +99,15 @@ export class BatchClient {
     cameraId: string;
     planVersion: string;
     firstScreenId?: string;
-    postponeBoundary: true;
-    routeClearConfirmed: true;
-    auto: true;
+    postponeBoundary?: boolean;
+    routeClearConfirmed?: true;
+    auto?: true;
     horizontalConfirmed: true;
     compliantSetupConfirmed?: true;
     samplingMode?: CalibrationBatchSamplingMode;
     acceptance?: 'manual';
     drawLogo?: boolean;
-    referenceModel: VlmModelSettings;
+    referenceModel?: VlmModelSettings;
     referenceBackupModel?: VlmModelSettings;
     startWithBackup?: boolean;
   }) {

@@ -642,6 +642,9 @@ const calibrationZh: Record<string, string> = {
   'Calibrate {0}': '标定 {0}',
   'Calibrate multiple screens': '批量标定',
   'More options': '更多选项',
+  'Single-screen calibration': '单屏标定',
+  'Calibrating screens one by one does not create a shared safe position. Cross-screen actions need a confirmed transfer route; use Calibrate multiple screens to share one safe position.':
+    '逐屏单独标定不会生成共享安全位，跨屏操作前需要单独确认转移路径。建议使用「批量标定」为多块屏幕记录共享安全位。',
   'Cancel Calibration': '取消本次标定',
   'Cancel Positioning': '取消位置记录',
   'Press Depth': '按压深度',

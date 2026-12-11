@@ -67,10 +67,7 @@ import {
 import { createCalibrationHandler } from './handler.js';
 
 import { PhoneSocketServer } from './phone-socket.js';
-import {
-  calibrationPreviewPositions,
-  teachingHasCameraBoundary,
-} from './preview-positions.js';
+import { calibrationPreviewPositions } from './preview-positions.js';
 
 const REFERENCE_REPORT_MAX_AGE_MS = 3 * CALIBRATION_PHONE_POLICY.heartbeatMs;
 const CALIBRATION_EVENT_INTERVAL_MS = 100;
@@ -1177,14 +1174,12 @@ export class CalibrationHost {
     const correction = camera.getCorrection();
     const saved = arm.profileStore.deviceBinding(deviceId);
     const { selection, teaching, mapping } = this.service.setup();
-    const cameraBoundaryTaught = teachingHasCameraBoundary(teaching);
     return {
       deviceId,
       capabilities: arm.describeCapabilities(),
       armState: state,
       input: this.input,
       installationTaught: Boolean(teaching),
-      cameraBoundaryTaught,
       mappingReady: Boolean(mapping),
       correctionOutput: this.autoOutputSize(),
       // The exact rectangle the live corrected stream uses. Without a saved

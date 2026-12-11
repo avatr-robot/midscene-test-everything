@@ -172,7 +172,6 @@ it('prepares first-time measured setup without inventing tool geometry or replac
     const teachingInput = restored.input!;
     const teachingRobot = f.store.getRobot(teachingInput.robotProfileId);
     const teachingTool = f.store.getTool(teachingInput.toolProfileId);
-    expect(restored.cameraBoundaryTaught).toBe(false);
     const reference = {
       frame: 'base' as const,
       positionMm: { x: 10, y: 20, z: 30 },
@@ -201,7 +200,6 @@ it('prepares first-time measured setup without inventing tool geometry or replac
       cameraBoundary: { point: { x: 10, y: 60 }, normal: { x: 0, y: 1 } },
       corridorConfirmed: true,
     });
-    expect((await reopened.configuration()).cameraBoundaryTaught).toBe(true);
     await f.store.saveInstallationTeaching({
       id: 'reference-only-teaching',
       robotProfileId: teachingRobot.id,
@@ -214,7 +212,6 @@ it('prepares first-time measured setup without inventing tool geometry or replac
       poses: { reference },
       corridorConfirmed: true,
     });
-    expect((await reopened.configuration()).cameraBoundaryTaught).toBe(false);
     await reopened.close();
 
     await f.store.saveScreenTarget({

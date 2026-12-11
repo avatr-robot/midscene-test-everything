@@ -293,6 +293,8 @@ export const CalibrationBatchPanel = forwardRef<
   {
     api: RobotArmApi;
     cameraId?: string;
+    /** Dual-camera batches verify a VLM reference model before starting. */
+    dualCameraMode: boolean;
     /** Screen selected in the workspace; it becomes the first batch screen. */
     firstScreenId?: string;
     /** Screens of the selected camera, already fetched by the workspace. */
@@ -324,6 +326,7 @@ export const CalibrationBatchPanel = forwardRef<
   {
     api,
     cameraId,
+    dualCameraMode,
     firstScreenId,
     screens,
     screenStatesBatchId,
@@ -524,11 +527,12 @@ export const CalibrationBatchPanel = forwardRef<
       try {
         const next = await api.calibrationBatchPlan(
           cameraId,
-          firstScreenId,
+          dualCameraMode ? firstScreenId : undefined,
           request.signal,
+          dualCameraMode,
         );
         if (!current()) return;
-        if (!next.postponeBoundary)
+        if (dualCameraMode && !next.postponeBoundary)
           throw new Error(t('The requested batch plan is unavailable.'));
         setReview({ plan: next, api, firstScreenId });
         setConfirmedPlan(undefined);
@@ -546,6 +550,7 @@ export const CalibrationBatchPanel = forwardRef<
     working,
     busyBatch,
     cameraId,
+    dualCameraMode,
     firstScreenId,
   ]);
   const closePlan = () => {
@@ -571,66 +576,81 @@ export const CalibrationBatchPanel = forwardRef<
         throw new Error(
           t('Review the calibration plan again before starting.'),
         );
-      const referenceModel = loadVlmModelSettings();
-      if (!referenceModel)
-        throw new Error(t('Complete the VLM model settings first.'));
-      const backup = loadBackupVlmModelSettings();
+      let referenceModel: ReturnType<typeof loadVlmModelSettings> = undefined;
+      let backup: ReturnType<typeof loadBackupVlmModelSettings> = undefined;
+      let checked:
+        | Awaited<ReturnType<RobotArmApi['checkReferenceModel']>>
+        | undefined;
+      let backupReady = false;
+      let usingBackup = false;
       const abort = new AbortController();
       preflight.current = abort;
       try {
-        const checked = await api.checkReferenceModel(
-          referenceModel,
-          backup,
-          abort.signal,
-        );
-        if (
-          abort.signal.aborted ||
-          !mounted.current ||
-          latest.current.api !== api ||
-          latest.current.cameraId !== cameraId ||
-          latest.current.firstScreenId !== firstScreenId ||
-          latest.current.disabled
-        )
-          return;
-        if (!checked.ok)
-          throw new Error(
-            t(
-              'Both models failed their checks. Primary model {0} Backup model {1}',
-              [
-                calibrationErrorText(checked.primaryError),
+        if (dualCameraMode) {
+          referenceModel = loadVlmModelSettings();
+          if (!referenceModel)
+            throw new Error(t('Complete the VLM model settings first.'));
+          backup = loadBackupVlmModelSettings();
+          checked = await api.checkReferenceModel(
+            referenceModel,
+            backup,
+            abort.signal,
+          );
+          if (
+            abort.signal.aborted ||
+            !mounted.current ||
+            latest.current.api !== api ||
+            latest.current.cameraId !== cameraId ||
+            latest.current.firstScreenId !== firstScreenId ||
+            latest.current.disabled
+          )
+            return;
+          if (!checked.ok)
+            throw new Error(
+              t(
+                'Both models failed their checks. Primary model {0} Backup model {1}',
+                [
+                  calibrationErrorText(checked.primaryError),
+                  calibrationErrorText(checked.backupError),
+                ],
+              ),
+            );
+          if (checked.backupError)
+            void message.warning(
+              t('Backup model unavailable for this batch. {0}', [
                 calibrationErrorText(checked.backupError),
-              ],
-            ),
-          );
-        if (checked.backupError)
-          void message.warning(
-            t('Backup model unavailable for this batch. {0}', [
-              calibrationErrorText(checked.backupError),
-            ]),
-          );
-        if (checked.usingBackup)
-          void message.info(
-            t(
-              'The primary model failed its check. Starting with the backup model.',
-            ),
-          );
+              ]),
+            );
+          if (checked.usingBackup)
+            void message.info(
+              t(
+                'The primary model failed its check. Starting with the backup model.',
+              ),
+            );
+          backupReady = Boolean(checked.backupReady);
+          usingBackup = Boolean(checked.usingBackup);
+        }
         submittingStart.current = true;
         setIsSubmittingStart(true);
         speakCalibration('batchNext', 2);
         await api.startCalibrationBatch({
           planVersion: plan.version,
           cameraId,
-          firstScreenId,
-          postponeBoundary: true,
-          routeClearConfirmed: true,
-          auto: true,
+          auto: true as const,
           horizontalConfirmed: true,
           compliantSetupConfirmed: true,
-          samplingMode: 'slide',
+          samplingMode: 'slide' as const,
+          postponeBoundary: dualCameraMode,
           drawLogo,
-          referenceModel,
-          referenceBackupModel: checked.backupReady ? backup : undefined,
-          startWithBackup: checked.usingBackup,
+          ...(dualCameraMode
+            ? {
+                firstScreenId,
+                routeClearConfirmed: true,
+                referenceModel,
+                referenceBackupModel: backupReady ? backup : undefined,
+                startWithBackup: usingBackup,
+              }
+            : {}),
           ...(manualAcceptance ? { acceptance: 'manual' as const } : {}),
         });
         setReview(undefined);
@@ -719,7 +739,9 @@ export const CalibrationBatchPanel = forwardRef<
   const refreshingCompletedScreens =
     showCompleted && screenStatesBatchId !== batch?.id;
   const canChooseFirstScreen = Boolean(selectableScreenIds?.length);
-  const modelConfigured = Boolean(plan && loadVlmModelSettings());
+  const modelConfigured = dualCameraMode
+    ? Boolean(plan && loadVlmModelSettings())
+    : Boolean(plan);
   const mappingRequiredIds = new Set(
     screens
       .filter(({ status }) => status === 'mapping-required')

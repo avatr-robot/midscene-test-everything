@@ -60,21 +60,8 @@ export interface PreviewBoundary {
 }
 
 /**
- * Both camera-side points were taught by hand.
- *
- * The projected boundary line can disappear when the camera correction has
- * moved on, so the durable teaching record is what proves a single-camera
- * teaching is complete.
+ * How far along the boundary line the two image samples sit.
  */
-export function teachingHasCameraBoundary(
-  teaching: Pick<InstallationTeaching, 'poses'> | undefined,
-): boolean {
-  return Boolean(
-    teaching?.poses.cameraBoundary && teaching.poses.cameraBoundaryEnd,
-  );
-}
-
-/** How far along the boundary line the two image samples sit. */
 const BOUNDARY_LINE_SAMPLE_MM = 50;
 /** How far the allowed-side sample sits from the line; mirrors the overhead. */
 const BOUNDARY_ALLOWED_SAMPLE_MM = 20;

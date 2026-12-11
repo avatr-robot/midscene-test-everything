@@ -30,6 +30,7 @@ import {
   App,
   Button,
   ConfigProvider,
+  Dropdown,
   Modal,
   Popconfirm,
   Select,
@@ -72,7 +73,6 @@ import { CorrectedPreview } from './CorrectedPreview';
 import { BatchClient } from './batch-client';
 import {
   calibrationNavigationSteps,
-  hasCompleteSingleCameraTeaching,
   showsTeachingPositions,
   stepAfterCameraMapping,
 } from './calibration-flow';
@@ -376,12 +376,7 @@ function GuidedContent({
   const camera =
     loadedConfig?.camera.id === cameraId ? loadedConfig.camera : undefined;
   const singleCameraTeachingReady =
-    !dualCameraMode &&
-    hasCompleteSingleCameraTeaching(
-      config?.installationTaught,
-      Boolean(config?.previewPositions?.cameraBoundaryLine),
-      config?.cameraBoundaryTaught,
-    );
+    !dualCameraMode && Boolean(config?.installationTaught);
   const flow = useRef<HTMLDivElement>(null);
   const footerShell = useRef<HTMLElement>(null);
   const previousHeight = useRef({ flow: 0, footer: 0 });
@@ -781,12 +776,7 @@ function GuidedContent({
           setStep(1);
         } else {
           const teachingReady =
-            dualCameraMode ||
-            hasCompleteSingleCameraTeaching(
-              next.installationTaught,
-              Boolean(next.previewPositions?.cameraBoundaryLine),
-              next.cameraBoundaryTaught,
-            );
+            dualCameraMode || Boolean(next.installationTaught);
           setStep(stepAfterCameraMapping(cameraMode, teachingReady));
         }
       }
@@ -816,14 +806,7 @@ function GuidedContent({
       )
         setStep(3);
       else if (currentStep.current === 3) {
-        if (
-          !dualCameraMode &&
-          !hasCompleteSingleCameraTeaching(
-            next.installationTaught,
-            Boolean(next.previewPositions?.cameraBoundaryLine),
-            next.cameraBoundaryTaught,
-          )
-        ) {
+        if (!dualCameraMode && !next.installationTaught) {
           setStep(2);
         } else {
           const hasUsableCorrection =
@@ -1816,12 +1799,7 @@ function GuidedContent({
       setStep(
         stepAfterCameraMapping(
           cameraMode,
-          dualCameraMode ||
-            hasCompleteSingleCameraTeaching(
-              config.installationTaught,
-              Boolean(config.previewPositions?.cameraBoundaryLine),
-              config.cameraBoundaryTaught,
-            ),
+          dualCameraMode || Boolean(config.installationTaught),
         ),
       );
       return;
@@ -2078,8 +2056,7 @@ function GuidedContent({
     soleScreen,
   });
   const showBatchPanel =
-    step === 3 &&
-    (batchActive || (dualCameraMode && Boolean(camera) && !soleScreen));
+    step === 3 && Boolean(camera) && (!soleScreen || batchActive);
   const selectFromScreenList =
     showBatchPanel &&
     canChooseScreen &&
@@ -2209,13 +2186,14 @@ function GuidedContent({
       )}
     </>
   );
-  const batchAction = dualCameraMode && multipleScreens && (
+  const batchAction = multipleScreens && (
     <Button
       type={finishIsPrimary || batchNeedsAttention ? 'default' : 'primary'}
       disabled={
         closing ||
         !config?.ready ||
         !hasCorrection ||
+        (!dualCameraMode && !config?.installationTaught) ||
         outlineBlocked ||
         controller.busy ||
         singleBusy ||
@@ -2227,12 +2205,31 @@ function GuidedContent({
     </Button>
   );
   const singleActionDisabled =
-    logoDrawingBusy || !config?.ready || !hasCorrection || singleQueued;
+    logoDrawingBusy ||
+    !config?.ready ||
+    !hasCorrection ||
+    (!dualCameraMode && !config?.installationTaught) ||
+    singleQueued;
   const singleActionLabel = t('Calibrate {0}', [selected?.name ?? selectedId]);
   const openSingleCalibration = () => {
-    if (outlineBlocked || !controller.setup.mapping)
-      void checkCameraBeforeCalibration();
-    else void startSingle().catch((cause) => setError(String(cause)));
+    const start = () => {
+      if (outlineBlocked || !controller.setup.mapping)
+        void checkCameraBeforeCalibration();
+      else void startSingle().catch((cause) => setError(String(cause)));
+    };
+    if (!dualCameraMode && multipleScreens) {
+      modal.confirm({
+        title: t('Single-screen calibration'),
+        content: t(
+          'Calibrating screens one by one does not create a shared safe position. Cross-screen actions need a confirmed transfer route; use Calibrate multiple screens to share one safe position.',
+        ),
+        okText: t('Continue Calibration'),
+        cancelText: t('Cancel'),
+        onOk: start,
+      });
+      return;
+    }
+    start();
   };
   const overheadPreviewSrc = rawCameraPreviewUrl(cameraId, 'guided-preview');
   const eyeLevelPreviewSrc =
@@ -2525,6 +2522,11 @@ function GuidedContent({
                   onChange={chooseScreen}
                 />
               )}
+              {step === 3 &&
+                !batchActive &&
+                !runningLayout &&
+                (!dualCameraMode || soleScreen) &&
+                logoOption}
               {showBatchPanel && (
                 <div
                   className="guided-batch-panel-slot"
@@ -2534,6 +2536,7 @@ function GuidedContent({
                     ref={batchPanel}
                     api={batchClient}
                     cameraId={cameraId}
+                    dualCameraMode={dualCameraMode}
                     firstScreenId={selectedId}
                     screens={states}
                     screenStatesBatchId={screenStatesBatchId}
@@ -2553,7 +2556,7 @@ function GuidedContent({
                       runningLayout && batchRunning ? batchActionTarget : null
                     }
                     drawLogo={drawLogo}
-                    calibrationOptions={logoOption}
+                    calibrationOptions={dualCameraMode ? logoOption : undefined}
                     debugDrawing={debugDrawing}
                     dragMode={Boolean(config?.armState?.state.dragMode)}
                     disabled={
@@ -2601,16 +2604,13 @@ function GuidedContent({
               )}
               {step === 3 &&
                 camera &&
-                (!dualCameraMode || soleScreen) &&
+                soleScreen &&
                 !batchActive &&
                 !runningLayout && (
-                  <>
-                    {logoOption}
-                    <details>
-                      <summary>{t('More options')}</summary>
-                      {debugDrawing}
-                    </details>
-                  </>
+                  <details>
+                    <summary>{t('More options')}</summary>
+                    {debugDrawing}
+                  </details>
                 )}
               {batchRunning ? null : !config ? (
                 !loadError && <Spin />
@@ -2804,14 +2804,7 @@ function GuidedContent({
                               : stepAfterCameraMapping(
                                   cameraMode,
                                   dualCameraMode ||
-                                    hasCompleteSingleCameraTeaching(
-                                      config.installationTaught,
-                                      Boolean(
-                                        config.previewPositions
-                                          ?.cameraBoundaryLine,
-                                      ),
-                                      config.cameraBoundaryTaught,
-                                    ),
+                                    Boolean(config.installationTaught),
                                 ),
                           )
                         }
@@ -2949,7 +2942,29 @@ function GuidedContent({
                           >
                             {t('Previous Step')}
                           </Button>
-                          {dualCameraMode && multipleScreens ? (
+                          {!dualCameraMode && multipleScreens ? (
+                            <>
+                              {batchAction}
+                              <Dropdown
+                                trigger={['click']}
+                                disabled={singleQueued}
+                                menu={{
+                                  items: [
+                                    {
+                                      key: 'single',
+                                      label: singleActionLabel,
+                                      disabled: singleActionDisabled,
+                                      onClick: openSingleCalibration,
+                                    },
+                                  ],
+                                }}
+                              >
+                                <Button loading={singleQueued}>
+                                  {t('More options')}
+                                </Button>
+                              </Dropdown>
+                            </>
+                          ) : dualCameraMode && multipleScreens ? (
                             <>
                               <Button
                                 loading={singleQueued}
