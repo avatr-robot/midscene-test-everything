@@ -1277,6 +1277,78 @@ export class CameraImagingController {
     };
   }
 
+  /**
+   * Give every hardware control back and forget the saved imaging state.
+   *
+   * Clearing a perspective invalidates everything imaging was tuned against, so
+   * nothing may survive that a later calibration could silently reuse: the
+   * eye-level focus lock, the marker-focus handoff and the per-screen exposure
+   * profiles all go, and the camera returns to the controls it had before
+   * calibration (or to automatic control when no baseline was recorded).
+   */
+  releaseControls(): Promise<void> {
+    return this.enqueue(() => this.releaseControlsUnlocked());
+  }
+
+  private async releaseControlsUnlocked(): Promise<void> {
+    this.stopMonitor();
+    this.applied = false;
+    this.adjusting = false;
+    this.extremeDirection = undefined;
+    this.extremeCount = 0;
+    this.darkModeUntil = 0;
+    this.activeScreenId = undefined;
+    this.screenErrors.clear();
+    this.calibratingScreens.clear();
+    this.pendingCalibrations.clear();
+    const pendingFocus = this.pendingMarkerFocus?.original;
+    this.pendingMarkerFocus = undefined;
+    let released = true;
+    try {
+      const controls = await this.getControls();
+      if (controls) {
+        const original = this.stored?.original ?? {};
+        released = await this.restoreControls(controls, original);
+        const current = await controls.read();
+        const covered = new Set(Object.keys(original));
+        // A baseline recorded before a control existed must not leave it in the
+        // manual mode calibration put it in.
+        if (!covered.has('focus')) {
+          if (pendingFocus) {
+            await controls.set('focus', pendingFocus.value, pendingFocus.mode);
+          } else if (current.focus?.supportsAuto) {
+            await controls.set('focus', current.focus.value, 'auto');
+          }
+        }
+        if (!covered.has('exposure') && current.exposure?.supportsAuto)
+          await controls.set('exposure', current.exposure.value, 'auto');
+        if (!covered.has('whiteBalance') && current.whiteBalance?.supportsAuto)
+          await controls.set(
+            'whiteBalance',
+            current.whiteBalance.value,
+            'auto',
+          );
+      }
+    } catch {
+      released = false;
+    }
+    this.stored = undefined;
+    await rm(cameraImagingFile(this.directory, this.camera.id), {
+      force: true,
+    }).catch(() => undefined);
+    this.statusValue = released
+      ? {
+          state: 'released',
+          message: 'Camera controls are released',
+          updatedAt: Date.now(),
+        }
+      : {
+          state: 'error',
+          message: 'Could not restore every camera control',
+          updatedAt: Date.now(),
+        };
+  }
+
   async clearPerspectiveBinding(screenId?: string): Promise<void> {
     await this.clearScreenBinding(screenId ?? this.camera.id);
   }

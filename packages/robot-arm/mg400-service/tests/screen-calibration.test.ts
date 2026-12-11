@@ -58,6 +58,7 @@ async function fixture({ screens = true }: { screens?: boolean } = {}) {
     release: async () => {},
     clearPerspective: async (_id: string, screenId?: string) =>
       (screenId ? scoped.get(screenId) : root)?.clearPerspective(),
+    releaseAllImaging: async () => {},
     close: async () => {},
   } as unknown as CameraSessionManager;
   const pairings = new PhonePairings(join(directory, 'pairings.json'));
@@ -511,6 +512,20 @@ it('keeps installation teaching when clearing a dual-camera perspective', async 
       cameraId: 'cam',
     }),
   ).toBeDefined();
+});
+it('releases every camera parameter when clearing perspectives', async () => {
+  const f = await fixture();
+  await f.connect();
+  const release = rstest.spyOn(f.devices.cameras, 'releaseAllImaging');
+
+  await f.service.pageAction({
+    action: 'clear-perspectives',
+    cameraId: 'cam',
+  });
+
+  // The eye-level focus lock lives on the other camera, so the clear has to
+  // release every camera, not only the one that owns the screens.
+  expect(release).toHaveBeenCalledTimes(1);
 });
 it('keeps unselected screen perspectives when clearing only online screens', async () => {
   const f = await fixture();

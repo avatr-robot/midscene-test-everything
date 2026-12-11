@@ -1891,6 +1891,10 @@ export class ScreenCalibration {
         await entry?.camera.clearPerspective();
         await this.devices.cameras.clearPerspective(cameraId, target.id);
       }
+      // The correction these parameters were tuned against is gone, so release
+      // every camera instead of only the screen camera. The eye-level focus
+      // lock lives on its own camera and would otherwise stay locked forever.
+      await this.devices.cameras.releaseAllImaging();
       if (!requested && input.resetInstallationTeaching)
         await this.store.clearInstallationTeaching({
           cameraId,
