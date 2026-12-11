@@ -21,11 +21,13 @@ export function DeviceTransfer({
   cameras,
   initialTargetId,
   onClose,
+  onVerified,
 }: {
   id: string;
   cameras: CameraEntry[];
   initialTargetId?: string;
   onClose(): void;
+  onVerified?(targetId: string): void;
 }) {
   const t = useT();
   const [useStore] = useState(() => createTransferStore(id));
@@ -50,6 +52,20 @@ export function DeviceTransfer({
   const route = state.source?.routes.find(
     (entry) => entry.toCalibrationId === state.target?.calibration.id,
   );
+  const verify = async () => {
+    await state.verify();
+    const next = useStore.getState();
+    const verified = Boolean(
+      !next.error &&
+        next.target &&
+        next.source?.routes.some(
+          (entry) =>
+            entry.toCalibrationId === next.target?.calibration.id &&
+            entry.status === 'verified',
+        ),
+    );
+    if (verified && next.targetId) onVerified?.(next.targetId);
+  };
   const knownErrors: Record<string, Parameters<typeof t>[0]> = {
     CALIBRATION_REQUIRED: 'transferNeedsCalibration',
     EXECUTION_CONTEXT_CHANGED: 'transferNeedsReload',
@@ -100,7 +116,7 @@ export function DeviceTransfer({
               state.loading ||
               !state.confirmed
             }
-            onClick={() => void state.verify()}
+            onClick={() => void verify()}
           >
             {t('transferVerify')}
           </Button>

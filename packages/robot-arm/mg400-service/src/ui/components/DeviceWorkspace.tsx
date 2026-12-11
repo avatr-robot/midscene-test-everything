@@ -124,6 +124,12 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
   }>();
   const [wizardScreen, setWizardScreen] = useState<string>();
   const [transferId, setTransferId] = useState<string>();
+  const [transferInitialTargetId, setTransferInitialTargetId] =
+    useState<string>();
+  const pendingTwinTap = useRef<{
+    screenId: string;
+    point: { x: number; y: number };
+  }>();
   const [preferredView, setCameraView] = useState<CameraView>('raw');
   const [depthViewMode, setDepthViewMode] = useState<'2d' | '3d'>('2d');
   const [depthFusionEnabled, setDepthFusionEnabled] = useState(false);
@@ -190,6 +196,8 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
   useEffect(() => {
     setSettingsOpen(false);
     setTransferId(undefined);
+    setTransferInitialTargetId(undefined);
+    pendingTwinTap.current = undefined;
     setWizardScreen(undefined);
     setWizard(undefined);
     setPausedCamera(undefined);
@@ -266,6 +274,12 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
   const transferTargets = cameras.flatMap((camera) =>
     camera.stream?.state === 'running' ? (camera.screens ?? []) : [],
   );
+  const activeTransferScreen = control?.activeCalibrationId
+    ? transferTargets.find(
+        (screen) =>
+          screen.control?.calibrationId === control.activeCalibrationId,
+      )
+    : undefined;
   const activeScreen = depthCamera
     ? undefined
     : (selectCameraScreen(availableScreens, [
@@ -568,11 +582,52 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
   }, [check, refresh]);
   const twinScreenTap = useCallback(
     async (screenId: string, point: { x: number; y: number }) => {
-      await performScreenAction(screenId, { type: 'tap', point });
-      await refreshAfterControl();
+      try {
+        await performScreenAction(screenId, { type: 'tap', point });
+        await refreshAfterControl();
+      } catch (failure) {
+        const code =
+          failure && typeof failure === 'object' && 'code' in failure
+            ? String(failure.code)
+            : undefined;
+        if (
+          code === 'TRANSFER_REQUIRED' &&
+          activeTransferScreen &&
+          activeTransferScreen.id !== screenId
+        ) {
+          pendingTwinTap.current = { screenId, point };
+          setTransferInitialTargetId(screenId);
+          setTransferId(activeTransferScreen.id);
+          message.warning(
+            language === 'zh'
+              ? '需要先确认两台屏幕之间的转移路径，确认后会自动重试点击'
+              : 'Confirm the transfer path between these screens. The tap retries automatically.',
+          );
+          return;
+        }
+        throw failure;
+      }
     },
-    [refreshAfterControl],
+    [activeTransferScreen, language, message, refreshAfterControl],
   );
+  const retryPendingTwinTap = useCallback(async () => {
+    const pending = pendingTwinTap.current;
+    pendingTwinTap.current = undefined;
+    setTransferId(undefined);
+    setTransferInitialTargetId(undefined);
+    if (!pending) return;
+    try {
+      await performScreenAction(pending.screenId, {
+        type: 'tap',
+        point: pending.point,
+      });
+      await refreshAfterControl();
+    } catch (failure) {
+      message.error(
+        failure instanceof Error ? failure.message : String(failure),
+      );
+    }
+  }, [message, refreshAfterControl]);
   const saveCameraSettings = useCallback(
     async (update: CameraProfileUpdate) => {
       if (!selectedId) return;
@@ -1567,6 +1622,7 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
                   <Button
                     icon={<ArrowRightLeft size={18} />}
                     onClick={() => {
+                      setTransferInitialTargetId(undefined);
                       setTransferId(deviceId);
                     }}
                   >
@@ -1611,8 +1667,16 @@ export function DeviceWorkspace({ connected }: { connected: boolean }) {
           key={transferId}
           id={transferId}
           cameras={transferTargets}
+          initialTargetId={transferInitialTargetId}
           onClose={() => {
+            pendingTwinTap.current = undefined;
             setTransferId(undefined);
+            setTransferInitialTargetId(undefined);
+          }}
+          onVerified={(targetId) => {
+            if (pendingTwinTap.current?.screenId !== targetId)
+              pendingTwinTap.current = undefined;
+            void retryPendingTwinTap();
           }}
         />
       )}
