@@ -1239,6 +1239,7 @@ export interface CalibrationCommand {
   type:
     | 'verify-automatic-boundary'
     | 'record-observation'
+    | 'auto-safe'
     | 'verify-hover-boundary'
     | 'verify-contact-boundary'
     | 'confirm-hover-boundary'

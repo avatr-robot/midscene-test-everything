@@ -181,6 +181,8 @@ const calibrationZh: Record<string, string> = {
   'The saved observations cannot reliably project all current screen corners.':
     '历史样本无法稳定推算当前屏幕组的所有角点。',
   'Eye-level focus adjustment failed: {0}': '平视相机对焦调整失败：{0}',
+  'The calibration request timed out. Check the connection and retry.':
+    '标定请求超时，请检查连接后重试。',
   'Start guided calibration': '开始引导标定',
   'The robot did not reach the first screen reference.':
     '机械臂未到达首屏参考位。',
@@ -1933,6 +1935,11 @@ export const zh: Record<string, string> = {
   'Enter Drag Mode? Keep the workspace clear.':
     '进入拖动模式？请确保工作空间内无人员和障碍物。',
   'Enter Drag Mode': '进入拖动模式',
+  'Find the Safe Position automatically': '自动寻找安全位置',
+  'Search the Safe Position automatically?': '自动寻找安全位置？',
+  'The robot leaves the screen group and stops outside the camera view. Confirm that the whole arm path is clear before it moves.':
+    '机械臂将离开屏幕组，停到相机视野之外。请先确认整臂路径无障碍。',
+  'Search automatically': '开始寻找',
   'Drag mode is unavailable. Use the vendor teach pendant for manual positioning.':
     '拖动模式不可用，请使用厂家示教器手动定位。',
   'Capture at least five contact points spread across the screen. Samples:':

@@ -251,6 +251,11 @@ export interface AssistedCalibrationOptions {
   onImagingPattern?: (request?: string) => Promise<void>;
   /** The single-camera workflow still supports a hand-taught boundary. */
   allowManualCameraBoundary?: () => boolean | Promise<boolean>;
+  /**
+   * The installation has a paired eye-level camera. The automatic flow then
+   * searches the Safe Position itself instead of asking the operator.
+   */
+  hasEyeLevelCamera?: () => boolean | Promise<boolean>;
 }
 
 export type CalibrationReferenceSource = {
@@ -2296,6 +2301,14 @@ export class CalibrationWorkflow {
           },
         );
         s.stage = 'positioning-safe';
+      } else if (action === 'auto-safe' && s.calibration?.auto) {
+        if (s.stage !== 'return-ready' || !confirmed)
+          throw new RobotArmError(
+            'CONFIRMATION_REQUIRED',
+            'Verify the boundary and confirm the clear parking path before searching the Safe Position',
+            409,
+          );
+        await this.parkSafePositionAutomatically(s, revision);
       } else if (
         (action === 'record-safe' || action === 'confirm-safe-visibility') &&
         s.calibration?.auto
@@ -4209,7 +4222,21 @@ export class CalibrationWorkflow {
     } else {
       s.safePosition = undefined;
       s.stage = 'return-ready';
-      if (s.teachingId)
+      /*
+       * A dual-camera installation always searches the Safe Position itself
+       * first: the eye-level view can verify a camera-clear pose the overhead
+       * view alone cannot justify. A failed search keeps the manual fallback
+       * and reports why it stopped.
+       */
+      if (await this.options.hasEyeLevelCamera?.()) {
+        try {
+          await this.parkSafePositionAutomatically(s, this.attemptRevision);
+        } catch (error) {
+          s.stage = 'return-ready';
+          s.safePosition = undefined;
+          s.error = errorText(error);
+        }
+      } else if (s.teachingId)
         s.error =
           auto?.cameraVisibility?.clear === false
             ? 'The camera could not verify the current screen after automatic parking. Check the live view or record a Safe Position manually.'
@@ -4669,6 +4696,48 @@ export class CalibrationWorkflow {
     );
     this.changed();
     return this.status()!;
+  }
+  /**
+   * Record a camera-clear Safe Position found by the shared-parking search the
+   * multi-screen batch uses.
+   *
+   * The search runs inside the active calibration lease because a single
+   * screen records its Safe Position before the candidate is accepted; the
+   * operator has already confirmed the clear parking path. A failed search
+   * leaves the arm where it stopped so the operator can still drag and record.
+   */
+  private async parkSafePositionAutomatically(
+    s: SessionState,
+    revision: number,
+  ) {
+    const calibration = s.calibration;
+    if (!calibration)
+      throw new RobotArmError(
+        'INVALID_STAGE',
+        'Collect calibration points before searching for the Safe Position',
+        409,
+      );
+    const stopRevision = this.runtime.stopRevision;
+    this.captureStopRevision ??= stopRevision;
+    const guard = async () => {
+      this.runtime.assertStopRevision(stopRevision);
+      this.assertAttempt(revision);
+    };
+    s.calibration = await this.runtime.calibrationCommand(
+      calibration.id,
+      {
+        type: 'auto-safe',
+        commandId: randomUUID(),
+        expectedRevision: calibration.revision,
+      },
+      guard,
+      this.changed,
+      this.visibilityVerifier(),
+    );
+    s.safePosition = s.calibration.candidate?.observationPose;
+    s.stage = 'review';
+    s.error = undefined;
+    this.changed();
   }
   private async cancel() {
     const s = this.state!;

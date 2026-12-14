@@ -701,6 +701,7 @@ export type AssistedCalibrationAction =
   | 'record-reference'
   | 'position-safe'
   | 'record-safe'
+  | 'auto-safe'
   | 'confirm-safe-visibility'
   | 'return-safe'
   | 'return-safe'
