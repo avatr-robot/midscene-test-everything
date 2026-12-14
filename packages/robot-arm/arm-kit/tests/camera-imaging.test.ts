@@ -735,6 +735,139 @@ describe('camera imaging', () => {
     }
   }, 20_000);
 
+  it('releases the eye-level focus lock when the camera controls are released', async () => {
+    const controls = new FakeCameraControl();
+    const directory = await mkdtemp(
+      path.join(tmpdir(), 'midscene-eye-level-release-'),
+    );
+    const camera = {
+      id: 'eye-level-release',
+      name: 'Eye-level camera',
+      backend: 'dshow' as const,
+    };
+    const stream = {
+      getInfo: () => ({ state: 'running', width: 400, height: 800, fps: 30 }),
+      getFrame: async () => ({ jpeg: await calibrationPattern() }),
+    };
+    const imaging = new CameraImagingController(
+      camera,
+      stream as never,
+      directory,
+      controls,
+    );
+    let reopened: CameraImagingController | undefined;
+    try {
+      await imaging.focusScreens([
+        {
+          screenId: 'first-screen',
+          correction: {
+            points: {
+              topLeft: { x: 8, y: 16 },
+              topRight: { x: 192, y: 16 },
+              bottomRight: { x: 192, y: 384 },
+              bottomLeft: { x: 8, y: 384 },
+            },
+            sourceWidth: 200,
+            sourceHeight: 400,
+            rotation: 0,
+          },
+        },
+      ]);
+      const file = cameraImagingFile(directory, camera.id);
+      expect(controls.values.focus.mode).toBe('manual');
+      expect(JSON.parse(await readFile(file, 'utf8')).focusLock).toBeDefined();
+
+      await imaging.releaseControls();
+
+      expect(controls.values.focus.mode).toBe('auto');
+      await expect(readFile(file, 'utf8')).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      expect(imaging.status('first-screen').state).toBe('unconfigured');
+
+      // A closed camera must not restore the lock the next time it opens.
+      controls.values.focus = {
+        ...controls.values.focus,
+        value: 25,
+        mode: 'manual',
+      };
+      await imaging.close();
+      reopened = new CameraImagingController(
+        camera,
+        stream as never,
+        directory,
+        controls,
+      );
+      await reopened.load();
+      await reopened.reopenAfterRestart();
+      expect(controls.values.focus).toMatchObject({
+        value: 25,
+        mode: 'manual',
+      });
+    } finally {
+      await imaging.close();
+      await reopened?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('restores the captured baseline, focus included, when controls are released', async () => {
+    const controls = new FakeCameraControl();
+    const directory = await mkdtemp(
+      path.join(tmpdir(), 'midscene-control-release-'),
+    );
+    const camera = {
+      id: 'baseline-camera',
+      name: 'Camera',
+      backend: 'dshow' as const,
+    };
+    const stream = {
+      getInfo: () => ({ state: 'running', width: 400, height: 800, fps: 30 }),
+      getFrame: async () => ({ jpeg: await calibrationPattern() }),
+    };
+    const file = cameraImagingFile(directory, camera.id);
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 7,
+        cameraId: camera.id,
+        screens: [],
+        focusLock: {
+          screenId: 'first-screen',
+          value: 60,
+          lockedAt: '2026-12-11T08:13:16.948Z',
+        },
+        original: {
+          focus: { value: 40, mode: 'auto' },
+          exposure: { value: -6, mode: 'auto' },
+        },
+        calibratedAt: '2026-12-11T08:13:16.948Z',
+      }),
+    );
+    const imaging = new CameraImagingController(
+      camera,
+      stream as never,
+      directory,
+      controls,
+    );
+    try {
+      await imaging.load();
+      await imaging.releaseControls();
+
+      expect(controls.values.focus).toMatchObject({ value: 40, mode: 'auto' });
+      expect(controls.values.exposure).toMatchObject({
+        value: -6,
+        mode: 'auto',
+      });
+      await expect(readFile(file, 'utf8')).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    } finally {
+      await imaging.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('reports background imaging initialization and failures without stale ready state', async () => {
     const controls = new FakeCameraControl();
     const imaging = new CameraImagingController(

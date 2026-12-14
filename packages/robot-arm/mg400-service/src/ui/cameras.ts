@@ -600,6 +600,18 @@ export async function focusEyeLevelCamera(
   return data;
 }
 
+/**
+ * A superseded focus request can abort while the next refresh already succeeds.
+ * Treat those transport aborts as background noise instead of a calibration error.
+ */
+export function isTransientCameraRequestError(error: unknown) {
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /signal timed out|aborted/i.test(message);
+}
+
 export async function updateCameraCaptureSettings(
   cameraId: string,
   settings: CameraProfileUpdate,

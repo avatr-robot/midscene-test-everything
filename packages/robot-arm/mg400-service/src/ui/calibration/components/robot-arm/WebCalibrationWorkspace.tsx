@@ -427,13 +427,42 @@ export function WebCalibrationWorkspace({
       </Button>
     </>
   ) : stage === 'return-ready' ? (
-    <Button
-      type="primary"
-      disabled={busy || !readyToCapture}
-      onClick={() => command('position-safe', true)}
-    >
-      {t('Enter Drag Mode')}
-    </Button>
+    automaticTeaching ? (
+      <>
+        <Popconfirm
+          title={t('Search the Safe Position automatically?')}
+          description={t(
+            'The robot leaves the screen group and stops outside the camera view. Confirm that the whole arm path is clear before it moves.',
+          )}
+          disabled={busy || !readyToCapture}
+          okText={t('Search automatically')}
+          cancelText={t('Cancel')}
+          onConfirm={() => command('auto-safe', true)}
+        >
+          <Button
+            type="primary"
+            loading={busy}
+            disabled={busy || !readyToCapture}
+          >
+            {t('Find the Safe Position automatically')}
+          </Button>
+        </Popconfirm>
+        <Button
+          disabled={busy || !readyToCapture}
+          onClick={() => command('position-safe', true)}
+        >
+          {t('Enter Drag Mode')}
+        </Button>
+      </>
+    ) : (
+      <Button
+        type="primary"
+        disabled={busy || !readyToCapture}
+        onClick={() => command('position-safe', true)}
+      >
+        {t('Enter Drag Mode')}
+      </Button>
+    )
   ) : stage === 'positioning-safe' ? (
     <>
       <Button

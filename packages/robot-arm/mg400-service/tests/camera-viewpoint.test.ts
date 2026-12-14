@@ -10,6 +10,7 @@ import {
   cameraViewpointOf,
   cameraViewpointOrDefault,
   controllableScreenIds,
+  isTransientCameraRequestError,
 } from '../src/ui/cameras';
 
 it('selects calibration mode from the visible color cameras', () => {
@@ -191,4 +192,18 @@ it('collects controllable screens from every running camera', () => {
       camera('stopped', 'color', 'stopped', [screen('stopped-screen')]),
     ]),
   ]).toEqual(['ready', 'side-screen']);
+});
+
+it('treats aborted focus transport as transient but keeps real camera errors', () => {
+  expect(
+    isTransientCameraRequestError(
+      new DOMException('signal timed out', 'TimeoutError'),
+    ),
+  ).toBe(true);
+  expect(isTransientCameraRequestError(new Error('signal timed out'))).toBe(
+    true,
+  );
+  expect(isTransientCameraRequestError(new Error('camera exploded'))).toBe(
+    false,
+  );
 });

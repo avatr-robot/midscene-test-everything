@@ -464,6 +464,8 @@ export class PlaygroundDevices {
         },
         allowManualCameraBoundary: async () =>
           !(await this.dualCameraScreens.sideCamera(entry.cameraId)),
+        hasEyeLevelCamera: async () =>
+          Boolean(await this.dualCameraScreens.sideCamera(entry.cameraId)),
         basePath: `/api/devices/${encodeURIComponent(id)}/calibration`,
         phoneLinks: () => this.phoneLinks(token),
         phoneBatchProgress: () => this.batch.phoneProgress(id),

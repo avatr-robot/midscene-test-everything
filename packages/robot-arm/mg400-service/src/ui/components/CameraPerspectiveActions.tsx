@@ -10,6 +10,7 @@ import {
   type CalibrationCameraMode,
   type CameraScreen,
   focusEyeLevelCamera,
+  isTransientCameraRequestError,
 } from '../cameras';
 import { useLanguage, useT } from '../i18n';
 import type { CameraPerspectiveClearTarget } from '../workspace-eye-level-outlines';
@@ -131,7 +132,10 @@ export function CameraPerspectiveActions({
     if (!response.ok) throw new Error(result.error);
     if (scope.current.signal.aborted) return;
     void focusEyeLevelCamera(cameraId, screen.id, false).catch((error) => {
-      if (!scope.current.signal.aborted)
+      if (
+        !scope.current.signal.aborted &&
+        !isTransientCameraRequestError(error)
+      )
         message.warning(
           zh
             ? `平视相机对焦调整失败：${String(error)}`

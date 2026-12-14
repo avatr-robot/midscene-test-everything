@@ -369,6 +369,34 @@ async function parkShared(
         },
       ];
   const tipOf = (pose: CartesianPose) => contactPoint(pose, ctx.tool.offsetMm);
+  const lateral = (() => {
+    let best = { x: 1, y: 0 };
+    let bestDistance = 0;
+    for (let left = 0; left < references.length; left += 1) {
+      for (let right = left + 1; right < references.length; right += 1) {
+        const dx = references[right].x - references[left].x;
+        const dy = references[right].y - references[left].y;
+        const distance = Math.hypot(dx, dy);
+        if (distance > bestDistance) {
+          bestDistance = distance;
+          best = { x: dx / distance, y: dy / distance };
+        }
+      }
+    }
+    if (bestDistance > 1e-6) return best;
+    const points = footprint.flat();
+    const spanX =
+      Math.max(...points.map(({ x }) => x)) -
+      Math.min(...points.map(({ x }) => x));
+    const spanY =
+      Math.max(...points.map(({ y }) => y)) -
+      Math.min(...points.map(({ y }) => y));
+    return spanX >= spanY ? { x: 1, y: 0 } : { x: 0, y: 1 };
+  })();
+  const lateralCenter = {
+    x: references.reduce((sum, { x }) => sum + x, 0) / references.length,
+    y: references.reduce((sum, { y }) => sum + y, 0) / references.length,
+  };
   const orientation = teaching.referencePose.orientation;
   const baseTipZMm =
     Math.max(
@@ -466,6 +494,12 @@ async function parkShared(
           distanceSumMm: Number(
             screenReferenceDistanceSum(point, references).toFixed(6),
           ),
+          lateralDistanceMm: Number(
+            Math.abs(
+              (point.x - lateralCenter.x) * lateral.x +
+                (point.y - lateralCenter.y) * lateral.y,
+            ).toFixed(6),
+          ),
           marginMm: Math.min(
             cameraMargin(target) - PARKING_CAMERA_CLEARANCE_MM,
             parkingFootprintClearance(point, footprint),
@@ -483,6 +517,9 @@ async function parkShared(
     })
     .sort(
       (a, b) =>
+        (parking.preferLateralSide
+          ? b.lateralDistanceMm - a.lateralDistanceMm
+          : 0) ||
         a.distanceSumMm - b.distanceSumMm ||
         b.marginMm - a.marginMm ||
         a.tipXYMm.x - b.tipXYMm.x ||
@@ -906,9 +943,15 @@ async function parkShared(
         result = 'selected';
         return true;
       } catch (error) {
-        const motionNotStarted =
+        const rejectedTarget =
           isRobotArmError(error) &&
-          error.code === 'CALIBRATION_MOTION_NOT_STARTED';
+          (error.code === 'UNREACHABLE_TARGET' ||
+            error.code === 'OUT_OF_RANGE') &&
+          error.details?.motionOccurred !== true;
+        const motionNotStarted =
+          (isRobotArmError(error) &&
+            error.code === 'CALIBRATION_MOTION_NOT_STARTED') ||
+          rejectedTarget;
         if (motionNotStarted) result = 'motion-not-started';
         report(
           phase === 'preflight'
@@ -922,7 +965,8 @@ async function parkShared(
           },
           error,
         );
-        if (phase !== 'preflight' || host.interrupted()) throw error;
+        if (!motionNotStarted && (phase !== 'preflight' || host.interrupted()))
+          throw error;
         host.check();
       } finally {
         auto.avoidingCamera = false;

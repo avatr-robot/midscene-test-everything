@@ -11,7 +11,11 @@ import type {
   ProfileData,
 } from '@midscene/robotics-shared/contracts';
 import type { PlaygroundDevices } from './devices.js';
-import { C922_NAME, selectOverheadCameraSource } from './twin-camera-source.js';
+import {
+  C922_NAME,
+  envelopeSideCamera,
+  selectOverheadCameraSource,
+} from './twin-camera-source.js';
 import {
   type TwinCameraPose,
   type TwinCameraProbeSample,
@@ -73,9 +77,7 @@ function envelopeProbeSamples(
   envelope: InstallationEnvelope,
   sideCameraId: string,
 ): TwinCameraProbeSample[] {
-  const camera = envelope.cameras.find(
-    (entry) => entry.role === 'side' && entry.cameraId === sideCameraId,
-  );
+  const camera = envelopeSideCamera(envelope, sideCameraId);
   const probe = envelope.probe;
   const h = camera?.probeHomography;
   const reference = camera?.probeReference;
@@ -142,16 +144,14 @@ async function eyeLevelCameraSnapshot(
     ? undefined
     : recentTwinBoundaryBatch(audit?.recent(200) ?? [], cameraId);
   const current = batch ?? recent;
-  if (current) {
-    // A postponed batch establishes the current screen geometry. Returning to
-    // a previous planar probe here would draw a different installation.
-    if (
-      source.samples.some(
-        ({ rawCalibration }) =>
-          rawCalibration.robotProfileId !== scope.robotProfileId ||
-          rawCalibration.toolProfileId !== scope.toolProfileId,
-      ) ||
-      (batch &&
+  const currentIsStale =
+    current !== undefined &&
+    (source.samples.some(
+      ({ rawCalibration }) =>
+        rawCalibration.robotProfileId !== scope.robotProfileId ||
+        rawCalibration.toolProfileId !== scope.toolProfileId,
+    ) ||
+      (batch !== undefined &&
         (batch.status !== 'completed' ||
           batch.postCalibrationBoundaryIssue === 'context-changed' ||
           batch.robotProfileId !== scope.robotProfileId ||
@@ -165,15 +165,14 @@ async function eyeLevelCameraSnapshot(
                 item.calibrationProfileId === rawCalibration.id,
             ),
           ))) ||
-      (recent &&
+      (recent !== undefined &&
         (recent.outcome === 'stopped' ||
           recent.detail?.issue === 'context-changed' ||
           source.samples.some(
             ({ rawCalibration }) =>
               Date.parse(rawCalibration.updatedAt) > Date.parse(recent.at),
-          )))
-    )
-      return;
+          ))));
+  if (current && !currentIsStale) {
     const evidence = await readCurrentTwinSideEvidence({
       auditFile: audit?.filePath,
       batchId: current.id,
@@ -183,23 +182,25 @@ async function eyeLevelCameraSnapshot(
       sideFrame: sideSize,
       screens: source.samples,
     }).catch(() => undefined);
-    if (!evidence) return;
-    const { screenGroups, references, supplemental } = evidence;
-    const verified =
-      estimateVerifiedScreenCameraPose(screenGroups, references, sideSize) ??
-      (supplemental.length
-        ? estimateVerifiedScreenCameraPose(
-            screenGroups,
-            [...references, ...supplemental],
-            sideSize,
-          )
-        : undefined);
-    if (!verified) return;
-    const { pose } = verified;
-    return cameraSnapshot(side.id, side.name, 'eye-level', {
-      ...pose,
-      positionMm: visualScreenOriginMm(pose.positionMm, tool),
-    });
+    if (evidence) {
+      const { screenGroups, references, supplemental } = evidence;
+      const verified =
+        estimateVerifiedScreenCameraPose(screenGroups, references, sideSize) ??
+        (supplemental.length
+          ? estimateVerifiedScreenCameraPose(
+              screenGroups,
+              [...references, ...supplemental],
+              sideSize,
+            )
+          : undefined);
+      if (verified) {
+        const { pose } = verified;
+        return cameraSnapshot(side.id, side.name, 'eye-level', {
+          ...pose,
+          positionMm: visualScreenOriginMm(pose.positionMm, tool),
+        });
+      }
+    }
   }
 
   const probes = store.installationCameraProbes({

@@ -127,3 +127,69 @@ describe('pending calibration safe return', () => {
     ).toThrow();
   });
 });
+
+it('searches a camera-clear Safe Position inside the pending attempt', async () => {
+  const f = await fixture();
+  try {
+    await f.store.saveInstallationTeaching({
+      id: 'auto-safe-teaching',
+      recordedAt: new Date().toISOString(),
+      robotProfileId: f.robot.id,
+      toolProfileId: f.tool.id,
+      cameraId: 'cam',
+      robotGeometryRevision: f.robot.geometryRevision,
+      toolGeometryRevision: f.tool.geometryRevision,
+      referencePose: pose(100, -50, 100),
+      poses: { reference: pose(100, -50, 100) },
+      corridorConfirmed: true,
+    });
+    const session = await f.runtime.startCalibration(
+      f.binding,
+      f.calibration.id,
+      { auto: { evidence: {} as never } },
+    );
+    f.adapter.setPoseForTesting(pose(40, -20, 30));
+    const result = await f.runtime.calibrationCommand(
+      session.id,
+      command(session, 'auto-safe'),
+      undefined,
+      undefined,
+      (async () => ({ clear: true, screens: [] })) as never,
+    );
+    expect(result.stage).toBe('verification');
+    expect(result.candidate?.observationPose).toBeDefined();
+    expect(result.candidate?.acceptanceStatus).toBe('pending');
+    expect(f.adapter.movements.length).toBeGreaterThan(0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+it('searches the Safe Position without a saved installation start', async () => {
+  const f = await fixture();
+  try {
+    const session = await f.runtime.startCalibration(
+      f.binding,
+      f.calibration.id,
+      {
+        auto: {
+          evidence: {} as never,
+          startPose: pose(100, -50, 100),
+        },
+      },
+    );
+    f.adapter.setPoseForTesting(pose(40, -20, 30));
+    const result = await f.runtime.calibrationCommand(
+      session.id,
+      command(session, 'auto-safe'),
+      undefined,
+      undefined,
+      (async () => ({ clear: true, screens: [] })) as never,
+    );
+    expect(result.stage).toBe('verification');
+    expect(result.candidate?.observationPose).toBeDefined();
+    expect(result.candidate?.acceptanceStatus).toBe('pending');
+  } finally {
+    await f.cleanup();
+  }
+});

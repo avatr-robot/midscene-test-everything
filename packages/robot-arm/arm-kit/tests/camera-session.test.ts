@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, rstest } from '@rstest/core';
+import { cameraImagingFile } from '../src/camera/imaging.js';
 import { CameraSession, CameraSessionManager } from '../src/camera/session.js';
 import type { CameraBackend, CameraSource } from '../src/camera/types.js';
 const cleanup: (() => Promise<unknown>)[] = [];
@@ -42,7 +43,7 @@ async function fixture() {
   };
   const manager = new CameraSessionManager(backend, directory);
   cleanup.push(() => manager.close());
-  return { manager, backend, closes };
+  return { manager, backend, closes, directory };
 }
 it('persists and applies a supported camera capture mode', async () => {
   const { manager } = await fixture();
@@ -202,6 +203,39 @@ it('persists the perspective output target with the camera correction', async ()
   expect(restored.getPerspectiveTarget()).toEqual(target);
   await restored.setCorrection({ ...correction, rotation: 90 });
   expect(restored.getPerspectiveTarget()).toEqual(target);
+});
+
+it('releases every camera and clears imaging saved for a closed camera', async () => {
+  const { manager, directory } = await fixture();
+  const closed = cameraImagingFile(directory, 'closed-camera');
+  await writeFile(
+    closed,
+    JSON.stringify({
+      version: 7,
+      cameraId: 'closed-camera',
+      screens: [],
+      focusLock: {
+        screenId: 'screen',
+        value: 60,
+        lockedAt: '2026-12-11T08:13:16.948Z',
+      },
+      calibratedAt: '2026-12-11T08:13:16.948Z',
+    }),
+  );
+  await manager.acquire('camera', 'owner');
+  const imaging = (
+    manager as unknown as {
+      imaging: Map<string, { releaseControls: () => Promise<void> }>;
+    }
+  ).imaging.get('camera')!;
+  const release = rstest.spyOn(imaging, 'releaseControls');
+  await manager.releaseAllImaging();
+
+  expect(release).toHaveBeenCalledTimes(1);
+  await expect(readFile(closed, 'utf8')).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  await manager.release('camera', 'owner');
 });
 
 it('clears one screen correction while the other screens keep theirs', async () => {

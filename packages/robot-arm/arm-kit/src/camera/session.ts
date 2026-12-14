@@ -1,5 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import type { CalibrationPageLayout } from '../assisted-contracts.js';
 import type {
@@ -824,6 +831,11 @@ export class CameraSession implements CalibrationVision {
   async releaseImaging(): Promise<void> {
     await this.imaging?.releaseForCorrection(this.imagingScopeId);
   }
+
+  /** Release every camera control and forget the saved imaging state. */
+  async releaseImagingControls(): Promise<void> {
+    await this.imaging?.releaseControls();
+  }
 }
 
 /** Reference-counted camera leases: releasing one Device never closes another's camera. */
@@ -1113,6 +1125,38 @@ export class CameraSessionManager {
       rm(`${file}.validity.json`, { force: true }),
       removeCameraImagingScreen(this.directory, cameraId, screenId ?? cameraId),
     ]).then(() => undefined);
+  }
+  /**
+   * Release every camera this manager controls and delete the saved imaging
+   * profiles.
+   *
+   * Clearing a perspective invalidates the parameters imaging tuned against it,
+   * so no camera may keep a manual focus or exposure that a later calibration
+   * would silently inherit. Cameras that are closed right now lose their saved
+   * profile too: the next open would otherwise restore the old focus lock.
+   */
+  async releaseAllImaging(): Promise<void> {
+    await Promise.all(
+      [...this.imaging.values()].map((imaging) =>
+        imaging.releaseControls().catch(() => undefined),
+      ),
+    );
+    let files: string[];
+    try {
+      files = await readdir(this.directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      files = [];
+    }
+    await Promise.all(
+      files
+        .filter((name) => name.endsWith('.imaging.json'))
+        .map((name) =>
+          rm(path.join(this.directory, name), { force: true }).catch(
+            () => undefined,
+          ),
+        ),
+    );
   }
   /** Apply one screen's saved camera parameters without opening a new stream. */
   activateScreen(

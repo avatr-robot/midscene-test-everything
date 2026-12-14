@@ -100,6 +100,7 @@ export interface CalibrationHostOptions {
   onImagingPattern?: (request?: string) => Promise<void>;
   probeScreenCorrections?: AssistedCalibrationOptions['probeScreenCorrections'];
   allowManualCameraBoundary?: AssistedCalibrationOptions['allowManualCameraBoundary'];
+  hasEyeLevelCamera?: AssistedCalibrationOptions['hasEyeLevelCamera'];
 }
 
 export interface ReferenceObservation {
@@ -172,6 +173,7 @@ export class CalibrationHost {
       onImagingPattern: options.onImagingPattern,
       probeScreenCorrections: options.probeScreenCorrections,
       allowManualCameraBoundary: options.allowManualCameraBoundary,
+      hasEyeLevelCamera: options.hasEyeLevelCamera,
       onPhoneObservation: (update) => this.observePhone(update),
       referencePosition: () => {
         const saved = this.currentScreenCalibration();

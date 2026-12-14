@@ -40,6 +40,7 @@ async function setup(
   deviceId = 'cam',
   provided?: Awaited<ReturnType<typeof fixture>>,
   allowManualCameraBoundary = false,
+  hasEyeLevelCamera = false,
 ) {
   const f = provided ?? (await fixture());
   const originalBinding = f.store.list().workstation!;
@@ -117,6 +118,7 @@ async function setup(
     new CalibrationWorkflow(f.runtime, {
       deviceId: owner,
       allowManualCameraBoundary: () => allowManualCameraBoundary,
+      hasEyeLevelCamera: () => hasEyeLevelCamera,
       vision: {
         assertPerspectiveCurrent,
         binding,
@@ -491,7 +493,7 @@ describe('phone-assisted calibration coordinator', () => {
       await f.dispose();
     }
   });
-  it('discards partial touches after cancel while keeping both the phone and the sibling’s accepted mapping', async () => {
+  it('discards partial touches after cancel while keeping both the phone and the sibling闂備胶鍋ㄩ崕鏌ユ偘?accepted mapping', async () => {
     const f = await setup('right');
     const phone = f.service.phoneStatus().diagnostics?.pageId;
     const original = f.store.deviceBinding('cam')!;
@@ -2346,3 +2348,118 @@ it('calibrates a vertical MG400 stylus in flange coordinates through automatic a
     await f.dispose();
   }
 }, 145000);
+
+it('finds the Safe Position with the shared-parking command before acceptance', async () => {
+  const f = await setup();
+  const timer = setInterval(() => void f.send(), 50);
+  try {
+    rstest
+      .spyOn(AutomaticCapture.prototype, 'run')
+      .mockImplementation(async function (this: AutomaticCapture) {
+        this.reference = pose(100, -50, 30);
+        for (const { point, purpose } of explorationTargets(layout, false))
+          this.points.push({
+            point,
+            purpose,
+            positionMm: { x: point.x * 0.5, y: -point.y * 0.125, z: 30 },
+            readings: 1,
+            tipSpreadMm: 0,
+            touchSpreadPx: 0,
+          });
+      });
+    f.adapter.setPoseForTesting(pose(100, -50, 60));
+    await f.recordReference();
+    // Without an installation start the boundary pass cannot park, so the
+    // operator gets the Safe Position step.
+    await f.service.command(f.state.id, 'start-automatic', true);
+    await rstest.waitFor(
+      () => expect(f.service.status()?.stage).toBe('return-ready'),
+      { timeout: 30000, interval: 100 },
+    );
+    const before = f.service.status()!;
+    expect(before.safePosition).toBeUndefined();
+    // The search runs while the candidate is still pending; the operator has
+    // already confirmed the parking path.
+    const candidate = before.calibration!.candidate!;
+    expect(candidate.acceptanceStatus).toBe('pending');
+
+    const parked = pose(150, -50, 100);
+    const recorded = {
+      ...before.calibration!,
+      candidate: { ...candidate, observationPose: parked },
+      revision: before.calibration!.revision + 1,
+    };
+    const command = rstest
+      .spyOn(f.runtime, 'calibrationCommand')
+      .mockImplementation(async () => recorded as never);
+    try {
+      const after = await f.service.command(before.id, 'auto-safe', true);
+      expect(after.stage).toBe('review');
+      expect(after.safePosition).toEqual(parked);
+      expect(after.calibration?.candidate?.acceptanceStatus).toBe('pending');
+      expect(command).toHaveBeenCalledTimes(1);
+      expect(command.mock.calls[0]?.[1]).toMatchObject({
+        type: 'auto-safe',
+      });
+    } finally {
+      command.mockRestore();
+    }
+  } finally {
+    clearInterval(timer);
+    await f.dispose();
+  }
+}, 120000);
+
+it('searches the Safe Position automatically for a dual-camera installation', async () => {
+  const f = await setup('cam', undefined, false, true);
+  const timer = setInterval(() => void f.send(), 50);
+  try {
+    rstest
+      .spyOn(AutomaticCapture.prototype, 'run')
+      .mockImplementation(async function (this: AutomaticCapture) {
+        this.reference = pose(100, -50, 30);
+        for (const { point, purpose } of explorationTargets(layout, false))
+          this.points.push({
+            point,
+            purpose,
+            positionMm: { x: point.x * 0.5, y: -point.y * 0.125, z: 30 },
+            readings: 1,
+            tipSpreadMm: 0,
+            touchSpreadPx: 0,
+          });
+      });
+    f.adapter.setPoseForTesting(pose(100, -50, 60));
+    await f.recordReference();
+    const parked = pose(150, -50, 100);
+    const original = f.runtime.calibrationCommand.bind(f.runtime);
+    const command = rstest
+      .spyOn(f.runtime, 'calibrationCommand')
+      .mockImplementation(async (id, payload, ...rest) => {
+        if (payload.type === 'auto-safe') {
+          const current = f.runtime.getSession(id);
+          return {
+            ...current,
+            candidate: { ...current.candidate!, observationPose: parked },
+            revision: current.revision + 1,
+          } as never;
+        }
+        return original(id, payload, ...rest);
+      });
+    try {
+      await f.service.command(f.state.id, 'start-automatic', true);
+      await rstest.waitFor(
+        () => expect(f.service.status()?.stage).toBe('review'),
+        { timeout: 30000, interval: 100 },
+      );
+      expect(f.service.status()?.safePosition).toEqual(parked);
+      expect(
+        command.mock.calls.some(([, payload]) => payload.type === 'auto-safe'),
+      ).toBe(true);
+    } finally {
+      command.mockRestore();
+    }
+  } finally {
+    clearInterval(timer);
+    await f.dispose();
+  }
+}, 120000);

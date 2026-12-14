@@ -55,6 +55,7 @@ import {
   activateCameraImaging,
   calibrationCameraMode,
   focusEyeLevelCamera,
+  isTransientCameraRequestError,
   useCameras,
 } from '../cameras';
 import { createRawProjection } from '../preview/projection';
@@ -163,19 +164,20 @@ function withBoundaryPreview(
   preview: CalibrationPreviewPositions | undefined,
 ): CalibrationPreviewPositions | undefined {
   if (
-    !positions &&
-    !preview?.boundaries?.length &&
-    !preview?.cameraBoundaryLine &&
-    !preview?.verifiedBoundaryPreviewKey &&
-    !preview?.boundaryPreviewDeferred
+    !preview ||
+    (!preview.boundaries?.length &&
+      !preview.cameraBoundaryLine &&
+      !preview.verifiedBoundaryPreviewKey &&
+      !preview.boundaryPreviewDeferred)
   )
-    return;
+    return positions;
   return {
     ...positions,
-    boundaries: preview?.boundaries,
-    cameraBoundaryLine: preview?.cameraBoundaryLine,
-    verifiedBoundaryPreviewKey: preview?.verifiedBoundaryPreviewKey,
-    boundaryPreviewDeferred: preview?.boundaryPreviewDeferred,
+    boundaries: preview.boundaries ?? positions?.boundaries,
+    cameraBoundaryLine:
+      preview.cameraBoundaryLine ?? positions?.cameraBoundaryLine,
+    verifiedBoundaryPreviewKey: preview.verifiedBoundaryPreviewKey,
+    boundaryPreviewDeferred: preview.boundaryPreviewDeferred,
   };
 }
 
@@ -390,6 +392,7 @@ function GuidedContent({
     SingleStatus & { screenId: string }
   >();
   const [teachingRevision, setTeachingRevision] = useState(0);
+  const [previewNonce, setPreviewNonce] = useState(0);
   const [loadError, setLoadError] = useState<string>();
   const [imagingSwitchError, setImagingSwitchError] = useState<string>();
   const [closing, setClosing] = useState(false);
@@ -1536,6 +1539,7 @@ function GuidedContent({
       eyeLevelFocusKey.current = focusKey;
       void focusEyeLevelCamera(cameraId, selectedId, false).catch((cause) => {
         eyeLevelFocusKey.current = undefined;
+        if (isTransientCameraRequestError(cause)) return;
         if (currentBase.current === base)
           void message.warning(
             t('Eye-level focus adjustment failed: {0}', [
@@ -2234,9 +2238,19 @@ function GuidedContent({
   const overheadPreviewSrc = rawCameraPreviewUrl(cameraId, 'guided-preview');
   const eyeLevelPreviewSrc =
     sideCamera && sideScreenPreviewUrl(cameraId, sideCamera.id);
+  const liveOverhead = workspaceCameras.find((entry) => entry.id === cameraId);
+  const overheadPreviewKey = [
+    overheadPreviewSrc,
+    previewNonce,
+    step,
+    liveOverhead?.stream?.state ?? '',
+    liveOverhead?.stream?.hasFrame ? 'frame' : 'no-frame',
+    liveOverhead?.imaging?.state ?? '',
+    batch?.status ?? '',
+  ].join('|');
   const overheadPreview = camera && (
     <CalibrationPreviewFrame
-      key={overheadPreviewSrc}
+      key={overheadPreviewKey}
       src={overheadPreviewSrc}
       name={camera.name}
       testId="calibration-live-camera"
@@ -3046,22 +3060,31 @@ function GuidedContent({
                       </span>
                     </div>
                     {!runningLayout && (
-                      <Button
-                        type="link"
-                        size="small"
-                        onClick={() =>
-                          modal.info({
-                            title: t('Reference position illustration'),
-                            content: <TeachingDiagram />,
-                            width: 640,
-                            icon: null,
-                            okText: t('Close'),
-                            maskClosable: true,
-                          })
-                        }
-                      >
-                        {t('Reference position illustration')}
-                      </Button>
+                      <Space size={4}>
+                        <Button
+                          type="link"
+                          size="small"
+                          onClick={() => setPreviewNonce((nonce) => nonce + 1)}
+                        >
+                          {t('Reconnect preview')}
+                        </Button>
+                        <Button
+                          type="link"
+                          size="small"
+                          onClick={() =>
+                            modal.info({
+                              title: t('Reference position illustration'),
+                              content: <TeachingDiagram />,
+                              width: 640,
+                              icon: null,
+                              okText: t('Close'),
+                              maskClosable: true,
+                            })
+                          }
+                        >
+                          {t('Reference position illustration')}
+                        </Button>
+                      </Space>
                     )}
                   </header>
                   <div className="guided-camera-body">
@@ -3157,9 +3180,11 @@ function GuidedContent({
                     {
                       key: 'camera',
                       label: t(
-                        sideCamera || step === 3
-                          ? 'Overhead Preview'
-                          : 'Live Preview',
+                        !dualCameraMode && step === 3
+                          ? 'Camera Preview'
+                          : sideCamera || step === 3
+                            ? 'Overhead Preview'
+                            : 'Live Preview',
                       ),
                       forceRender: true,
                       children: (

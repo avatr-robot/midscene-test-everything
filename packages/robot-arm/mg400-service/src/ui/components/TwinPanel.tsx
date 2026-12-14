@@ -52,6 +52,7 @@ const REASON_TEXT: Record<TwinBlockedReason, [string, string]> = {
 export function TwinPanel({
   connected,
   viewPreset,
+  resetKey = 0,
   controlAvailable = false,
   controlUnavailableReason,
   controlScreenIds,
@@ -59,6 +60,8 @@ export function TwinPanel({
 }: {
   connected: boolean;
   viewPreset: TwinViewPreset;
+  /** Changes when calibration/perspective is cleared; drops stale control state. */
+  resetKey?: number;
   controlAvailable?: boolean;
   controlUnavailableReason?: string;
   controlScreenIds?: ReadonlySet<string>;
@@ -100,7 +103,7 @@ export function TwinPanel({
     };
     void load();
     return () => controller.abort();
-  }, [connected, revision]);
+  }, [connected, resetKey, revision]);
 
   const retry = () => setRevision((value) => value + 1);
   const skipped = scene?.skippedScreens ?? [];
@@ -167,6 +170,7 @@ export function TwinPanel({
         <TwinViewport
           scene={scene}
           viewPreset={viewPreset}
+          resetKey={resetKey}
           zh={zh}
           controlAvailable={controlAvailable}
           controlUnavailableReason={controlUnavailableReason}
@@ -181,6 +185,7 @@ export function TwinPanel({
 function TwinViewport({
   scene,
   viewPreset,
+  resetKey,
   zh,
   controlAvailable,
   controlUnavailableReason,
@@ -189,6 +194,7 @@ function TwinViewport({
 }: {
   scene: TwinSceneSnapshot;
   viewPreset: TwinViewPreset;
+  resetKey: number;
   zh: boolean;
   controlAvailable: boolean;
   controlUnavailableReason?: string;
@@ -234,6 +240,10 @@ function TwinViewport({
   useEffect(() => {
     if (!controlEnabled) setActionError(undefined);
   }, [controlEnabled]);
+  useEffect(() => {
+    setControlEnabled(false);
+    setActionError(undefined);
+  }, [resetKey]);
 
   const handleScreenTap = useCallback(
     (tap: TwinScreenTap) => {

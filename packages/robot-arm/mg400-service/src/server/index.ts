@@ -1646,6 +1646,7 @@ export async function startPlaygroundHost({
               await (
                 await registry.ensureHost(screen, true)
               ).clearAppliedCorrection();
+              await registry.cameras.releaseAllImaging();
             },
           );
           return send(200, { ok: true });
@@ -1663,6 +1664,7 @@ export async function startPlaygroundHost({
           const pending = await pendingPerspectives.get(id);
           if (pending) await pendingPerspectives.clear(id, pending);
           else await clearStandaloneCorrection(cameraManager, id);
+          await cameraManager.releaseAllImaging();
         });
         return send(200, { ok: true });
       }

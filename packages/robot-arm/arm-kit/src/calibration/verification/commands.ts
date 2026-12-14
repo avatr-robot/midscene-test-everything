@@ -8,6 +8,7 @@ import {
   type CalibrationProfile,
   type CalibrationSession,
   type CartesianPose,
+  type InstallationTeaching,
   type MotionAcceleration,
   type MotionResult,
   type MotionSpeed,
@@ -24,6 +25,7 @@ import {
 } from '../../screen-interaction/motion-policy.js';
 import { explorationQualityWarnings } from '../exploration/quality.js';
 import { phonePointMm, screenPoseMm } from '../geometry.js';
+import { calibrationQuad } from '../screen-position.js';
 import { runBoundaryVerification } from './boundary.js';
 import { assertBatchParking, avoidCamera } from './camera-avoidance.js';
 import { returnToObservation } from './safe-position.js';
@@ -196,6 +198,92 @@ export async function applyCalibrationCommand(
       s.candidate.observationPose = pose;
       if (s.auto) s.auto.observationRecorded = true;
       s.stage = 'verification';
+      break;
+    }
+    case 'auto-safe': {
+      if (!s.auto || !s.candidate || s.stage !== 'observation')
+        throw new RobotArmError(
+          'INVALID_STAGE',
+          'Search the Safe Position after boundary verification',
+          409,
+        );
+      const data = this.profileStore.list();
+      const cameraId =
+        data.devices?.find(
+          (device) => device.screenProfileId === s.screenProfileId,
+        )?.cameraId ?? data.workstation?.cameraId;
+      // A first-screen bootstrap records the reference before any installation
+      // start exists. The search only needs that pose for its parking
+      // orientation; the camera visibility check still guards the final pose.
+      const teaching: InstallationTeaching = ctx.installationTeaching ?? {
+        id: `auto-safe-${s.id}`,
+        recordedAt: new Date().toISOString(),
+        robotProfileId: s.robotProfileId,
+        toolProfileId: s.toolProfileId,
+        cameraId: cameraId ?? 'auto-safe',
+        robotGeometryRevision: ctx.robot.geometryRevision,
+        toolGeometryRevision: ctx.tool.geometryRevision,
+        referencePose: s.auto.startPose,
+        poses: { reference: s.auto.startPose },
+        corridorConfirmed: true,
+      };
+      // Every other screen on this camera has to stay outside the parking
+      // footprint. An unmeasured one has no trusted outline, so the search
+      // would be blind; the operator keeps the manual path instead.
+      const others = cameraId
+        ? (data.devices ?? []).filter(
+            (device) =>
+              device.cameraId === cameraId &&
+              device.screenProfileId !== s.candidate!.screenProfileId,
+          )
+        : [];
+      const obstacles = others.flatMap((device) => {
+        const geometry = data.calibrations.find(
+          (entry) => entry.id === device.calibrationProfileId,
+        );
+        const screen = data.screens.find(
+          (entry) => entry.id === device.screenProfileId,
+        );
+        const quad =
+          geometry && screen ? calibrationQuad(geometry, screen) : undefined;
+        return quad ? [quad] : [];
+      });
+      if (obstacles.length !== others.length)
+        throw new RobotArmError(
+          'CALIBRATION_REQUIRED',
+          'Calibrate every screen on this camera before searching the Safe Position automatically',
+          409,
+        );
+      const previous = s.auto.batchParking;
+      s.auto.batchParking = {
+        obstacles,
+        complete: true,
+        preferLateralSide: true,
+      };
+      let found = false;
+      try {
+        found = await avoidCamera(
+          this as unknown as Parameters<typeof avoidCamera>[0],
+          s,
+          ctx.installationTeaching
+            ? ctx
+            : { ...ctx, installationTeaching: teaching },
+          () => this.progress?.(s),
+        );
+      } catch (error) {
+        s.auto.batchParking = previous;
+        throw error;
+      }
+      if (!found) {
+        s.auto.batchParking = previous;
+        s.auto.observationRecorded = false;
+        s.stage = 'observation';
+        throw new RobotArmError(
+          'CAMERA_AVOIDANCE_FAILED',
+          'No reachable camera-clear Safe Position was found. Drag the arm and record the position manually.',
+          409,
+        );
+      }
       break;
     }
     case 'verify-contact-boundary':
