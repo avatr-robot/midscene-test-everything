@@ -10,6 +10,23 @@ import type {
   CalibrationSnapshot,
 } from '@midscene/robotics-shared/contracts';
 import type { VlmModelSettings } from '../components/robot-arm/vlm-model-settings';
+/** Status and setup calls fail fast so a stalled page can be retried. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 180_000;
+/**
+ * Motion commands hold the request open until the robot finishes. A reference
+ * search pays its cost in model rounds and routinely needs minutes, and a full
+ * screen pass runs longer still. Abandoning the request client-side also
+ * aborts the motion server-side, so these calls get a budget that only a real
+ * hang can exhaust.
+ */
+const MOTION_REQUEST_TIMEOUT_MS = 15 * 60_000;
+export const CALIBRATION_TIMEOUT_MESSAGE =
+  'The calibration request timed out. Check the connection and retry.';
+function isTimeoutError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
 export interface CalibrationClientOptions {
   baseUrl: string;
   timeoutMs?: number;
@@ -37,24 +54,37 @@ export class CalibrationClient {
   constructor(private readonly options: CalibrationClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
   }
-  private async request<T>(path: string, body?: unknown): Promise<T> {
-    const response = await (this.options.fetch ?? globalThis.fetch)(
-      `${this.baseUrl}${path}`,
-      {
-        method: body === undefined ? 'GET' : 'POST',
-        headers:
-          body === undefined
-            ? undefined
-            : {
-                'Content-Type': 'application/json',
-                ...(this.options.attemptId
-                  ? { 'X-Calibration-Attempt': this.options.attemptId }
-                  : {}),
-              },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(this.options.timeoutMs ?? 180000),
-      },
-    );
+  private async request<T>(
+    path: string,
+    body?: unknown,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
+    let response: Response;
+    try {
+      response = await (this.options.fetch ?? globalThis.fetch)(
+        `${this.baseUrl}${path}`,
+        {
+          method: body === undefined ? 'GET' : 'POST',
+          headers:
+            body === undefined
+              ? undefined
+              : {
+                  'Content-Type': 'application/json',
+                  ...(this.options.attemptId
+                    ? { 'X-Calibration-Attempt': this.options.attemptId }
+                    : {}),
+                },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: AbortSignal.timeout(this.options.timeoutMs ?? timeoutMs),
+        },
+      );
+    } catch (error) {
+      // The only signal on these requests is the deadline, so a timeout here is
+      // the request budget expiring, not an operator cancel.
+      if (isTimeoutError(error))
+        throw new CalibrationRequestError(CALIBRATION_TIMEOUT_MESSAGE);
+      throw error;
+    }
     const data = await response.json();
     if (!response.ok)
       throw new CalibrationRequestError(
@@ -116,7 +146,11 @@ export class CalibrationClient {
     return (
       await this.request<{
         setup: AssistedCalibrationSetup;
-      }>('/assisted-calibration/setup/mapping', output ?? {})
+      }>(
+        '/assisted-calibration/setup/mapping',
+        output ?? {},
+        MOTION_REQUEST_TIMEOUT_MS,
+      )
     ).setup;
   }
   async releaseCalibrationImaging(): Promise<AssistedCalibrationSetup> {
@@ -147,6 +181,7 @@ export class CalibrationClient {
           confirmed: true,
           ...(bootstrap ? { bootstrap: true } : {}),
         },
+        MOTION_REQUEST_TIMEOUT_MS,
       )
     ).session;
   }
@@ -160,12 +195,16 @@ export class CalibrationClient {
     return (
       await this.request<{
         session: AssistedCalibrationState;
-      }>(`/assisted-calibration/${encodeURIComponent(id)}/commands`, {
-        action,
-        confirmed,
-        attemptId,
-        drawLogo,
-      })
+      }>(
+        `/assisted-calibration/${encodeURIComponent(id)}/commands`,
+        {
+          action,
+          confirmed,
+          attemptId,
+          drawLogo,
+        },
+        MOTION_REQUEST_TIMEOUT_MS,
+      )
     ).session;
   }
   async assistedCalibrationSafety(
@@ -175,7 +214,11 @@ export class CalibrationClient {
     return (
       await this.request<{
         session: AssistedCalibrationState;
-      }>(`/assisted-calibration/${encodeURIComponent(id)}/safety`, command)
+      }>(
+        `/assisted-calibration/${encodeURIComponent(id)}/safety`,
+        command,
+        MOTION_REQUEST_TIMEOUT_MS,
+      )
     ).session;
   }
 }
