@@ -80,7 +80,7 @@ it('shows clear perspective for assigned eye-level and overhead roles', () => {
   expect(cameraClearPerspectiveAvailable(undefined, true)).toBe(true);
 });
 
-it('clears the overhead camera screen when viewed from eye level', () => {
+it('clears every overhead perspective when viewed from eye level', () => {
   expect(
     workspacePerspectiveClearTarget({
       viewpoint: 'front',
@@ -96,7 +96,6 @@ it('clears the overhead camera screen when viewed from eye level', () => {
     cameraId: 'overhead',
     screenId: 'screen',
     screenName: 'PJA110 · 087D4D',
-    screenIds: ['screen'],
   });
 });
 

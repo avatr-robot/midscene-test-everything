@@ -66,8 +66,9 @@ export function cameraClearPerspectiveAvailable(
 
 /**
  * Resolve the camera and screen that own the correction behind this preview.
- * The eye-level stream labels an overhead screen, so clearing from that view
- * must still target the overhead camera's screen profile.
+ * The eye-level stream labels overhead screens, so clearing from that view
+ * still targets the overhead camera. Both viewpoints clear the whole camera,
+ * releasing every screen's perspective and the camera-level correction.
  */
 export function workspacePerspectiveClearTarget({
   viewpoint,
@@ -88,7 +89,6 @@ export function workspacePerspectiveClearTarget({
       cameraId: calibrationCamera.id,
       screenId: calibrationScreen.id,
       screenName: calibrationScreen.name,
-      screenIds: [calibrationScreen.id],
     };
   }
   return {
